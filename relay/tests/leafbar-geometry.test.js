@@ -229,3 +229,51 @@ test('geometry (d): the SGR-7 item is the one active chip', async t => {
     await harness.stop();
   }
 });
+
+// ---- (e) two adjacent boxes both exactly W wide: the stride is W+1, and a shared gap ---------------------
+// The box layout is [item W][gap 1][item W], so the second item starts W+1 columns after the first. A
+// parser that advances by W lands on the gap column; its `lead` correction still puts the LABEL at the
+// same column, so a column-only assertion cannot see it. What moves is the text: the box is read one
+// character short (the gap is inside the box slice instead of the name), and a third bogus box appears
+// at the tail. Both are asserted here, at the exact second-item column a tap must hit.
+test('geometry (e): adjacent full-width items keep the W+1 stride and the second box\'s name', async t => {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return; }
+  const harness = await startHarness();
+  let host = null, context = null;
+  try {
+    host = await harness.connectHost([{
+      name: 'adjacent', alive: true, created: Date.now(), cols: COLS_HOST, rows: ROWS_HOST,
+      owner: 'muxtee', gridOwner: 'local', hasCommand: false, shellOnly: true, ready: true,
+    }]);
+    const opened = await openThreads(harness, 'adjacent');
+    context = opened.context;
+    const page = opened.page;
+
+    const geo = await page.evaluate(() => ({ rows: term.rows, cols: term.cols }));
+    const Wl = Math.min(20, Math.max(8, geo.cols - 14));
+    const first = 'a'.repeat(Wl), second = 'b'.repeat(Wl);   // each box completely full
+    const barText = '  \u2039 ' + first + ' ' + second + ' \u203a All 2';
+    const screenRow = geo.rows - 2;
+    host.sendOutput('adjacent', '\x1b[2J\x1b[H' + `\x1b[${screenRow};1H` + barText);
+    await page.waitForTimeout(700);
+
+    const chips = await page.evaluate(() =>
+      [...document.querySelectorAll('#threadnav .tchip.leaf')].map(b => b.textContent.trim()));
+    assert.deepEqual(chips, [first, second],
+      `the two full-width boxes must parse as exactly their own names, got ${JSON.stringify(chips)}`);
+
+    const mark = host.messages.length;
+    await page.locator('#threadnav .tchip.leaf').nth(1).click();
+    await page.waitForTimeout(400);
+    const got = sgrClick(sentInput(host, mark));
+    const open = barText.indexOf('\u2039');
+    const secondCol0 = open + 2 + Wl + 1;      // [gap][first W][gap] then the second box
+    assert.equal(got.col1, secondCol0 + 1,
+      `second box column ${got.col1} must be ${secondCol0 + 1}; a W stride walks into its gap`);
+    assert.equal(got.row1, screenRow, `chip row ${got.row1} must be the row the bar is painted on (${screenRow})`);
+  } finally {
+    if (context) await context.close();
+    if (host) host.close();
+    await harness.stop();
+  }
+});
