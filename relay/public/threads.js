@@ -161,10 +161,20 @@
   // whole bar vanish. A member name may carry a balanced parenthesis ("22 fix (v2)"); a sentence fragment
   // still cannot, because it would need quotes, commas, or an unclosed paren that is not the truncation.
   var ITEM_STATE = '(?:\\s+\\u00b7(?:\\s+(?:working|approval|failed|idle|queued)|\\s*[a-z]*\\u2026))?';
-  var ITEM_NUMBERED = '\\d+\\s+(?:[^()",\\u2026]|\\([^()",\\u2026]*(?:\\)|\\u2026$))+\\u2026?';
-  var LEAF_ITEM = new RegExp('^(?:\\[?Leaf\\s+\\d+\\s*:\\s*[^()",\\]]*\\]?|' + ITEM_NUMBERED +
-    '|[A-Za-z0-9][A-Za-z0-9_.:\\/ -]{0,39}\\u2026?' + ITEM_STATE + ')$');
-  var LEAF_ITEM_BARE = /^(?:\[?Leaf\s+\d+\s*:\s*[^()",\]]*\]?|\d+\s+[^()",]+|[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,31}(?:\s+\u00b7\s+(?:working|approval|failed|idle|queued))?)$/;
+  // A leaf NAME is identifier-shaped: words of letters/digits and _ . : / -, joined by single spaces, with
+  // at most ONE trailing parenthesised TOKEN ("fix (v2)", "matriarch (v2)", or that token cut by the box's
+  // ellipsis, "fix (very-lo…"). A multi-word parenthetical - "(see docs)" - or sentence punctuation - ';',
+  // '?', '!' - means the row is prose that happens to sit inside chevrons, so the whole bar is refused.
+  // This is what separates "22 fix (v2)" (a leaf) from "2 steps (see docs)" (a sentence).
+  var NAME_CHARS = '[A-Za-z0-9_.:\\/-]+';
+  var PAREN_TOKEN = '(?:[ ]*(?:\\([A-Za-z0-9_.:\\/-]+\\)|\\([A-Za-z0-9_.:\\/-]*\\u2026))';
+  var NAME = NAME_CHARS + '(?:[ ]' + NAME_CHARS + ')*' + PAREN_TOKEN + '?\\u2026?';
+  var LEAF_ITEM = new RegExp('^(?:\\[?Leaf\\s+\\d+\\s*:\\s*' + NAME + '\\]?|' +
+    '\\d+\\s+' + NAME + '|' + NAME + ')' + ITEM_STATE + '$');
+  // The geometry-less tokenizer has no column to say where a bare name ends, so a bare item stays one
+  // token; the Leaf-prefixed and numbered forms still carry the names that reach the live bar.
+  var LEAF_ITEM_BARE = new RegExp('^(?:\\[?Leaf\\s+\\d+\\s*:\\s*' + NAME + '\\]?|' +
+    '\\d+\\s+' + NAME + '|' + NAME_CHARS + PAREN_TOKEN + '?\\u2026?' + ITEM_STATE + ')$');
   // A truncated state suffix names no state; it is cut from the label so the chip shows the leaf's name.
   var CUT_STATE = /\s+\u00b7\s*[a-z]*\u2026$/i;
   function leavesLookLikeLeaves(leaves, re) {
@@ -278,11 +288,18 @@
     // are one bare token between angle brackets - markup and links an agent prints all the time. A bar
     // either carries the gateway's count ("All N") or names at least one leaf by its prefix or number.
     var counted = /All\s+\d+/i.test(m[3]);
-    var named = false;
+    var named = false, leafPrefixed = false;
     for (var ln = 0; ln < leaves.length; ln++) {
-      if (/^\[?Leaf\s+\d+\s*:/i.test(leaves[ln].label) || /^\d+\s+\S/.test(leaves[ln].label)) { named = true; break; }
+      if (/^\[?Leaf\s+\d+\s*:/i.test(leaves[ln].label)) { leafPrefixed = true; named = true; }
+      else if (/^\d+\s+\S/.test(leaves[ln].label)) named = true;
     }
     if (!counted && !named) return null;
+    // ‹ › IS THE GATEWAY'S ARROW. < > is ASCII that an agent also prints for markup and status prose -
+    // "<200 OK>", "<1 file changed>" - so that form needs stronger leaf evidence than a bare number: the
+    // gateway's count, or a real "Leaf N:" name. Otherwise it would take the chrome slot from a real
+    // carousel further down the screen.
+    var asciiArrow = m[1].indexOf('<') >= 0;
+    if (asciiArrow && !counted && !leafPrefixed) return null;
     var explicitCount = 0, leafPrefixCount = 0;
     for (var li = 0; li < leaves.length; li++) {
       if (leaves[li]._explicit) explicitCount++;
