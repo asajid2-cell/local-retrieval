@@ -1,0 +1,447 @@
+'use strict';
+// The phone MOUSE PAD. A phone has no pointer and no scroll, so the Terminal view could not reach a TUI's
+// hard-to-reach cells or a leaf the carousel had scrolled past. The pad is the terminal surface turned into
+// a relative trackpad: a crosshair moves, a tap clicks the cell under it through the SHIPPED click seam
+// (clickPtyCell: arm state, carousel proof, owner proof, leak latch), a drag moves the crosshair and sends
+// nothing, and two fingers scroll at the crosshair through the shipped wheel seam.
+//
+// Every case here is driven through a real browser on a phone viewport, and asserts the BYTES THE HOST
+// RECEIVES: a gesture that looks right on screen but sends nothing (or the wrong cell) is the defect.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
+
+const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
+const TEST_TIMEOUT_MS = 15000;
+const SESSION = 'pad';
+
+const ARMED = '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h';   // a TUI taking the mouse
+const ALT = '\x1b[?1049h';
+
+let browser = null, browserError = null;
+test.before(async () => {
+  try { browser = await launchBrowser(); } catch (e) { browserError = e; }
+});
+test.after(async () => { if (browser) await browser.close(); });
+
+function touch(x, y, id = 1) {
+  return { identifier: id, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y };
+}
+
+async function boot(t, opts) {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return null; }
+  const harness = new RelayHarness();
+  harness.fixedPort = await freePort();
+  harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
+  await harness.start();
+  const host = await harness.connectHost(opts.sessions);
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'en-US',
+  });
+  context.setDefaultTimeout(TEST_TIMEOUT_MS);
+  const page = await context.newPage();
+  await page.goto(`http://127.0.0.1:${harness.fixedPort}/?s=${opts.session}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(s => window._sessions && window._sessions.some(x => x.name === s), opts.session);
+  await page.evaluate(s => connect(s), opts.session);
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === opts.session), 'scrollback request');
+  host.sendScrollback(opts.session, (opts.scrollback || 'boot') + '\n');
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(opts.session) && text.includes('live') ? text : null;
+  }, 'live terminal status');
+  await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
+  await page.waitForTimeout(300);
+  return { harness, host, context, page };
+}
+
+async function teardown(ctx) {
+  if (!ctx) return;
+  try { await ctx.context.close(); } catch (e) {}
+  try { ctx.host.close(); } catch (e) {}
+  try { await ctx.harness.stop(); } catch (e) {}
+}
+
+async function enablePad(page) {
+  await page.locator('#qk-pad').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('padmode'));
+  await page.waitForTimeout(250);   // the chrome leaves and the pane re-fits
+}
+
+async function padEvent(page, kind, touches) {
+  await page.locator('#padui').dispatchEvent(kind, { touches, bubbles: true, cancelable: true });
+}
+
+async function crossPoint(page) {
+  return await page.evaluate(() => {
+    const el = document.getElementById('padcross');
+    return { x: parseFloat(el.style.left), y: parseFloat(el.style.top) };
+  });
+}
+
+async function crossCell(page, point) {
+  return await page.evaluate(p => {
+    const c = bufferCellAt(p.x, p.y);
+    return c ? { col: c[0], row: c[1], vy: term.buffer.active.viewportY } : null;
+  }, point);
+}
+
+function inputFrames(host, mark) {
+  return host.messages.slice(mark)
+    .filter(m => m && m.t === 'i')
+    .map(m => Buffer.from(String(m.d || ''), 'base64').toString('latin1'));
+}
+
+async function tapAt(page, x, y) {
+  await padEvent(page, 'touchstart', [touch(x, y)]);
+  await padEvent(page, 'touchend', []);
+}
+
+const SGR_PAIR = /^\x1b\[<0;(\d+);(\d+)M\x1b\[<0;\1;\2m$/;
+
+// ---------------------------------------------------------------------------------------------------
+// 1. Entry and exit: the chrome leaves and comes back exactly, and there is no way to be trapped in it.
+test('entry hides the chrome, exit restores the exact classes, and every exit works', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [
+      { name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true },
+      { name: 'other', alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true },
+    ],
+  });
+  if (!ctx) return;
+  const { page } = ctx;
+  try {
+    const before = await page.evaluate(() => ({
+      app: document.getElementById('app').className,
+      term: document.getElementById('term').className,
+    }));
+
+    await enablePad(page);
+
+    const hidden = await page.evaluate(() => {
+      const sels = ['.brand', '.top-actions', '#tabwrap', '#status', '#keybar', '#quickkeys', '#mobileNav'];
+      return sels.map(s => {
+        const el = document.querySelector(s);
+        return { s, display: el ? getComputedStyle(el).display : 'missing' };
+      });
+    });
+    for (const row of hidden) {
+      if (row.display === 'missing') continue;
+      assert.equal(row.display, 'none', `pad mode must hide ${row.s} (got ${row.display})`);
+    }
+    assert.equal(await page.locator('#padexit').isVisible(), true, 'the exit chip must be visible in pad mode');
+    assert.equal(await page.locator('#padui').isVisible(), true, 'the pad surface must be visible in pad mode');
+
+    // Exit 1: the chip.
+    await page.click('#padexit');
+    const after = await page.evaluate(() => ({
+      app: document.getElementById('app').className,
+      term: document.getElementById('term').className,
+      ui: document.getElementById('padui').hidden,
+    }));
+    assert.equal(after.app, before.app, 'exit must restore #app classes exactly');
+    assert.equal(after.term, before.term, 'exit must restore #term classes exactly');
+    assert.equal(after.ui, true, 'the pad surface must be hidden after exit');
+
+    // Exit 2: hardware Escape.
+    await enablePad(page);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('padmode'));
+
+    // Exit 3: a view switch.
+    await enablePad(page);
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('padmode'));
+
+    // Back to the Terminal view (the pad toggle only exists there, by design).
+    await page.evaluate(() => setMobileView('terminal'));
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('mobile-view-terminal'));
+
+    // Exit 4: a session switch.
+    await enablePad(page);
+    await page.evaluate(() => connect('other'));
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('padmode'));
+
+    // Exit 5: a reload never restores it (it is never persisted).
+    await enablePad(page);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => !!document.getElementById('qk-pad'));
+    const afterReload = await page.evaluate(() => ({
+      padmode: document.getElementById('app').classList.contains('padmode'),
+      ui: document.getElementById('padui').hidden,
+    }));
+    assert.equal(afterReload.padmode, false, 'a reload must not restore pad mode');
+    assert.equal(afterReload.ui, true, 'a reload must leave the pad surface hidden');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 2. An armed pane: one tap = exactly one SGR press+release at the pointed cell; a drag sends nothing.
+test('an armed tap sends one SGR press+release at the crosshair; a drag sends zero frames', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enablePad(page);
+
+    const point = await crossPoint(page);
+    const cell = await crossCell(page, point);
+    assert.ok(cell, 'the crosshair must sit over a terminal cell');
+
+    let mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'tap report');
+    assert.equal(frames.length, 1, `a tap must be ONE input frame, got ${JSON.stringify(frames)}`);
+    const m = SGR_PAIR.exec(frames[0]);
+    assert.ok(m, `the tap is not an SGR press+release pair: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(m[1]), cell.col + 1, 'reported column must be the pointed column');
+    assert.equal(Number(m[2]), cell.row - cell.vy + 1, 'reported row must be the pointed viewport row');
+
+    // A drag moves the crosshair and must never compose a click.
+    mark = host.messages.length;
+    const p0 = await crossPoint(page);
+    await padEvent(page, 'touchstart', [touch(p0.x, p0.y)]);
+    await padEvent(page, 'touchmove', [touch(p0.x + 40, p0.y)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(250);
+    assert.deepEqual(inputFrames(host, mark), [], 'a drag must send no input frames');
+    const p1 = await crossPoint(page);
+    assert.ok(p1.x > p0.x + 30, `the drag must move the crosshair (was ${p0.x}, now ${p1.x})`);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 3. A bare shell can never receive a mouse report: inert chip, zero frames.
+test('a bare shell shows the inert chip and sends zero frames', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    await enablePad(page);
+    const chip = page.locator('#padchip');
+    assert.equal(await chip.isVisible(), true, 'an inert pad must say why, not silently no-op');
+    assert.match(await chip.innerText(), /has not armed pointer input/, 'the chip must name the arm state');
+
+    const mark = host.messages.length;
+    const point = await crossPoint(page);
+    await tapAt(page, point.x, point.y);
+    await page.waitForTimeout(250);
+    assert.deepEqual(inputFrames(host, mark), [], 'a shell stdin must never receive an SGR report');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 4. Ownership proofs: an owner-backed app clicks without an arm; a leaked report then blocks everything.
+test('an unarmed owner app clicks via the owner proof; an echo latches the leak and stops the pad', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    await enablePad(page);
+    const point = await crossPoint(page);
+    const cell = await crossCell(page, point);
+
+    // No DECSET has arrived, but the session row is a visible owner with a command: owner proof.
+    let mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    let frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'owner-proof tap report');
+    assert.equal(frames.length, 1, `an owner-proof tap must send one frame, got ${JSON.stringify(frames)}`);
+    assert.ok(SGR_PAIR.test(frames[0]), `owner-proof report is not a press+release: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(SGR_PAIR.exec(frames[0])[1]), cell.col + 1, 'owner-proof column');
+
+    // The session echoes our own report straight back: nothing consumed it.
+    host.sendOutput(SESSION, frames[0]);
+    await page.waitForFunction(() => window.__muxMouseGuard.stats().blocked === true, null, { timeout: 4000 });
+    assert.equal(await page.evaluate(() => window.__muxMouseGuard.leakBlocked()), true, 'the leak latch must be set');
+    assert.match(await page.locator('#padchip').innerText(), /paused/, 'the chip must say pointer input is paused');
+
+    mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    await page.waitForTimeout(300);
+    assert.deepEqual(inputFrames(host, mark), [], 'a latched pad must send nothing until a fresh DECSET');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 5. Scroll: armed = one wheel report per notch at the crosshair; unarmed = local scrollback only.
+test('armed two-finger scroll sends one wheel per notch; unarmed scroll moves the viewport only', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enablePad(page);
+
+    const point = await crossPoint(page);
+    const cell = await crossCell(page, point);
+    const mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(point.x, point.y, 1), touch(point.x, point.y + 40, 2)]);
+    await padEvent(page, 'touchmove', [touch(point.x, point.y + 120, 1), touch(point.x, point.y + 160, 2)]);
+    await padEvent(page, 'touchend', []);
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'wheel report');
+    assert.equal(frames.length, 1, `one notch must be one frame, got ${JSON.stringify(frames)}`);
+    const m = /^\x1b\[<(64|65);(\d+);(\d+)M$/.exec(frames[0]);
+    assert.ok(m, `the scroll is not an SGR wheel report: ${JSON.stringify(frames[0])}`);
+    assert.equal(m[1], '64', 'a finger dragged down must scroll up (button 64)');
+    assert.equal(Number(m[2]), cell.col + 1, 'the wheel must name the crosshair column');
+    assert.equal(Number(m[3]), cell.row - cell.vy + 1, 'the wheel must name the crosshair row');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+test('unarmed two-finger scroll moves only the local scrollback', async t => {
+  const lines = Array.from({ length: 200 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    // Paint real output so the mirror HAS scrollback, then pin it live at the bottom.
+    host.sendOutput(SESSION, lines.join('\r\n') + '\r\n');
+    await page.waitForFunction(() => term.buffer.active.baseY > 50, null, { timeout: 4000 });
+    await page.evaluate(() => { term.scrollToBottom(); });
+    await page.waitForTimeout(200);
+    await enablePad(page);
+    const vy0 = await page.evaluate(() => term.buffer.active.viewportY);
+    const point = await crossPoint(page);
+    const mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(point.x, point.y, 1), touch(point.x, point.y + 40, 2)]);
+    await padEvent(page, 'touchmove', [touch(point.x, point.y + 120, 1), touch(point.x, point.y + 160, 2)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForFunction(v0 => term.buffer.active.viewportY < v0, vy0, { timeout: 4000 }).catch(async () => {
+      const d = await page.evaluate(() => ({
+        vy: term.buffer.active.viewportY, base: term.buffer.active.baseY,
+        type: term.buffer.active.type, len: term.buffer.active.length,
+      }));
+      throw new Error('local scrollback did not move: ' + JSON.stringify({ vy0, ...d }));
+    });
+    assert.deepEqual(inputFrames(host, mark), [], 'an unarmed scroll must forward nothing');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 6. Geometry: a panned grid reports the cell under the crosshair, not a stale one; zoom re-maps too.
+test('a panned tap reports the visually pointed cell, and zooming re-maps the crosshair', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 200, rows: 50, hasCommand: true, shellOnly: false, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    await enablePad(page);
+    const pan = await page.evaluate(() => {
+      const el = document.getElementById('term');
+      return { pan: el.classList.contains('pan'), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth };
+    });
+    assert.ok(pan.scrollWidth > pan.clientWidth, 'the 200-column grid must overflow the phone pane so panning is real');
+
+    const point = await crossPoint(page);
+    let mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    let frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'pre-pan tap');
+    let m = SGR_PAIR.exec(frames[0]);
+    assert.ok(m, `pre-pan tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
+    const colBefore = Number(m[1]), rowBefore = Number(m[2]);
+
+    // Pan the mirror by exactly ten cells. The crosshair does not move, so the cell under it must.
+    await page.evaluate(() => {
+      const el = document.getElementById('term');
+      const scr = el.querySelector('.xterm-screen').getBoundingClientRect();
+      const cellW = scr.width / term.cols;
+      el.scrollLeft += 10 * cellW;
+    });
+    await page.waitForTimeout(250);
+    const panned = await crossCell(page, point);
+    mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'post-pan tap');
+    m = SGR_PAIR.exec(frames[0]);
+    assert.ok(m, `post-pan tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(m[1]), panned.col + 1, 'the panned tap must name the cell now under the crosshair');
+    assert.equal(Number(m[2]), panned.row - panned.vy + 1, 'the panned tap row must track the same mapping');
+    assert.equal(Number(m[1]), colBefore + 10, 'panning ten cells left must shift the reported column by ten');
+    assert.equal(Number(m[2]), rowBefore, 'a horizontal pan must not move the row');
+
+    // A font change is a new cell; the next tap must use the new geometry, not a cached pixel mapping.
+    await page.evaluate(() => setFont(fontSize + 2));
+    await page.waitForTimeout(400);
+    const zoomed = await crossCell(page, point);
+    mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'post-zoom tap');
+    m = SGR_PAIR.exec(frames[0]);
+    assert.ok(m, `post-zoom tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(m[1]), zoomed.col + 1, 'a zoomed tap must report the freshly mapped column');
+    assert.equal(Number(m[2]), zoomed.row - zoomed.vy + 1, 'a zoomed tap must report the freshly mapped row');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 7. Offline: the pad is local state, so the exit works with the socket gone.
+test('the pad exits while the relay socket is down', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await enablePad(page);
+    await page.evaluate(() => { try { ws && ws.close(); } catch (e) {} });
+    await page.waitForTimeout(200);
+    await page.click('#padexit');
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('padmode'));
+    assert.equal(await page.locator('#padui').isHidden(), true, 'the pad surface must close without a socket');
+  } finally {
+    await teardown(ctx);
+  }
+});

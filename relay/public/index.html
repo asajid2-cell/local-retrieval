@@ -266,6 +266,46 @@
        stray closing brace, which both closed the block early and left an unmatched brace behind.) */
     html.kb-open #quickkeys { display:none; }
   }
+  /* MOUSE PAD. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf the carousel
+     scrolled past. The pad turns the whole screen into a relative trackpad over the SAME grid, and hides
+     every piece of chrome that would steal a gesture or a row. The exit chip lives INSIDE the surface but
+     above it (its own touch target), so the mode can never trap a user; state is memory-only, and every
+     view or session switch drops it (see setPadMode callers). */
+  #app.padmode .brand, #app.padmode .top-actions, #app.padmode #tabwrap,
+  #app.padmode #status, #app.padmode #keybar, #app.padmode #quickkeys,
+  #app.padmode #mobileNav, #app.padmode #empty, #app.padmode #jumplive,
+  #app.padmode #scrollstate, #app.padmode #narrowgrid, #app.padmode #paused { display:none !important; }
+  #app.padmode { grid-template-rows:minmax(0,1fr) !important; grid-template-areas:"term" !important; }
+  /* pinch-zoom only: the pane must not pan under the pad, but the page stays zoomable (a blanket
+     no-gestures value here is the one thing the mobile regression suite forbids). */
+  #term.padmode { touch-action:pinch-zoom; }
+  #padui {
+    position:fixed; inset:0; z-index:60; display:none;
+    touch-action:pinch-zoom; -webkit-user-select:none; user-select:none;
+  }
+  #app.padmode #padui { display:block; }
+  #padcross {
+    position:absolute; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%;
+    border:2px solid var(--rose); box-shadow:0 0 0 1px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.35);
+    pointer-events:none;
+  }
+  #padexit {
+    position:absolute; top:10px; right:10px; width:44px; height:44px; min-width:44px; z-index:2;
+    display:grid; place-items:center; border-radius:50%; border:1px solid var(--line);
+    background:rgba(0,0,0,.72); color:var(--txt); font:600 17px/1 ui-monospace,monospace;
+    touch-action:manipulation;
+  }
+  #padchip {
+    position:absolute; left:10px; top:10px; z-index:1; max-width:calc(100% - 68px);
+    padding:7px 9px; border-radius:8px; border:1px solid var(--warn);
+    background:rgba(0,0,0,.78); color:var(--warn); font:600 12px/1.35 ui-monospace,monospace;
+  }
+  #padchip[hidden] { display:none; }
+  #padhint {
+    position:absolute; left:50%; bottom:12px; transform:translateX(-50%); z-index:1;
+    padding:5px 9px; border-radius:999px; background:rgba(0,0,0,.6); color:var(--muted);
+    font:600 11.5px/1 ui-monospace,monospace; white-space:nowrap; pointer-events:none;
+  }
   /* PAUSED overlay. autoFreeze/selectMode freeze the terminal so a highlight survives, but the freeze is
      invisible: output silently buffers into _frozenBuf and the tab reads as stuck. This is the one visible
      affordance that says the terminal is paused and how to go live again — the same escape the "Sel" toggle
@@ -1015,6 +1055,7 @@
        against room it did not have, started below the pane's top edge, and pushed the app's own bottom
        rows - its status line and its leaf bar - past the pane's bottom where overflow:hidden ate them. -->
   <div id="quickkeys" aria-label="Quick keys">
+    <button type="button" id="qk-pad" aria-label="Mouse pad" aria-pressed="false" title="Mouse pad: drag to move the pointer, tap to click, two fingers to scroll">◉</button>
     <button type="button" data-qk="esc" aria-label="Escape">Esc</button>
     <button type="button" data-qk="tab" aria-label="Tab">Tab</button>
     <button type="button" data-qk="up" aria-label="Arrow up">↑</button>
@@ -1023,6 +1064,16 @@
     <button type="button" data-qk="right" aria-label="Arrow right">→</button>
     <button type="button" data-qk="enter" class="qk-go" aria-label="Enter">⏎</button>
     <button type="button" id="qk-all" class="qk-more" aria-label="All keys">⌨ keys</button>
+  </div>
+
+  <!-- MOUSE PAD SURFACE. A fixed overlay, not a child of #term: touching it must never reach the pane's own
+       touch handlers (drag-to-scroll, tap-to-focus), and an exit control must stay above the pad's capture.
+       The crosshair is the single source of truth for the pointed cell; nothing here draws a cursor. -->
+  <div id="padui" role="application" aria-label="Mouse pad" hidden>
+    <button type="button" id="padexit" aria-label="Exit mouse pad">✕</button>
+    <div id="padchip" role="status" hidden></div>
+    <div id="padcross" aria-hidden="true"></div>
+    <div id="padhint" aria-hidden="true">drag to move · tap to click · two fingers to scroll</div>
   </div>
 
   <div id="fleetList" aria-label="Fleet glance"></div>
@@ -1230,6 +1281,9 @@ function refreshFleet(){
 
 function setMobileView(view, persist=true){
   if(!MOBILE_VIEWS.includes(view)) view='terminal';
+  // The pad is a Terminal-view surface. Leaving it (threads/keys/sessions/fleet) drops the mode, so the
+  // user can never end up on another view with the terminal-sized overlay still swallowing every gesture.
+  if(padMode && view!==mobileView) setPadMode(false);
   const wasTerminalHidden = mobileView==='sessions' || mobileView==='fleet';
   mobileView=view;
   if(persist) LS.set('mux_mobile_view', view);
@@ -1400,19 +1454,23 @@ function accumulateThreads(live, accKey){
 //
 // One click into the pty at a buffer cell: no view change, no session change. A leaf tap is input to the
 // app, not navigation of the multiplex page.
-function clickPtyCell(row, col, label, fromCarousel){
+function clickPtyCell(row, col, label, fromCarousel, ownerProof){
   if(!current) return false;
   try{
     const armed = appTakesMouse();
-    // The leak latch binds the carousel path too. A shell that echoed our last report back has proven it
-    // is NOT reading the mouse, and that outranks the picture on screen until a fresh DECSET re-arms.
+    // The leak latch binds every proof. A shell that echoed our last report back has proven it is NOT
+    // reading the mouse, and that outranks the picture on screen until a fresh DECSET re-arms.
     const leaked = !!(mouseGuard.leakBlocked && mouseGuard.leakBlocked());
     if(leaked){
       flash('Pointer input is paused: the session echoed a click back - switching leaves needs the terminal');
       return false;
     }
     const provenByCarousel = !!fromCarousel && isVisibleOwner();
-    if(!armed && !provenByCarousel){
+    // The second proof, the pad's: a viewer showing a visible owner row that carries a command of its own
+    // (never a bare shell) may click without an arm, because an adopted console never delivers its DECSET
+    // (muxd reads the console as a cell grid). The caller states it explicitly; a bare shell cannot.
+    const provenByOwner = !!ownerProof && isVisibleOwner();
+    if(!armed && !provenByCarousel && !provenByOwner){
       flash('This app has not armed pointer input - switching leaves needs the terminal');
       return false;
     }
@@ -2962,6 +3020,12 @@ let lastInputAt = Date.now();
 function markActive(){ lastInputAt = Date.now(); }
 function actFlag(){ return (Date.now()-lastInputAt < 180000) ? 1 : 0; }
 let selectMode = false;            // when ON, the terminal FREEZES so text can be selected (a live repaint clears it)
+// MOUSE PAD (phone). Never persisted: a reload, a view switch or a session switch drops it. padPoint is a
+// VIEWPORT point (not a cell): the cell is asked of the shipped mapping at gesture time, so pan and zoom
+// can never leave a stale coordinate behind.
+let padMode = false;
+let padPoint = { x: 0, y: 0 };
+const padGest = { active:false, two:false, onExit:false, dist:0, t0:0, lastX:0, lastY:0, accY:0 };
 let _frozenBuf = [];               // output that arrived while frozen, buffered so the highlight survives; flushed on unfreeze
 let _frozenBytes = 0;
 let _frozenLost = false;
@@ -4012,6 +4076,176 @@ function ownerClickPane(){
   }catch(e){ return false; }
 }
 function clickForwardable(){ return appTakesMouse() || ownerClickPane(); }
+
+// ---- MOUSE PAD (phone) ------------------------------------------------------------------------------
+// The Terminal view on a phone has no pointer and no scroll, so a TUI's edges and a leaf the carousel has
+// scrolled past are unreachable. The pad is a relative trackpad over the SAME grid: a crosshair moves, a
+// TAP is decided at release and goes through clickPtyCell (arm state, carousel proof, owner proof, leak
+// latch - unchanged), a DRAG only moves the crosshair and emits nothing, and two fingers send wheel reports
+// at the crosshair through sendOwnerWheel (arm-only) or scroll this device's own scrollback when unarmed.
+// Local UI state only: no new wire kind, no persistence.
+function padScreenRect(){
+  const scr=document.querySelector('#term .xterm-screen');
+  return scr ? scr.getBoundingClientRect() : null;
+}
+function padClamp(p){
+  const r=padScreenRect();
+  if(!r || !r.width || !r.height) return p;
+  const m=8;
+  return { x:Math.min(r.right-m, Math.max(r.left+m, p.x)), y:Math.min(r.bottom-m, Math.max(r.top+m, p.y)) };
+}
+function padDraw(){
+  const c=document.getElementById('padcross');
+  if(!c) return;
+  c.style.left=padPoint.x+'px';
+  c.style.top=padPoint.y+'px';
+}
+function padPointCell(){
+  const c=bufferCellAt(padPoint.x, padPoint.y);
+  return c ? { col:c[0], row:c[1] } : null;
+}
+function padInputState(){
+  let leaked=false;
+  try{ leaked=!!(mouseGuard.leakBlocked && mouseGuard.leakBlocked()); }catch(e){}
+  const armed=appTakesMouse();
+  const owner=ownerClickPane();
+  return { armed:armed, owner:owner, leaked:leaked, clickable:!leaked && (armed||owner) };
+}
+// THE INERT CHIP. A pad that cannot send must say so where the thumb is, or every tap reads as a dead app.
+// Called from every place the state can change without a gesture: entry, gesture start, and session output
+// (a DECSET arm, or the leak latch closing mid-session).
+let padChipShown=null;
+function padUpdateChip(){
+  const el=document.getElementById('padchip');
+  if(!el) return;
+  const s=padInputState();
+  let text='';
+  if(s.leaked) text='Pointer input is paused: this session echoed a click back. Exit and reopen the terminal.';
+  else if(!s.clickable) text='This app has not armed pointer input. Scrolling stays on this device.';
+  else if(!s.armed) text='Owner-proof mode: taps send; two-finger scroll stays on this device.';
+  if(padChipShown===text) return;
+  padChipShown=text;
+  el.hidden=!text;
+  if(text) el.textContent=text;
+}
+function setPadMode(on){
+  on=!!on;
+  if(on && !isMobile()) return false;              // the pad is a phone surface; quickkeys is where it lives
+  if(on && padMode) return true;
+  if(on && mobileView!=='terminal') setMobileView('terminal');
+  padMode=on;
+  const app=$('#app'), termEl=$('#term'), ui=$('#padui'), b=$('#qk-pad');
+  if(app) app.classList.toggle('padmode', on);
+  if(termEl) termEl.classList.toggle('padmode', on);
+  if(ui) ui.hidden=!on;
+  if(b) b.setAttribute('aria-pressed', on?'true':'false');
+  padGest.active=false; padGest.two=false; padGest.onExit=false; padGest.accY=0;
+  if(on){
+    const r=padScreenRect();
+    padPoint = (r && r.width) ? { x:r.left+r.width/2, y:r.top+r.height/2 } : { x:innerWidth/2, y:innerHeight/2 };
+    padDraw(); padUpdateChip();
+    // One layout turn after the chrome leaves, re-fit the pane to the reclaimed screen and re-centre.
+    setTimeout(()=>{
+      if(!padMode) return;
+      try{ applyViewport(); doFit(); healTerminalSurface('padmode'); }catch(e){}
+      const rr=padScreenRect();
+      if(rr && rr.width) padPoint={ x:rr.left+rr.width/2, y:rr.top+rr.height/2 };
+      padPoint=padClamp(padPoint); padDraw(); padUpdateChip();
+    }, 60);
+  } else {
+    try{ term.focus({preventScroll:true}); }catch(e){}
+    flash('Mouse pad off');
+  }
+  return true;
+}
+(function(){
+  const ui=document.getElementById('padui');
+  if(!ui) return;
+  const exitBtn=document.getElementById('padexit');
+  if(exitBtn) exitBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); });
+  // Hardware Escape is the second exit, and it must reach us before xterm turns it into a key for the app.
+  document.addEventListener('keydown', e=>{
+    if(padMode && e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); setPadMode(false); }
+  }, true);
+
+  const avgY=ts=>{ let s=0; for(const t of ts) s+=t.clientY; return s/ts.length; };
+  const avgX=ts=>{ let s=0; for(const t of ts) s+=t.clientX; return s/ts.length; };
+
+  ui.addEventListener('touchstart', e=>{
+    if(!padMode) return;
+    const t=e.target;
+    // The exit chip owns its own tap. Do NOT preventDefault here, or the synthesized click never lands and
+    // the user is trapped by the very control that exists to release them.
+    if(t && t.closest && t.closest('#padexit')){ padGest.onExit=true; return; }
+    padGest.onExit=false;
+    e.preventDefault(); e.stopPropagation();
+    padUpdateChip();
+    const ts=e.touches||[];
+    if(ts.length>=2){
+      padGest.active=true; padGest.two=true; padGest.accY=0;
+      padGest.lastX=avgX(ts); padGest.lastY=avgY(ts);
+      return;
+    }
+    if(ts.length===1){
+      padGest.active=true; padGest.two=false; padGest.dist=0; padGest.t0=Date.now();
+      padGest.lastX=ts[0].clientX; padGest.lastY=ts[0].clientY;
+    }
+  }, {passive:false, capture:true});
+
+  ui.addEventListener('touchmove', e=>{
+    if(!padMode || !padGest.active || padGest.onExit) return;
+    e.preventDefault(); e.stopPropagation();
+    const ts=e.touches||[];
+    if(padGest.two || ts.length>=2){
+      padGest.two=true;
+      const y=avgY(ts), dy=y-padGest.lastY;
+      padGest.lastY=y;
+      if(!dy) return;
+      padGest.accY+=dy;
+      // A notch is WHEEL_NOTCH_PX, the same unit the desktop wheel accumulator uses: one flick is not
+      // thirty round trips, and each completed notch is exactly one report.
+      const lines=Math.trunc(padGest.accY/WHEEL_NOTCH_PX);
+      if(!lines) return;
+      padGest.accY-=lines*WHEEL_NOTCH_PX;
+      const px=-lines*WHEEL_NOTCH_PX;         // finger down = read up, the pane's existing sign
+      if(!sendOwnerWheel(px, padPoint.x, padPoint.y, true)){
+        // Unarmed: the app never asked, so nothing is written into its stdin. The screen scrolls locally;
+        // an alternate screen has no local scrollback, so its own pager keys do it - as on the pane.
+        if(term.buffer.active.type==='alternate') scrollAlternate(px);
+        else { noteUserScroll(); try{ term.scrollLines(-lines); }catch(err){} }
+      }
+      return;
+    }
+    if(ts.length!==1) return;
+    const t=ts[0], dx=t.clientX-padGest.lastX, dy=t.clientY-padGest.lastY;
+    padGest.lastX=t.clientX; padGest.lastY=t.clientY;
+    padGest.dist+=Math.abs(dx)+Math.abs(dy);
+    const gain=2.5;                            // thumb travel is small; the crosshair needs the reach
+    padPoint=padClamp({ x:padPoint.x+dx*gain, y:padPoint.y+dy*gain });
+    padDraw();
+  }, {passive:false, capture:true});
+
+  ui.addEventListener('touchend', e=>{
+    if(!padMode) return;
+    if(padGest.onExit){ padGest.onExit=false; return; }
+    e.preventDefault(); e.stopPropagation();
+    const was=padGest.active, two=padGest.two, dist=padGest.dist, dt=Date.now()-padGest.t0;
+    padGest.active=false; padGest.two=false;
+    if(!was || two) return;                    // a two-finger gesture is a scroll, never a click
+    if(e.touches && e.touches.length) return;  // a finger is still down
+    // A press that moved is a drag (which just moved the pointer); a press that did not is a click. Same
+    // release-time rule as the desktop gesture, so a thumb's jitter never becomes a click.
+    if(dist<8 && dt<300){
+      const cell=padPointCell();
+      if(cell){
+        clickPtyCell(cell.row, cell.col, '', false, ownerClickPane());
+        padUpdateChip();
+      }
+    }
+  }, {passive:false, capture:true});
+  ui.addEventListener('touchcancel', ()=>{ padGest.active=false; padGest.two=false; padGest.onExit=false; }, {passive:true});
+})();
+
 // One physical wheel notch is ~100-120 px in every engine, but a trackpad reports the same motion as dozens
 // of 2-8 px events. Rounding each event on its own turned one flick into ~30 scroll steps and ~30 round
 // trips (measured: 30 reports for a 30-event flick), so a continuous device accumulates and only advances
@@ -4464,6 +4698,9 @@ function sendMouseInput(data){
 function noteSessionOutput(bytes){
   const r = mouseGuard.ingestOutput(bytes, Date.now());
   if(r.leaked) sendMouseInput(MOUSE_DISABLE_SEQ);
+  // The pad's affordance follows the same output stream that moves the arm state: a fresh DECSET can make
+  // it usable, and a caught echo must say so at once, not at the next unrelated tap.
+  if(padMode) padUpdateChip();
   return r;
 }
 term.onData(d => {
@@ -4989,6 +5226,9 @@ function connect(name, isRetry){
   const generation=++attachGeneration;
   const prevName = current;          // read BEFORE current=name below: a re-attach of the same session
                                      // keeps its mouse modes, a switch to another session does not
+  // The pad is bound to the session it was opened on: a switch (not a re-attach) drops it so the overlay
+  // cannot carry a stale crosshair onto another app's screen.
+  if(padMode && name!==prevName) setPadMode(false);
   intentional = true;
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
@@ -6010,6 +6250,7 @@ function wireQuickKeys(){
     const b=ev.target.closest('button'); if(!b) return;
     ev.preventDefault();
     if(b.id==='qk-all'){ setMobileView('keys'); return; }
+    if(b.id==='qk-pad'){ setPadMode(!padMode); return; }
     const k=b.dataset.qk; if(k) sendQuickKey(k);
   });
   document.addEventListener('touchstart', ev=>{
