@@ -57,6 +57,12 @@ HOST_IDENTITY = (os.environ.get("COMPUTERNAME", "pc") if PROFILE.name == "produc
                  else PROFILE.host_identity)
 
 _DURABLE_TEMP_SEQUENCE = 0
+# Disabled by default: no clock reads or log output occur on the input hot path.
+MUX_INSTRUMENT = os.environ.get("MUX_INSTRUMENT", "").strip().lower() in ("1", "true", "yes")
+def instr(record):
+    if MUX_INSTRUMENT:
+        print("INSTR " + json.dumps(record, separators=(",", ":")), flush=True)
+
 
 
 def deployment_fenced():
@@ -5341,6 +5347,7 @@ async def main():
             return result
 
     async def execute_input_intent(first, session, data, scope="local", principal=None):
+        received_at = time.perf_counter() if MUX_INSTRUMENT else 0
         # A verified principal replaces the caller-declared scope outright. `scope="relay"` said
         # "the relay asked for this", which is not an identity; `principal:<id>` names who
         # authorized it, so two principals can never collide on one intent id.
@@ -5365,6 +5372,12 @@ async def main():
                 ok, detail = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: session.write_confirmed(data)
                 )
+            if MUX_INSTRUMENT:
+                confirmed_at = time.perf_counter()
+                # muxd durations share this monotonic clock; relay/client absolute times are other clocks.
+                instr({"path": "input", "rid": str(first.get("rid") or (first.get("auth") or {}).get("intentId") or ""),
+                       "muxdReceivedMs": received_at * 1000, "ptyConfirmedMs": confirmed_at * 1000,
+                       "muxdWriteMs": (confirmed_at - received_at) * 1000, "ok": bool(ok)})
             return {"t": "input-ok", "s": session.name} if ok else {"t": "err", "m": detail}
 
         return await execute_durable_input_intent(

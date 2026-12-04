@@ -435,6 +435,9 @@ let hostBinarySlots = null;
 // quiet one. The cost of being wrong is bounded to one health field, and inventing an idle exemption for
 // a condition muxd does not have would suppress the only symptom the 3-day stall produced.
 const HOST_FRAME_STALE_MS = Math.max(1000, Number(process.env.MUX_HOST_FRAME_STALE_MS) || 15000);
+// Instrumentation is deliberately inert unless enabled: the hot path pays only this startup boolean.
+const MUX_INSTRUMENT = /^(1|true|yes)$/i.test(process.env.MUX_INSTRUMENT || '');
+function instr(record) { if (MUX_INSTRUMENT) console.log('INSTR ' + JSON.stringify(record)); }
 let hostFrame = { helloAt: 0, sessionsAt: 0 };
 const hostInputOrigins = new Map();
 function rememberHostInputOrigin(key, clientId) {
@@ -450,14 +453,17 @@ function sendHost(obj) { if (hostUp()) { try { hostWs.send(JSON.stringify(obj));
 // this session has a slot, the bytes go as one binary frame with no base64 in either direction. A session
 // with no slot (created since the last hello) falls back to the JSON frame, which is also the only format
 // an old muxd understands — so the capability gate and the slot check are the whole compatibility story.
-function sendHostInput(name, channelId, body) {
+function sendHostInput(name, channelId, body, rid = '') {
   if (!hostUp()) return false;
-  const index = hostBinarySlots ? hostBinarySlots.names.get(name) : undefined;
-  if (index !== undefined) {
-    const frame = encodeHostBinary('i', index, body);
-    if (frame) { try { hostWs.send(frame); return true; } catch {} }
+  // Keep instrumented input on JSON: `rid` is additive and old muxds already accept it.
+  if (!rid) {
+    const index = hostBinarySlots ? hostBinarySlots.names.get(name) : undefined;
+    if (index !== undefined) {
+      const frame = encodeHostBinary('i', index, body);
+      if (frame) { try { hostWs.send(frame); return true; } catch {} }
+    }
   }
-  return sendHost({ t: 'i', s: name, channelId, d: Buffer.from(body).toString('base64') });
+  return sendHost({ t: 'i', s: name, channelId, ...(rid ? { rid } : {}), d: Buffer.from(body).toString('base64') });
 }
 function sendHostInputRedraw(name) {
   if (!hostUp()) return false;
@@ -5416,23 +5422,29 @@ wss.on('connection', async (ws, req) => {
     ws.on('message', m => {
       const s = m.toString();
       if (s[0] === 'i') {
+        const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
+        // Plain legacy input has no request id on its established wire shape. Signed input below
+        // carries auth.intentId and is the end-to-end keyed path; do not mutate this frame to invent one.
         rememberHostInputOrigin(name + ':', client.id);
         if (!sendHostInput(name, client.id, Buffer.from(s.slice(1), 'utf8'))) {
           try { ws.close(1013, 'PC mux host offline'); } catch {}
           return;
         }
+        if (MUX_INSTRUMENT) instr({ path: 'input', rid: '', relayReceivedMs: receivedAt, relayForwardedMs: performance.now(), relayForwardMs: performance.now() - receivedAt });
         client.lastActive = Date.now(); return;
       }
       // 'I' signed input, 'L' signed lease op. The relay forwards the client's exact bytes: it has
       // no key to re-sign with, so any edit here would invalidate the proof rather than forge it.
       if (s[0] === 'I' || s[0] === 'L') {
+        const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
         const raw = s.slice(1);
         const out = s[0] === 'I'
           ? (leaseConduit.forwardSignedInput(name, raw) || leaseConduit.forwardDeliberateSend(name, raw))
           : leaseConduit.forwardSignedLeaseOp(name, raw);
         if (!out) return;                                   // unproven frame: dropped, never repaired
+        const instrumentRid = out.t === 'i' ? String(out.auth && out.auth.intentId || out.rid || '') : '';
         if (out.t === 'i') {
-          const intentId = String(out.auth && out.auth.intentId || '');
+          const intentId = instrumentRid;
           rememberHostInputOrigin(name + ':' + intentId, client.id);
         }
         if (out.t === 'i' && !hostSupportsCap('inputDurable')) {
@@ -5442,6 +5454,11 @@ wss.on('connection', async (ws, req) => {
           out.d = bodyB64;
         }
         if (!sendHost(out)) { try { ws.close(1013, 'PC mux host offline'); } catch {} return; }
+        if (MUX_INSTRUMENT && out.t === 'i') {
+          const forwardedAt = performance.now();
+          // These relay timestamps share one monotonic clock; client and muxd absolute timestamps do not.
+          instr({ path: 'input', rid: instrumentRid, relayReceivedMs: receivedAt, relayForwardedMs: forwardedAt, relayForwardMs: forwardedAt - receivedAt });
+        }
         client.lastActive = Date.now(); return;
       }
       handleClientMsg(name, client, s);
