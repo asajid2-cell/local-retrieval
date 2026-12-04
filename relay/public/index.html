@@ -4072,7 +4072,15 @@ function ownerClickPane(){
     if(!current || !isVisibleOwner()) return false;   // the pane the browser is actually showing as owner
     const s = findSession(current);
     if(!s) return false;
-    return !!s.hasCommand && !s.shellOnly;            // an app behind it, never a bare shell's stdin
+    if(!!s.hasCommand && !s.shellOnly) return true;   // an app behind it, never a bare shell's stdin
+    // A teed tab is LAUNCHED as a plain shell and the agent is typed in afterwards, so hasCommand stays
+    // false even while an interactive agent owns the screen. Measured live (2026-12-03): the gateway sends
+    // no mouse DECSET at all, yet it consumes SGR clicks - that is how the leaf carousel works - so the
+    // arm state can never be the proof on exactly these tabs. muxd's process probe names the deepest
+    // descendant of the tab's child; the relay exposes agentUnderShell only when that pid differs from the
+    // child itself, i.e. an interactive agent is running UNDER the shell rather than a bare prompt sitting
+    // there. That, or a parsed carousel, is what makes a tap safe here.
+    return s.agentUnderShell === true;
   }catch(e){ return false; }
 }
 function clickForwardable(){ return appTakesMouse() || ownerClickPane(); }

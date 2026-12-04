@@ -9,7 +9,7 @@
 // RECEIVES: a gesture that looks right on screen but sends nothing (or the wrong cell) is the defect.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
+const { RelayHarness, freePort, launchBrowser, waitFor, HOST_CAPS } = require('./harness');
 
 const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
 const TEST_TIMEOUT_MS = 15000;
@@ -34,7 +34,7 @@ async function boot(t, opts) {
   harness.fixedPort = await freePort();
   harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
   await harness.start();
-  const host = await harness.connectHost(opts.sessions);
+  const host = await harness.connectHost(opts.sessions, opts.caps ? { caps: opts.caps } : {});
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'en-US',
   });
@@ -344,6 +344,51 @@ test('an unarmed owner app clicks via the owner proof; an echo latches the leak 
     await tapAt(page, point.x, point.y);
     await page.waitForTimeout(300);
     assert.deepEqual(inputFrames(host, mark), [], 'a latched pad must send nothing until a fresh DECSET');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 4b. The teed-tab case: launched as a plain shell, agent typed in afterwards. hasCommand is false and
+// shellOnly is true, and the app never sends a DECSET - but it consumes SGR clicks (the carousel proves
+// it). Fresh process truth naming a descendant BELOW the tab's child is the proof that authorises the tap.
+test('an unarmed shell-launched agent clicks via process proof, not hasCommand', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    caps: [...HOST_CAPS, 'agentTruth'],
+    sessions: [{
+      name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24,
+      hasCommand: false, shellOnly: true, ready: true, owner: true, kind: 'local-tab', childPid: 500,
+      agentStateSource: 'process',
+      agentTruth: { procAlive: true, cpuActiveRecent: false, exe: 'claude.exe', agentPid: 8123,
+                    checkedUtc: new Date().toISOString() },
+    }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    await enablePad(page);
+    // The relay derives this from fresh truth + childPid; if it never reached the page the tap below
+    // would be inert for the wrong reason, so pin the fact the rule reads.
+    const proved = await page.evaluate(() => {
+      const s = window._sessions && window._sessions.find(x => x.name === 'pad');
+      return s ? { agentUnderShell: s.agentUnderShell, shellOnly: s.shellOnly } : null;
+    });
+    assert.deepEqual(proved, { agentUnderShell: true, shellOnly: true },
+      'the row must carry process proof for a shell-launched agent');
+
+    const point = await crossPoint(page);
+    const cell = await crossCell(page, point);
+    const mark = host.messages.length;
+    await tapAt(page, point.x, point.y);
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'process-proof tap report');
+    assert.equal(frames.length, 1, `a process-proven tap must send one frame, got ${JSON.stringify(frames)}`);
+    assert.ok(SGR_PAIR.test(frames[0]), `report is not a press+release: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(SGR_PAIR.exec(frames[0])[1]), cell.col + 1, 'process-proof column');
   } finally {
     await teardown(ctx);
   }
