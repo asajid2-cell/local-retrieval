@@ -1395,12 +1395,31 @@ function clickPtyCell(row, col, label, fromCarousel){
   if(!current) return false;
   try{
     const armed = appTakesMouse();
+    // The leak latch binds the carousel path too. A shell that echoed our last report back has proven it
+    // is NOT reading the mouse, and that outranks the picture on screen until a fresh DECSET re-arms.
+    const leaked = !!(mouseGuard.leakBlocked && mouseGuard.leakBlocked());
+    if(leaked){
+      flash('Pointer input is paused: the session echoed a click back - switching leaves needs the terminal');
+      return false;
+    }
     const provenByCarousel = !!fromCarousel && isVisibleOwner();
     if(!armed && !provenByCarousel){
       flash('This app has not armed pointer input - switching leaves needs the terminal');
       return false;
     }
-    const row1=(row|0)-(term.buffer.active.viewportY|0)+1;
+    // The click is placed against the viewer's viewport, so the cell must be ON it. A reader who scrolled
+    // the mirror back has the bar off screen; the bar is a cell of the app's LIVE screen, so bring the
+    // mirror back to the live screen and place the click there. A row that is not on the live screen
+    // either (scrolled into history) is refused - a click at an off-screen row lands on something else.
+    const buf=term.buffer.active;
+    let row1=(row|0)-(buf.viewportY|0)+1;
+    if(!(row1>=1 && row1<=term.rows)){
+      const live=(row|0)-(buf.baseY|0)+1;
+      if(live>=1 && live<=term.rows){
+        try{ term.scrollToBottom(); }catch(e){}
+        row1=(row|0)-(term.buffer.active.viewportY|0)+1;
+      }
+    }
     const col1=(col|0)+1;
     if(!(row1>=1 && row1<=term.rows && col1>=1 && col1<=term.cols)){ flash('That leaf row is not on the live screen'); return false; }
     const at='\x1b[<0;'+col1+';'+row1;
@@ -1412,8 +1431,33 @@ function clickPtyCell(row, col, label, fromCarousel){
     return true;
   }catch(e){ flash('Could not tap the leaf bar'); return false; }
 }
-function tapThreadLeaf(leaf){ if(!leaf) return; clickPtyCell(leaf.row, leaf.col, leaf.label, true); }
-function tapThreadCell(cell){ if(!cell) return; clickPtyCell(cell.row, cell.col, '', true); }
+// A chip is drawn from one parse and tapped after others: the app repaints its bar at a new row (a scroll,
+// a resize) with the same labels, and a chip that kept its old cell clicked a conversation row instead.
+// So the target is re-read from the screen as it is NOW, and a leaf that is no longer there is not tapped.
+function currentLeafBar(){
+  try{
+    if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen) return null;
+    const buf=threadRowsFromBuffer();
+    const s=MuxThreads.inspectScreen(buf.rows, buf.kind, term.cols);
+    return (s && s.chrome && s.chrome.leafBar) || null;
+  }catch(e){ return null; }
+}
+function tapThreadLeaf(leaf, idx){
+  if(!leaf) return;
+  const bar=currentLeafBar();
+  const now=(bar && bar.leaves) || [];
+  const same=now.filter(l=>l.label===leaf.label);
+  const lf=same.length>1 ? (now[idx] && now[idx].label===leaf.label ? now[idx] : same[0]) : same[0];
+  if(!lf){ flash('That leaf is no longer on the live screen'); return; }
+  if(lf.active) return;
+  clickPtyCell(lf.row, lf.col, lf.label, true);
+}
+function tapThreadArrow(which){
+  const bar=currentLeafBar();
+  const cell=bar && bar.arrows && bar.arrows[which];
+  if(!cell){ flash('The leaf bar is no longer on the live screen'); return; }
+  clickPtyCell(cell.row, cell.col, '', true);
+}
 
 let threadNavSig='';
 // TWO KINDS OF SWITCH, and they are not interchangeable:
@@ -1430,7 +1474,8 @@ function renderThreadNav(name, chrome){
   const bar=canLeaves ? ((chrome && chrome.leafBar) || null) : null;
   const leaves=(bar && bar.leaves) || [];
   const sig=name+'|'+sessions.map(s=>s.name+':'+(s.state||'')+':'+(s.unread?'u':'')+(s.name===current?'*':'')).join(',')+'|'
-    +leaves.map(l=>l.label+':'+(l.active?'*':'')).join(',')+'|'+!!(bar&&bar.arrows)+'|'+(canLeaves?'L':'x');
+    +leaves.map(l=>l.label+':'+(l.active?'*':'')+'@'+l.row+','+l.col).join(',')+'|'
+    +(bar&&bar.arrows ? bar.arrows.prev.row+','+bar.arrows.prev.col+'>'+bar.arrows.next.col : '')+'|'+(canLeaves?'L':'x');
   if(sig===threadNavSig) return;
   threadNavSig=sig;
   host.innerHTML='';
@@ -1443,10 +1488,11 @@ function renderThreadNav(name, chrome){
       const prev=document.createElement('button');
       prev.type='button'; prev.className='tchip arrow'; prev.textContent='‹';
       prev.title='Previous leaf'; prev.setAttribute('aria-label','Previous leaf');
-      prev.onclick=()=>tapThreadCell(bar.arrows.prev);
+      prev.onclick=()=>tapThreadArrow('prev');
       host.appendChild(prev);
     }
-    for(const lf of leaves){
+    for(let li=0; li<leaves.length; li++){
+      const lf=leaves[li];
       const b=document.createElement('button');
       b.type='button'; b.className='tchip leaf'+(lf.active?' active':'');
       b.dataset.leaf=lf.name||lf.label;
@@ -1454,14 +1500,14 @@ function renderThreadNav(name, chrome){
       const nm=document.createElement('span'); nm.className='nm'; nm.textContent=lf.label;
       b.appendChild(nm);
       if(lf.state){ const st=document.createElement('span'); st.className='tstate'; st.textContent=lf.state; b.appendChild(st); }
-      b.onclick=()=>{ if(!lf.active) tapThreadLeaf(lf); };
+      b.onclick=()=>{ if(!lf.active) tapThreadLeaf(lf, li); };
       host.appendChild(b);
     }
     if(bar && bar.arrows){
       const next=document.createElement('button');
       next.type='button'; next.className='tchip arrow'; next.textContent='›';
       next.title='Next leaf'; next.setAttribute('aria-label','Next leaf');
-      next.onclick=()=>tapThreadCell(bar.arrows.next);
+      next.onclick=()=>tapThreadArrow('next');
       host.appendChild(next);
     }
     const sep=document.createElement('span'); sep.className='tsep'; host.appendChild(sep);
@@ -1623,7 +1669,13 @@ function renderThreads(force){
   // the accumulation and the rendered list are keyed by session AND leaf. Without that, switching leaves
   // left the previous leaf's turns on screen and merged the two transcripts.
   const activeLeaf=((screen.chrome&&screen.chrome.leafBar&&screen.chrome.leafBar.leaves)||[]).find(l=>l.active);
-  const leafKey=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : '';
+  // A leaf change is real only when the active leaf is POSITIVELY identified (its box drawn inverse). A
+  // frame with no inverse - the bar mid-repaint, or hidden under a picker - says nothing about which leaf
+  // this is, so the current key stands. Keying such a frame '' wiped the list, jumped a scrolled reader to
+  // the bottom, and pooled every unidentified frame into one transcript. The kept key is only ever this
+  // session's own: a session switch starts again from ''.
+  const sameSession=threadsRenderedFor===current+'#'+threadLeafKey;
+  const leafKey=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : (sameSession ? threadLeafKey : '');
   const accKey=current+'#'+leafKey;
   if(threadLeafKey!==leafKey || threadsRenderedFor!==accKey){
     threadLeafKey=leafKey; threadsRenderedFor=accKey;
@@ -4308,6 +4360,9 @@ function createMouseGuard(){
   return {
     ingestOutput, noteForwarded, reset,
     inputAllowed: () => !blocked && tracking(),
+    // The latch alone, for a forwarder that does not need an arm (a proven carousel cell): an echo still
+    // stops it, and only a fresh DECSET or a re-attach clears it.
+    leakBlocked: () => blocked,
     focusReporting: () => focusOn,
     mouseActive,
     stats: () => ({ tracking:tracking(), mouseActive:mouseActive(), blocked, leaks, pending:pending.length, modes:Object.keys(modes).map(Number) }),

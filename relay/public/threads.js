@@ -153,9 +153,20 @@
   //   numbered   23 htv-lanes                     (a numbered member)
   //   bare       sndo / harmonizer-suite          (one token; spaces allowed only when geometry vouches
   //                                                for the box)
-  // Anything carrying sentence punctuation - parentheses, quotes, commas, a full stop mid-item - is prose.
-  var LEAF_ITEM = /^(?:\[?Leaf\s+\d+\s*:\s*[^()",\]]*\]?|\d+\s+[^()",]+|[A-Za-z0-9][A-Za-z0-9_.:\/ -]{0,39}(?:\s+\u00b7\s+(?:working|approval|failed|idle|queued))?)$/;
+  // Anything carrying sentence punctuation - quotes, commas, an unbalanced parenthesis - is prose.
+  //
+  // A box is TRUNCATED with an ellipsis when its item is wider than W, and the cut lands wherever it lands:
+  // inside a bare matriarch name ("harmonizer-suite-lo…"), inside the state suffix ("sndo · wo…"), or
+  // inside a parenthesis ("22 fix (very-lo…"). Each of those is still one leaf, and refusing it made the
+  // whole bar vanish. A member name may carry a balanced parenthesis ("22 fix (v2)"); a sentence fragment
+  // still cannot, because it would need quotes, commas, or an unclosed paren that is not the truncation.
+  var ITEM_STATE = '(?:\\s+\\u00b7(?:\\s+(?:working|approval|failed|idle|queued)|\\s*[a-z]*\\u2026))?';
+  var ITEM_NUMBERED = '\\d+\\s+(?:[^()",\\u2026]|\\([^()",\\u2026]*(?:\\)|\\u2026$))+\\u2026?';
+  var LEAF_ITEM = new RegExp('^(?:\\[?Leaf\\s+\\d+\\s*:\\s*[^()",\\]]*\\]?|' + ITEM_NUMBERED +
+    '|[A-Za-z0-9][A-Za-z0-9_.:\\/ -]{0,39}\\u2026?' + ITEM_STATE + ')$');
   var LEAF_ITEM_BARE = /^(?:\[?Leaf\s+\d+\s*:\s*[^()",\]]*\]?|\d+\s+[^()",]+|[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,31}(?:\s+\u00b7\s+(?:working|approval|failed|idle|queued))?)$/;
+  // A truncated state suffix names no state; it is cut from the label so the chip shows the leaf's name.
+  var CUT_STATE = /\s+\u00b7\s*[a-z]*\u2026$/i;
   function leavesLookLikeLeaves(leaves, re) {
     if (!leaves.length) return false;
     for (var i = 0; i < leaves.length; i++) if (!re.test(leaves[i].label)) return false;
@@ -169,6 +180,9 @@
     if (!(cols | 0)) return null;
     var open = raw.indexOf('\u2039'), close = raw.lastIndexOf('\u203a');
     if (open < 0 || close < 0 || close <= open) return null;
+    // A BAR STARTS AT ITS LEFT ARROW. The gateway pads the row and draws the arrow; a sentence that only
+    // contains one ("Step 1 check: ‹ deploy-check ›") is prose, and its chip would tap a word.
+    if (!/^\s*$/.test(raw.slice(0, open))) return null;
     // A BAR ENDS AT ITS RIGHT ARROW. Only the count the gateway prints beside it may follow. A sentence
     // that quotes a carousel ("‹ 22 name › means the second leaf") is prose, not a bar.
     if (!/^\s*(?:All\s+\d+)?\s*$/.test(raw.slice(close + 1))) return null;
@@ -184,6 +198,7 @@
         var state = null;
         var sm = /\s+\u00b7\s+(working|approval|failed|idle|queued)\s*$/i.exec(text);
         if (sm) { state = sm[1].toLowerCase(); text = text.slice(0, sm.index).replace(/\s+$/, ''); }
+        else if (CUT_STATE.test(text)) text = text.replace(CUT_STATE, '');
         var num = null, name = text;
         var nm = /^(\d+)\s+(.*)$/.exec(text);
         if (nm) { num = Number(nm[1]); name = nm[2]; }
@@ -259,6 +274,15 @@
     // token here because there is no column geometry to say where one item ends; a name with spaces can
     // only be trusted from the fixed-width parse above.
     if (!leavesLookLikeLeaves(leaves, LEAF_ITEM_BARE)) return null;
+    // A DELIMITED ROW STILL NEEDS LEAF EVIDENCE. "<div>", "<AlternateScreen>" and "<https://example.com/x>"
+    // are one bare token between angle brackets - markup and links an agent prints all the time. A bar
+    // either carries the gateway's count ("All N") or names at least one leaf by its prefix or number.
+    var counted = /All\s+\d+/i.test(m[3]);
+    var named = false;
+    for (var ln = 0; ln < leaves.length; ln++) {
+      if (/^\[?Leaf\s+\d+\s*:/i.test(leaves[ln].label) || /^\d+\s+\S/.test(leaves[ln].label)) { named = true; break; }
+    }
+    if (!counted && !named) return null;
     var explicitCount = 0, leafPrefixCount = 0;
     for (var li = 0; li < leaves.length; li++) {
       if (leaves[li]._explicit) explicitCount++;
