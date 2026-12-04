@@ -581,6 +581,9 @@ function normalizeHostSession(s) {
   const hasCommand = !!s.hasCommand;
   const shellOnly = Object.prototype.hasOwnProperty.call(s, 'shellOnly') ? !!s.shellOnly : (alive && !hasCommand);
   const value = {
+    // The child app's own tab title (OSC 0/1/2 through the tee), i.e. the name the local terminal shows.
+    // Display only, bounded and control-free; `name` stays the identity every request addresses.
+    title: String(s.title || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120),
     alive, created: s.created || 0, lastOut: s.lastOut || 0, tail: String(s.tail || ''),
     cols: clampTermDimension(s.cols, 0, MAX_TERM_COLS),
     rows: clampTermDimension(s.rows, 0, MAX_TERM_ROWS),
@@ -1198,7 +1201,7 @@ function listSessions() {
       const dormant = !alive;
       const detachedLocal = dormant && locallyRunningMuxName(name);
       const attn = attentionStatusForHosted(name, h, { dormant, detachedLocal });
-      list.push({ name, windows: 1, created: h.created || 0, attached, activity: h.lastOut || 0,
+      list.push({ name, title: String(h.title || ''), windows: 1, created: h.created || 0, attached, activity: h.lastOut || 0,
                   state: attn.state, agentState: attn.agentState, agentLabel: attn.agentLabel,
                   agentDetail: attn.agentDetail, agentConfidence: attn.agentConfidence,
                   needsAttention: !!attn.needsAttention, lastOutAgeMs: attn.lastOutAgeMs,

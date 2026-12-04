@@ -134,6 +134,16 @@ internal sealed class MuxLink : IDisposable
         };
     }
 
+    // The child app set a new tab title (OSC 0/1/2). It rides the text queue so it can never reorder
+    // against an input ack, and it is dropped by the same bounded queue as every other control frame.
+    public void SendTitle(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return;
+        var frame = "{\"t\":\"title\",\"title\":" + JsonSerializer.Serialize(title) + "}";
+        _outText.Enqueue(frame);
+        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
     private void OnRemoteInputWritten(string rid, bool ok)
     {
         var frame = "{\"t\":\"inputResult\",\"rid\":" + JsonSerializer.Serialize(rid) +

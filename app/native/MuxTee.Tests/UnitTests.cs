@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using MuxTee;
 
 namespace MuxTee.Tests;
@@ -160,6 +161,46 @@ public class UnitTests
     {
         var spec = new LaunchSpec { Image = "pwsh", Args = new[] { "-NoLogo", "-Command", "echo hi" } };
         Assert.AreEqual("pwsh -NoLogo -Command \"echo hi\"", ChildProcess.BuildCommandLine(spec));
+    }
+
+    // The tab title is the name the local terminal shows; the phone must read the same one. OSC 0/1/2 set
+    // it, BEL and ST both terminate, and a title can be split across arbitrary output chunks.
+    [TestMethod]
+    public void TitleTracker_ReadsOscZeroOneAndTwo_BelAndSt()
+    {
+        var t = new TitleTracker();
+        Assert.AreEqual("snap", t.Feed(Encoding.ASCII.GetBytes("\x1b]0;snap\x07")));
+        Assert.AreEqual("snap", t.Title);
+        Assert.AreEqual("htv", t.Feed(Encoding.ASCII.GetBytes("\x1b]2;htv\x1b\\")));
+        Assert.AreEqual("htv", t.Title);
+        // OSC 1 is the icon name; a terminal still shows it as the tab label.
+        Assert.AreEqual("icon", t.Feed(Encoding.ASCII.GetBytes("\x1b]1;icon\x07")));
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]2;icon\x07")), "an unchanged title is not a change");
+    }
+
+    [TestMethod]
+    public void TitleTracker_IgnoresOtherOscAndSplitChunks()
+    {
+        var t = new TitleTracker();
+        // OSC 8 hyperlink, OSC 52 clipboard and OSC 133 prompt marks are not titles.
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]8;;https://x\x07")));
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]52;c;QUJD\x07")));
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]133;A\x07")));
+        Assert.AreEqual("", t.Title);
+        // Split mid-sequence: the tracker is stateful across chunks, as T1's 64 KiB reads are arbitrary.
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]2;my ta")));
+        Assert.AreEqual("my tab", t.Feed(Encoding.ASCII.GetBytes("b\x07")));
+    }
+
+    [TestMethod]
+    public void TitleTracker_CleansControlCharactersAndCapsLength()
+    {
+        var t = new TitleTracker();
+        Assert.AreEqual("safe title", t.Feed(Encoding.ASCII.GetBytes("\x1b]2;  safe\t title \x01 \x07")));
+        var longTitle = new string('x', 300);
+        var got = t.Feed(Encoding.ASCII.GetBytes("\x1b]2;" + longTitle + "\x07"));
+        Assert.IsNotNull(got);
+        Assert.AreEqual(120, got!.Length);
     }
 
     [TestMethod]

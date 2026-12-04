@@ -3156,6 +3156,9 @@ class Session:
         custody_refresh(self)
         self.child_pid = 0
         self.child_start_token = ""
+        # The child app's own tab title (OSC 0/1/2, reported by the tee). Display only: `name` stays the
+        # stable identity the relay and muxd address. Empty until the app sets one.
+        self.title = ""
         self.stop_disposition = ""
         self.generation_id = "g" + os.urandom(16).hex()
         self.operation_key = ""
@@ -3640,6 +3643,9 @@ class OwnerSession:
         custody_refresh(self)
         self.child_pid = 0
         self.child_start_token = ""
+        # The child app's own tab title (OSC 0/1/2, reported by the tee). Display only: `name` stays the
+        # stable identity the relay and muxd address. Empty until the app sets one.
+        self.title = ""
         self.stop_disposition = ""
         self.generation_id = "g" + os.urandom(16).hex()
         self.operation_key = ""
@@ -4749,6 +4755,18 @@ def session_agent_status(sess, alive=None, tail=None, now=None):
             "agentConfidence": "medium", "needsAttention": True,
             "lastOutAgeMs": int(max(0.0, last_age) * 1000)}
 
+def owner_apply_title(owner, message):
+    """Record the child app's own tab title (OSC 0/1/2, relayed by the tee).
+
+    Display only: `name` stays the identity every request addresses. Bounded and stripped here as well as
+    in the tee, because this is a value that crosses a process boundary. Returns True on a real change."""
+    title = str(message.get("title", "") or "").strip()[:120]
+    if not title or title == getattr(owner, "title", ""):
+        return False
+    owner.title = title
+    return True
+
+
 def session_payload(name, sess):
     alive = False
     try: alive = bool(sess.alive())
@@ -4779,7 +4797,8 @@ def session_payload(name, sess):
         agent_truth, agent_source = session_agent_truth(sess)
     except Exception:
         agent_truth, agent_source = dict(AGENT_TRUTH_UNKNOWN), "heuristic"
-    return {"name": name, "alive": alive, "created": int(sess.created * 1000),
+    return {"name": name, "title": str(getattr(sess, "title", "") or ""),
+            "alive": alive, "created": int(sess.created * 1000),
             "lastOut": int(sess.last_out * 1000), "cols": sess.cols, "rows": sess.rows,
             # Grid ownership. `owner` above is the historical bool ("this row is owner-backed"), so the
             # committed grid authority is ADDITIVE under distinct names: the relay reads these and a
@@ -4958,6 +4977,10 @@ async def serve_owner_connection(ws, first, sessions, outq, save_manifest, regis
             mt = m.get("t")
             if mt == "o":
                 owner.ingest(base64.b64decode(m.get("d", "")))
+            elif mt == "title":
+                # The tee saw the child app set OSC 0/1/2. Display only, so it is held in memory and
+                # picked up by the next list push; no manifest fsync on a title change.
+                owner_apply_title(owner, m)
             elif mt == "size":
                 # The pane changed (or this is the connect-time announcement): a local-ownership
                 # statement. It always bumps the epoch, so a late ack for a device pin cannot win.

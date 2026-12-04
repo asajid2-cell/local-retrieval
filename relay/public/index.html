@@ -1586,7 +1586,7 @@ function renderThreadNav(name, chrome){
     b.dataset.state=s.state||'white';
     b.title='Session (family): '+s.name;
     const dot=document.createElement('span'); dot.className='dot';
-    const nm=document.createElement('span'); nm.className='nm'; nm.textContent=s.name+(s.unread?' ·':'');
+    const nm=document.createElement('span'); nm.className='nm'; nm.textContent=tabLabel(s)+(s.unread?' ·':'');
     b.appendChild(dot); b.appendChild(nm);
     b.onclick=()=>{ if(s.name!==current) connect(s.name); };
     host.appendChild(b);
@@ -5448,6 +5448,10 @@ async function loadSessions(select){
   }
   if (!current && !list.length) setStatus('', 'No sessions — tap + to start one');
 }
+// The name a human reads for a tab: the app's own title (what the local terminal shows), falling back to
+// the stable session name when the app has set none. Identity - connect(), intents, API paths - always
+// uses s.name; this label is display only.
+function tabLabel(s){ return (s && (s.title || s.name)) || ''; }
 function renderTabs(){
   const list = window._sessions||[];
   const el = $('#tabs'); el.innerHTML='';
@@ -5459,14 +5463,14 @@ function renderTabs(){
     const st = s.agentLabel || {green:'agent working',yellow:'waiting for you',red:'agent stopped/blocker',detached:'detached local agent',dormant:'dormant',white:'plain shell — no agent'}[s.state||'white'];
     const detail = s.agentDetail ? ' · '+s.agentDetail : '';
     const conf = s.agentConfidence ? ' · '+s.agentConfidence+' confidence' : '';
-    t.title = s.name + (st?' · '+st:'') + detail + conf;
+    t.title = tabLabel(s) + (s.title && s.title!==s.name ? ' ('+s.name+')' : '') + (st?' · '+st:'') + detail + conf;
     const chips = `${s.hosted?'<span class="pcchip" title="Runs on your PC — survives network/VPS failures">PC</span>':''}`+
       `${s.localTab?'<span class="pcchip localtab" title="A teed PC tab (muxtee) — this is a local terminal on your PC, mirrored here. It is not a mux session and cannot be relaunched from the web.">PC-TAB</span>':''}`+
       `${s.legacyTwin?'<span class="pcchip legacy" title="Legacy tmux session with the same name exists on the VPS">TWIN</span>':''}`+
       `${s.legacyBlocked?'<span class="pcchip legacy" title="Legacy tmux diagnostic only — relay refuses to attach/manage it">LEGACY</span>':''}`+
       MuxAttentionUi.attentionChipHtml(s);   // last: keeps '.pcchip' first for the STALE rewrite below
     t.innerHTML = `<span class="dot"></span><span class="nm"></span>${chips}<button class="kebab" tabindex="-1">⋯</button>`;
-    t.querySelector('.nm').textContent = s.name;
+    t.querySelector('.nm').textContent = tabLabel(s);
     // Per-tab tint (like a PowerShell tab color) + a resumed-remote marker (default magenta if no color set).
     const tintColor = s.tabColor || (s.tabKind==='remote-resumed' ? '#e879f9' : '');
     if (tintColor) { t.style.borderLeft = '3px solid '+tintColor; t.style.paddingLeft = 'calc(var(--sp3) - 1px)'; }
@@ -5523,7 +5527,7 @@ function openMenu(s, anchor){
     `<button data-a="color">🎨 Tab color</button>`+
     `<button data-a="copy">⧉ Copy link</button>`+
     `<button data-a="kill" class="danger">🗑 Kill session</button>`;
-  m.querySelector('.mtitle').textContent = s.name;
+  m.querySelector('.mtitle').textContent = tabLabel(s);
   const sync=m.querySelector('.msync');                                   // app-synced indicator (avoid drifting state)
   sync.textContent = _appLive ? 'Desktop projection synced' : 'Desktop projection unavailable; collections use PC authority';
   sync.className = 'msync '+(_appLive?'ok':'off');

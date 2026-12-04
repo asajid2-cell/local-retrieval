@@ -29,6 +29,10 @@ internal sealed class TeeEngine : IDisposable
     // MOUSE_EVENT in the encoding the child negotiated. Fed from T1; read from T2.
     private readonly ScreenModeTracker _screen = new();
 
+    // The child app's own tab title (OSC 0/1/2), so the phone can show the same name the local terminal
+    // shows instead of the tee's tab-<pid> identity. Fed from T1 beside the mode tracker.
+    private readonly TitleTracker _title = new();
+
     // Whether the tab's console is currently capturing the mouse (toggled by T1 to match _screen).
     private bool _mouseCapture;
 
@@ -150,6 +154,11 @@ internal sealed class TeeEngine : IDisposable
                 // Track the child's mouse modes for T2. The child's output is the only place the app says
                 // which mouse encoding it wants, and T1 is the one thread that sees every byte of it.
                 _screen.Feed(chunk);
+
+                // The app's own title is the name the local terminal shows on the tab. Report a change
+                // once, so the phone can use the same name; the link is optional while it reconnects.
+                var titleNow = _title.Feed(chunk);
+                if (titleNow is not null) Link?.SendTitle(titleNow);
 
                 // Mirror the child's mouse intent onto the tab's console: capture only while the child
                 // actually tracks the mouse, so a plain shell keeps native drag-select and scrollback
