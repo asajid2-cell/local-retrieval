@@ -2981,9 +2981,20 @@ const inputQueue = (function(){
 // a PROMISE (the buffer decides asynchronously whether it can hold the bytes), so a caller that needs the
 // truth awaits it instead of guessing from socket state.
 const inputSendProbe = { sink:null };
+// Opt-in local measurement only. With no ?instr=1, no ring or timing calls exist on the input path.
+const _muxInstrOn = /(?:^|[?&])instr=1(?:&|$)/.test(location.search);
+let _muxInstrPending = null;
+function muxInstrPaint(){
+  if(!_muxInstrOn || !_muxInstrPending) return;
+  const entry={..._muxInstrPending, clientPaintMs:performance.now()};
+  entry.clientSendToPaintMs=entry.clientPaintMs-entry.sendAt;
+  _muxInstrPending=null;
+  const ring=window.__muxInstr||(window.__muxInstr=[]); ring.push(entry); if(ring.length>200) ring.shift();
+  console.log('INSTR', entry);
+}
 const send = (t,d) => {
   let r;
-  if (ws && ws.readyState===1) { ws.send(t+d); r='sent'; }
+  if (ws && ws.readyState===1) { if(_muxInstrOn && t==='i') _muxInstrPending={path:'input',sendAt:performance.now()}; ws.send(t+d); r='sent'; }
   else if (t==='i' && inputQueue) r=inputQueue.capture(d, { kind:'input', scope:current });
   else r='dropped';
   if (inputSendProbe.sink) inputSendProbe.sink.push(r);
@@ -5319,7 +5330,7 @@ function connect(name, isRetry){
       const out = new Uint8Array(e.data);
       noteSessionOutput(out);   // mouse-mode tracking + leak detection, BEFORE the frozen path can swallow it
       if(isFrozen()){ bufferFrozenOutput(out); return; }   // FROZEN for selection: buffer output; a repaint would wipe the highlight
-      const wasBottom=atBottom(); enqueueTermWrite(out); markReadLive();
+      const wasBottom=atBottom(); enqueueTermWrite(out); muxInstrPaint(); markReadLive();
       // The conversation view reads the buffer, and xterm pauses painting while #term is hidden, so the
       // onRender hook cannot be its only trigger (see scheduleThreadsRender).
       if(typeof scheduleThreadsRender==='function') scheduleThreadsRender();

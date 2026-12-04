@@ -453,17 +453,14 @@ function sendHost(obj) { if (hostUp()) { try { hostWs.send(JSON.stringify(obj));
 // this session has a slot, the bytes go as one binary frame with no base64 in either direction. A session
 // with no slot (created since the last hello) falls back to the JSON frame, which is also the only format
 // an old muxd understands — so the capability gate and the slot check are the whole compatibility story.
-function sendHostInput(name, channelId, body, rid = '') {
+function sendHostInput(name, channelId, body) {
   if (!hostUp()) return false;
-  // Keep instrumented input on JSON: `rid` is additive and old muxds already accept it.
-  if (!rid) {
-    const index = hostBinarySlots ? hostBinarySlots.names.get(name) : undefined;
-    if (index !== undefined) {
-      const frame = encodeHostBinary('i', index, body);
-      if (frame) { try { hostWs.send(frame); return true; } catch {} }
-    }
+  const index = hostBinarySlots ? hostBinarySlots.names.get(name) : undefined;
+  if (index !== undefined) {
+    const frame = encodeHostBinary('i', index, body);
+    if (frame) { try { hostWs.send(frame); return true; } catch {} }
   }
-  return sendHost({ t: 'i', s: name, channelId, ...(rid ? { rid } : {}), d: Buffer.from(body).toString('base64') });
+  return sendHost({ t: 'i', s: name, channelId, d: Buffer.from(body).toString('base64') });
 }
 function sendHostInputRedraw(name) {
   if (!hostUp()) return false;
@@ -3916,7 +3913,14 @@ wssHost.on('connection', (ws, req) => {
         if (!req) continue;
         const committed = (v.gridEpoch | 0) === (req.epoch | 0)
           && (req.owner === 'local' ? v.gridOwner !== 'pin' : v.gridOwner === 'pin');
-        if (committed) st.gridReq = null;
+        if (committed) {
+          if (MUX_INSTRUMENT && req.instrSentAt) {
+            const committedAt = performance.now();
+            instr({ path: 'grid', epoch: req.epoch, relayRequestMs: req.instrSentAt,
+              relayCommitMs: committedAt, relayRequestToCommitMs: committedAt - req.instrSentAt });
+          }
+          st.gridReq = null;
+        }
       }
       // Anchor a new session, or one whose generation restarted, and forget vanished names. A
       // same-generation session keeps its running count: o frames for it may still be in flight.
@@ -4761,6 +4765,19 @@ function viewerBytes(data) {
 }
 function sendViewer(name, st, client, data, replayBurst = false) {
   if (client.removed || client.ws.readyState !== 1) return false;
+  if (MUX_INSTRUMENT && client.instrInput) {
+    const now = performance.now(), sample = client.instrInput;
+    client.instrInput = null;
+    instr({ path: 'input-echo', relayForwardedMs: sample.forwardedAt, relayFirstEchoMs: now,
+      relaySendToFirstEchoMs: now - sample.forwardedAt });
+  }
+  if (MUX_INSTRUMENT && client.instrAttach) {
+    const now = performance.now(), sample = client.instrAttach;
+    client.instrAttach = null;
+    instr({ path: 'attach', rid: sample.rid, relayRequestMs: sample.sentAt, relayFirstOutputMs: now,
+      relayRequestToFirstOutputMs: now - sample.sentAt });
+  }
+  if (client.removed || client.ws.readyState !== 1) return false;
   const limit = VIEWER_HIGH_WATER_BYTES + (replayBurst ? VIEWER_REPLAY_BURST_BYTES : 0);
   if (client.ws.bufferedAmount + viewerBytes(data) > limit) {
     removeViewer(name, st, client);
@@ -5017,6 +5034,7 @@ function requestSessionScrollback(name, st, client) {
   st.sbRid = 'sb' + Date.now().toString(36) + '-' + (++_scrollbackRequestSeq).toString(36);
   const rid = st.sbRid;
   if (sendHost({ t: 'sb', s: name, rid, max: HOST_SB_BYTES })) {
+    if (MUX_INSTRUMENT) client.instrAttach = { rid, sentAt: performance.now() };
     st.sbRequestTimer = setTimeout(() => {
       if (sessions.get(name) !== st || !st.sbInFlight || st.sbRid !== rid) return;
       clearScrollbackRequest(st);
@@ -5160,7 +5178,8 @@ function requestTabGrid(name, st, client, on) {
   // also dropped at every host boundary (see the reconnect hello), which is the same rule for a request
   // that was sent and then stranded by the link.
   if (!sendHost(frame)) return true;
-  st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false };
+  st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false,
+    ...(MUX_INSTRUMENT ? { instrSentAt: performance.now() } : {}) };
   return true;
 }
 function pinToDevice(name, client, on) {
@@ -5430,7 +5449,12 @@ wss.on('connection', async (ws, req) => {
           try { ws.close(1013, 'PC mux host offline'); } catch {}
           return;
         }
-        if (MUX_INSTRUMENT) instr({ path: 'input', rid: '', relayReceivedMs: receivedAt, relayForwardedMs: performance.now(), relayForwardMs: performance.now() - receivedAt });
+        if (MUX_INSTRUMENT) {
+          const forwardedAt = performance.now();
+          // Same relay clock. A plain deployed `i` has no join key, so transport stays byte-identical.
+          client.instrInput = { receivedAt, forwardedAt };
+          instr({ path: 'input', relayReceivedMs: receivedAt, relayForwardedMs: forwardedAt, relayForwardMs: forwardedAt - receivedAt });
+        }
         client.lastActive = Date.now(); return;
       }
       // 'I' signed input, 'L' signed lease op. The relay forwards the client's exact bytes: it has
