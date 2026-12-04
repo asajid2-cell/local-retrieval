@@ -895,6 +895,15 @@
     #app.mobile-view-keys .key { height:38px; min-width:40px; padding:0 10px; font-size:13px; }
     #app.mobile-view-keys .kmode { height:34px; min-width:34px; padding:0 8px; }
     #app.mobile-view-keys .kdiv { display:none; }
+    /* FIXED GEOMETRY. Switching a mode tab used to swap 7, 12 or 27 keys into a wrapping flow, so the panel
+       grew and shrank (361 -> 449 -> 273px) and the terminal above it was resized with every tap. The core
+       keys and the mode keys are now fixed-column grids and the mode keys live in a panel of ONE constant
+       height (two key rows) that scrolls vertically for the long modes, so no key press moves anything. */
+    #app.mobile-view-keys .kcore, #app.mobile-view-keys .kmodekeys { display:grid; flex:1 1 100%; gap:6px; align-content:start; }
+    #app.mobile-view-keys .kcore { grid-template-columns:repeat(4,minmax(0,1fr)); }
+    #app.mobile-view-keys .kmodekeys { grid-template-columns:repeat(6,minmax(0,1fr)); height:calc(2*38px + 6px); overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
+    #app.mobile-view-keys .kmodekeys.kcustom { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    #app.mobile-view-keys .kcore .key, #app.mobile-view-keys .kmodekeys .key { min-width:0; padding:0 4px; white-space:nowrap; overflow:hidden; }
     #app.zen #mobileNav, #app.zen #status, #app.zen #keybar, #app.zen #quickkeys { display:none; }
     #app.zen { grid-template-rows:auto minmax(0,1fr); grid-template-areas:"topbar" "term"; }
     /* BOTTOM BAR HIDDEN (the #navtoggle button). Each view mode names the bar in its own row list, so the
@@ -1248,7 +1257,7 @@ function setMobileView(view, persist=true){
     // repaints the rows xterm drew while this view was display:none. Only when the terminal was actually
     // AWAY — a redundant re-set (a boot sync, a media-query refresh) has no stale frame to answer for.
     const heal = wasTerminalHidden;
-    setTimeout(()=>{ applyViewport(); if(heal) healTerminalSurface('mobile-view-'+view); try{ term.focus(); }catch(e){} }, 60);
+    setTimeout(()=>{ applyViewport(); if(heal) healTerminalSurface('mobile-view-'+view); try{ if(view!=='keys') term.focus(); }catch(e){} }, 60);
   }
 }
 // ---- threads: the same session bytes, rendered as a conversation ---------------------------------------
@@ -5976,9 +5985,15 @@ function seqForKey(k){
   if(k==='bksp') return mods.alt ? '\x1b\x7f' : '\x7f';
   return '';
 }
-function sendKey(k){ const s=seqForKey(k); clearMods(); if(s) send('i',s); term.focus(); }
-function sendChar(ch){ const out=applyModsToChar(ch); clearMods(); send('i',out); term.focus(); }
-function sendRaw(seq){ clearMods(); send('i',seq); term.focus(); }   // a ctrl-shortcut that already IS the combo
+// A key press must not decide whether the soft keyboard is up. On a phone the keyboard belongs to whoever
+// focused the terminal on purpose, so a press only hands focus back to a terminal that already HAS it (a
+// no-op that keeps the keyboard open); it never focuses a blurred one. Desktop has no soft keyboard, so the
+// terminal keeps focus there and the user can carry on typing.
+function termHasFocus(){ const a=document.activeElement; return !!(a && a.classList && a.classList.contains('xterm-helper-textarea')); }
+function keepTypingFocus(){ if(!isMobile() || termHasFocus()) term.focus(); }
+function sendKey(k){ const s=seqForKey(k); clearMods(); if(s) send('i',s); keepTypingFocus(); }
+function sendChar(ch){ const out=applyModsToChar(ch); clearMods(); send('i',out); keepTypingFocus(); }
+function sendRaw(seq){ clearMods(); send('i',seq); keepTypingFocus(); }   // a ctrl-shortcut that already IS the combo
 // A QUICK KEY is the same bytes as sendKey, but it must not summon the soft keyboard on a phone. Pressing Esc
 // or an arrow is a command, not an invitation to type: the user is reading the screen, and focus() would throw
 // the keyboard back over it. On desktop the focus is what lets them keep typing, so it is kept there.
@@ -6009,7 +6024,7 @@ const KEYMODES = {
   sym: { kind:'char', items:['|','~','/','\\','-','_','=','+',':',';','"',"'",'`','*','&','#','@','$','%','(',')','[',']','{','}','<','>'] },
 };
 let kmode = LS.get('mux_kmode','ctl'); if(kmode!=='custom' && !KEYMODES[kmode]) kmode='ctl';
-async function pasteToTerm(){ try{ const t=await navigator.clipboard.readText(); if(t) term.paste(t); }catch(e){ openCompose(); } term.focus(); }
+async function pasteToTerm(){ try{ const t=await navigator.clipboard.readText(); if(t) term.paste(t); }catch(e){ openCompose(); } keepTypingFocus(); }
 function termVisibleText(){
   try{
     const b=term.buffer.active, start=b.viewportY, out=[];
@@ -6165,7 +6180,7 @@ function buildKeybar(){
   kb.appendChild(modg);
   kb.appendChild(kdivEl());
   // always-reachable core keys
-  const core=document.createElement('div'); core.className='kkeys';
+  const core=document.createElement('div'); core.className='kkeys kcore';
   [['Esc','esc'],['Tab','tab'],['⇧Tab','backtab'],['⏎','enter'],['↑','up'],['↓','down'],['←','left'],['→','right']]
     .forEach(([l,k])=> core.appendChild(mk(l,'core',()=>sendKey(k))));
   kb.appendChild(core);
@@ -6178,7 +6193,7 @@ function buildKeybar(){
   });
   kb.appendChild(modes);
   // mode keys
-  const keys=document.createElement('div'); keys.className='kkeys';
+  const keys=document.createElement('div'); keys.className='kkeys kmodekeys'+(kmode==='custom'?' kcustom':'');
   if(kmode==='custom'){
     const cbs=customButtons();
     if(!cbs.length){ const h=mk('+ create in ?','',openHelp); h.style.opacity='.75'; keys.appendChild(h); }
