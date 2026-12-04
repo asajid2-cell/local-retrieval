@@ -4084,14 +4084,27 @@ function clickForwardable(){ return appTakesMouse() || ownerClickPane(); }
 // latch - unchanged), a DRAG only moves the crosshair and emits nothing, and two fingers send wheel reports
 // at the crosshair through sendOwnerWheel (arm-only) or scroll this device's own scrollback when unarmed.
 // Local UI state only: no new wire kind, no persistence.
-function padScreenRect(){
+// The VISIBLE part of the grid. .xterm-screen is the WHOLE grid - on a phone a 138-column tab is ~828 px
+// wide inside a 366 px pane - so using its rect parked the crosshair off-screen and a tap named a column
+// nobody could see. The pad may only point at what is actually on screen: intersect the screen, the pane
+// and the viewport. An empty intersection (pane hidden mid-transition) falls back to the viewport centre.
+function padVisibleRect(){
   const scr=document.querySelector('#term .xterm-screen');
-  return scr ? scr.getBoundingClientRect() : null;
+  const host=document.getElementById('term');
+  if(!scr || !host) return null;
+  const s=scr.getBoundingClientRect(), t=host.getBoundingClientRect();
+  const left=Math.max(s.left, t.left, 0);
+  const top=Math.max(s.top, t.top, 0);
+  const right=Math.min(s.right, t.right, innerWidth);
+  const bottom=Math.min(s.bottom, t.bottom, innerHeight);
+  if(right-left<=0 || bottom-top<=0) return null;
+  return { left:left, top:top, right:right, bottom:bottom, width:right-left, height:bottom-top };
 }
 function padClamp(p){
-  const r=padScreenRect();
-  if(!r || !r.width || !r.height) return p;
+  const r=padVisibleRect();
+  if(!r) return p;                       // nothing visible: the caller's viewport centre is the fallback
   const m=8;
+  if(r.width<=2*m || r.height<=2*m) return { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 };
   return { x:Math.min(r.right-m, Math.max(r.left+m, p.x)), y:Math.min(r.bottom-m, Math.max(r.top+m, p.y)) };
 }
 function padDraw(){
@@ -4141,15 +4154,15 @@ function setPadMode(on){
   if(b) b.setAttribute('aria-pressed', on?'true':'false');
   padGest.active=false; padGest.two=false; padGest.onExit=false; padGest.accY=0;
   if(on){
-    const r=padScreenRect();
-    padPoint = (r && r.width) ? { x:r.left+r.width/2, y:r.top+r.height/2 } : { x:innerWidth/2, y:innerHeight/2 };
+    const r=padVisibleRect();
+    padPoint = r ? { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 } : { x:innerWidth/2, y:innerHeight/2 };
     padDraw(); padUpdateChip();
     // One layout turn after the chrome leaves, re-fit the pane to the reclaimed screen and re-centre.
     setTimeout(()=>{
       if(!padMode) return;
       try{ applyViewport(); doFit(); healTerminalSurface('padmode'); }catch(e){}
-      const rr=padScreenRect();
-      if(rr && rr.width) padPoint={ x:rr.left+rr.width/2, y:rr.top+rr.height/2 };
+      const rr=padVisibleRect();
+      if(rr) padPoint={ x:(rr.left+rr.right)/2, y:(rr.top+rr.bottom)/2 };
       padPoint=padClamp(padPoint); padDraw(); padUpdateChip();
     }, 60);
   } else {

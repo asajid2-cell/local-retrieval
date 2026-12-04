@@ -455,7 +455,75 @@ test('a panned tap reports the visually pointed cell, and zooming re-maps the cr
 });
 
 // ---------------------------------------------------------------------------------------------------
-// 7. Offline: the pad is local state, so the exit works with the socket gone.
+// 7. A grid wider than the pane. The .xterm-screen rect is the WHOLE 138-column grid (828px in the field
+// report), most of it outside a 390px phone. The pad must park and clamp the pointer on the VISIBLE
+// intersection, or the crosshair sits off-screen and a tap names a column the user cannot see - which is
+// the one rule the pad exists to keep.
+test('a grid wider than the pane keeps the crosshair and its tap on screen', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 138, rows: 40, hasCommand: true, shellOnly: false, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  const geom = () => page.evaluate(() => {
+    const scr = document.querySelector('#term .xterm-screen').getBoundingClientRect();
+    const termR = document.getElementById('term').getBoundingClientRect();
+    const cross = document.getElementById('padcross');
+    return {
+      scr: { left: scr.left, right: scr.right, width: scr.width },
+      term: { left: termR.left, right: termR.right, top: termR.top, bottom: termR.bottom },
+      cross: { x: parseFloat(cross.style.left), y: parseFloat(cross.style.top) },
+      vw: innerWidth, vh: innerHeight, cols: term.cols,
+    };
+  });
+  const inside = (g, x, y) =>
+    x >= 0 && x <= g.vw && y >= 0 && y <= g.vh
+    && x >= g.term.left && x <= g.term.right && y >= g.term.top && y <= g.term.bottom;
+  try {
+    await enablePad(page);
+    let g = await geom();
+    assert.ok(g.scr.width > g.term.right - g.term.left + 20,
+      `the fixture must be a grid wider than the pane (screen ${g.scr.width}px, pane ${g.term.right - g.term.left}px)`);
+    assert.ok(inside(g, g.cross.x, g.cross.y),
+      `the initial crosshair must be on screen and in the pane (cross ${g.cross.x},${g.cross.y}; viewport ${g.vw}x${g.vh}; pane ${JSON.stringify(g.term)})`);
+
+    // Shove the pointer hard right and down: a clamp must stop it at the visible edge, not the grid's.
+    await padEvent(page, 'touchstart', [touch(g.cross.x, g.cross.y)]);
+    await padEvent(page, 'touchmove', [touch(g.cross.x + 400, g.cross.y + 400)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(100);
+    g = await geom();
+    assert.ok(inside(g, g.cross.x, g.cross.y),
+      `after a hard drag the crosshair must stay on screen and in the pane (cross ${g.cross.x},${g.cross.y})`);
+
+    // A tap at that extreme must name a cell whose own client x is inside the pane and the viewport.
+    const mark = host.messages.length;
+    await tapAt(page, g.cross.x, g.cross.y);
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'extreme tap report');
+    const m = SGR_PAIR.exec(frames[0]);
+    assert.ok(m, `extreme tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
+    const cell = await page.evaluate(col1 => {
+      const scr = document.querySelector('#term .xterm-screen').getBoundingClientRect();
+      const termR = document.getElementById('term').getBoundingClientRect();
+      const cellW = scr.width / term.cols;
+      const x = scr.left + (col1 - 1) * cellW;
+      return { x, right: x + cellW, termLeft: termR.left, termRight: termR.right, vw: innerWidth };
+    }, Number(m[1]));
+    assert.ok(cell.x >= cell.termLeft - 1 && cell.right <= cell.termRight + 1,
+      `the tapped cell must be inside the pane (cell ${cell.x}-${cell.right}, pane ${cell.termLeft}-${cell.termRight})`);
+    assert.ok(cell.x >= 0 && cell.x <= cell.vw,
+      `the tapped cell must be inside the viewport (cell left ${cell.x}, viewport ${cell.vw})`);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 8. Offline: the pad is local state, so the exit works with the socket gone.
 test('the pad exits while the relay socket is down', async t => {
   const ctx = await boot(t, {
     session: SESSION,
