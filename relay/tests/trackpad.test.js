@@ -429,6 +429,43 @@ test('armed two-finger scroll sends one wheel per notch; unarmed scroll moves th
   }
 });
 
+// Three fingers are this device's scrollback, ALWAYS - even when the app has taken the mouse. An app that
+// asks for the wheel is free to ignore it; without this escape a phone cannot reach rows below the pane
+// (or a button at the bottom of the app's screen), and two-finger scrolling would look simply dead.
+test('three-finger scroll moves the local viewport even when the app takes the mouse', async t => {
+  const lines = Array.from({ length: 200 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    // The app takes the mouse (two-finger goes to it as a wheel report) and paints a normal buffer with
+    // real scrollback, which is the shape the gateway transcript has.
+    host.sendOutput(SESSION, ARMED);
+    host.sendOutput(SESSION, lines.join('\r\n') + '\r\n');
+    await page.waitForFunction(() => term.buffer.active.baseY > 50, null, { timeout: 4000 });
+    await page.evaluate(() => { term.scrollToBottom(); });
+    await page.waitForTimeout(200);
+    await enablePad(page);
+    const vy0 = await page.evaluate(() => term.buffer.active.viewportY);
+    const point = await crossPoint(page);
+    const mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(point.x, point.y, 1), touch(point.x, point.y + 20, 2), touch(point.x, point.y + 40, 3)]);
+    await padEvent(page, 'touchmove', [touch(point.x, point.y + 120, 1), touch(point.x, point.y + 140, 2), touch(point.x, point.y + 160, 3)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForFunction(v0 => term.buffer.active.viewportY < v0, vy0, { timeout: 4000 }).catch(async () => {
+      const d = await page.evaluate(() => ({ vy: term.buffer.active.viewportY, base: term.buffer.active.baseY, type: term.buffer.active.type }));
+      throw new Error('three-finger local scroll did not move the viewport: ' + JSON.stringify({ vy0, ...d }));
+    });
+    assert.deepEqual(inputFrames(host, mark), [],
+      'the local scrollback gesture must not send the app a wheel report');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
 test('unarmed two-finger scroll moves only the local scrollback', async t => {
   const lines = Array.from({ length: 200 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
   const ctx = await boot(t, {

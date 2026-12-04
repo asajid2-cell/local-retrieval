@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-11-16-leaf-switch-9';</script>
+<script>window.__muxBuild='2026-11-16-leaf-switch-10';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -2628,7 +2628,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-11-16-leaf-switch-9';
+window.__muxBuild = window.__muxBuild || '2026-11-16-leaf-switch-10';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -3036,7 +3036,7 @@ let selectMode = false;            // when ON, the terminal FREEZES so text can 
 // can never leave a stale coordinate behind.
 let padMode = false;
 let padPoint = { x: 0, y: 0 };
-const padGest = { active:false, two:false, onExit:false, dist:0, t0:0, lastX:0, lastY:0, accY:0 };
+const padGest = { active:false, two:false, three:false, onExit:false, dist:0, t0:0, lastX:0, lastY:0, accY:0 };
 let _frozenBuf = [];               // output that arrived while frozen, buffered so the highlight survives; flushed on unfreeze
 let _frozenBytes = 0;
 let _frozenLost = false;
@@ -4171,7 +4171,7 @@ function setPadMode(on){
   if(termEl) termEl.classList.toggle('padmode', on);
   if(ui) ui.hidden=!on;
   if(b) b.setAttribute('aria-pressed', on?'true':'false');
-  padGest.active=false; padGest.two=false; padGest.onExit=false; padGest.accY=0;
+  padGest.active=false; padGest.two=false; padGest.three=false; padGest.onExit=false; padGest.accY=0;
   if(on){
     const r=padVisibleRect();
     padPoint = r ? { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 } : { x:innerWidth/2, y:innerHeight/2 };
@@ -4228,6 +4228,25 @@ function setPadMode(on){
     if(!padMode || !padGest.active || padGest.onExit) return;
     e.preventDefault(); e.stopPropagation();
     const ts=e.touches||[];
+    if(padGest.three || ts.length>=3){
+      // THREE FINGERS = this device's own scrollback, ALWAYS. Two fingers belong to the app (the wheel
+      // report it asked for), but an app that takes the mouse is free to ignore the wheel - and then a
+      // phone has no way to reach rows below the pane, or a button at the bottom of its screen. This is
+      // the touch equivalent of shift+wheel on a real pane: a capability beside the app's wheel, never a
+      // mode the user has to find. It writes nothing into the app's stdin.
+      padGest.three=true;
+      const y3=avgY(ts), dy3=y3-padGest.lastY;
+      padGest.lastY=y3;
+      if(!dy3) return;
+      padGest.accY+=dy3;
+      const lines3=Math.trunc(padGest.accY/WHEEL_NOTCH_PX);
+      if(!lines3) return;
+      padGest.accY-=lines3*WHEEL_NOTCH_PX;
+      const px3=-lines3*WHEEL_NOTCH_PX;
+      if(term.buffer.active.type==='alternate') scrollAlternate(px3);
+      else { noteUserScroll(); try{ term.scrollLines(-lines3); }catch(err){} }
+      return;
+    }
     if(padGest.two || ts.length>=2){
       padGest.two=true;
       const y=avgY(ts), dy=y-padGest.lastY;
@@ -4261,9 +4280,9 @@ function setPadMode(on){
     if(!padMode) return;
     if(padGest.onExit){ padGest.onExit=false; return; }
     e.preventDefault(); e.stopPropagation();
-    const was=padGest.active, two=padGest.two, dist=padGest.dist, dt=Date.now()-padGest.t0;
-    padGest.active=false; padGest.two=false;
-    if(!was || two) return;                    // a two-finger gesture is a scroll, never a click
+    const was=padGest.active, two=padGest.two, three=padGest.three, dist=padGest.dist, dt=Date.now()-padGest.t0;
+    padGest.active=false; padGest.two=false; padGest.three=false;
+    if(!was || two || three) return;           // a two- or three-finger gesture is a scroll, never a click
     if(e.touches && e.touches.length) return;  // a finger is still down
     // A press that moved is a drag (which just moved the pointer); a press that did not is a click. Same
     // release-time rule as the desktop gesture, so a thumb's jitter never becomes a click.
