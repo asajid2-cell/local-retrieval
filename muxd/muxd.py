@@ -2068,7 +2068,8 @@ def _report_abandoned_probe_pressure(count):
 _AGENT_TRUTH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=AGENT_TRUTH_MAX_INFLIGHT, thread_name_prefix="agent-truth"
 )
-AGENT_TRUTH_UNKNOWN = {"procAlive": False, "cpuActiveRecent": False, "exe": "", "checkedUtc": ""}
+AGENT_TRUTH_UNKNOWN = {"procAlive": False, "cpuActiveRecent": False, "exe": "",
+                       "agentPid": 0, "checkedUtc": ""}
 
 
 def _process_rows():
@@ -2264,7 +2265,8 @@ def _agent_truth_probe(pid, start_token, previous=None):
     checked = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     if start_token and not _same_process_instance(pid, start_token):
         # The pid we recorded is gone (or was recycled onto somebody else's process).
-        return {"procAlive": False, "cpuActiveRecent": False, "exe": "", "checkedUtc": checked}, 0, 0
+        return {"procAlive": False, "cpuActiveRecent": False, "exe": "", "agentPid": 0,
+                "checkedUtc": checked}, 0, 0
     try:
         rows = _process_rows()
     except Exception as error:
@@ -2279,16 +2281,21 @@ def _agent_truth_probe(pid, start_token, previous=None):
             alive = _pid_descends_from(agent_pid, pid, timeout=AGENT_TRUTH_PROBE_TIMEOUT) is True
         return ({"procAlive": bool(alive), "cpuActiveRecent": False,
                  "exe": str((previous or {}).get("exe", "") or "") if alive else "",
+                 "agentPid": agent_pid if alive else 0,
                  "checkedUtc": checked}, 0, 0)
     pids, exe, agent_pid = _agent_truth_subtree(int(pid), rows)
     alive = bool(pids) or _pid_alive(pid)
     if not alive:
-        return {"procAlive": False, "cpuActiveRecent": False, "exe": "", "checkedUtc": checked}, 0, 0
+        return {"procAlive": False, "cpuActiveRecent": False, "exe": "", "agentPid": 0,
+                "checkedUtc": checked}, 0, 0
     cpu = sum(_process_cpu_100ns(p) for p in pids)
     prev_cpu = int((previous or {}).get("cpu", 0) or 0)
     had_prev = prev_cpu > 0
+    # agentPid names the deepest non-conhost descendant - the process a human would call "the agent".
+    # For a bare shell with no children that IS the shell pid itself, so a consumer that wants "an agent
+    # under this shell" must compare agentPid with the session's own child_pid rather than trusting exe.
     return ({"procAlive": True, "cpuActiveRecent": bool(had_prev and cpu > prev_cpu),
-             "exe": exe, "checkedUtc": checked}, cpu, agent_pid)
+             "exe": exe, "agentPid": agent_pid, "checkedUtc": checked}, cpu, agent_pid)
 
 
 def _agent_truth_refresh(key, pid, start_token, previous):

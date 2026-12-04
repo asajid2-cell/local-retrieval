@@ -132,7 +132,7 @@ internal static class Program
         if (!PassthroughDecisions.IsSet(Environment.GetEnvironmentVariable("MUXTEE_NOLINK")))
         {
             var link = new MuxLink(OwnerIdentity.SessionName(), OwnerIdentity.OwnerKey(),
-                cols, rows, MuxLink.DefaultUri(), input, Log.Write);
+                cols, rows, MuxLink.DefaultUri(), input, Log.Write, (int)child.Pid);
             engine.Link = link;
             // The child's first frames arrive before muxd has accepted the owner, so the link re-sends its
             // ring as a replace_history once it registers. Hand it a snapshot at that point.

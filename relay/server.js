@@ -636,6 +636,12 @@ function normalizeAgentTruth(truth) {
     procAlive: !!truth.procAlive,
     cpuActiveRecent: !!truth.cpuActiveRecent,
     exe: /^[A-Za-z0-9._+-]{1,60}$/.test(exe) ? exe : '',
+    // The pid of the deepest non-conhost descendant muxd saw. Kept because it is the only way to tell
+    // "the session's own child is the agent" from "an agent was launched UNDER that child's shell" -
+    // exe is the shell's own image in the bare-shell case, so it cannot answer that. A pid is a number,
+    // never command-shaped; anything else is dropped to 0.
+    agentPid: Number.isSafeInteger(Number(truth.agentPid)) && Number(truth.agentPid) > 0
+      ? Number(truth.agentPid) : 0,
     checkedUtc: String(truth.checkedUtc || '').slice(0, 64),
   };
 }
@@ -950,6 +956,19 @@ function hostProcessTruth(h) {
   if (Math.abs(Date.now() - checked) > AGENT_TRUTH_MAX_AGE_MS) return null;
   return truth;
 }
+// Is a live agent running UNDER this session's direct child? The case this answers is a teed PC tab: the
+// tab's child is a plain shell (so hasCommand is false and shellOnly is true) and the agent was typed in
+// afterwards, which makes it a DESCENDANT of that child. muxd's probe names the deepest non-conhost
+// descendant; when that pid differs from the session's own childPid, an agent is genuinely below the
+// shell rather than the shell itself. Fresh process truth only — a stale probe proves nothing, and a host
+// without the capability answers false, which is exactly the old behaviour.
+function agentUnderShellProven(h) {
+  const truth = hostProcessTruth(h);
+  if (!truth || !truth.procAlive) return false;
+  const childPid = Number(h && h.childPid || 0);
+  const agentPid = Number(truth.agentPid || 0);
+  return childPid > 0 && agentPid > 0 && agentPid !== childPid;
+}
 function hostAgentStatus(h) {
   const s = String(h && h.agentState || '').toLowerCase();
   if (!['working', 'attention', 'stopped', 'neutral', 'dormant'].includes(s)) return null;
@@ -1189,6 +1208,10 @@ function listSessions() {
                   alive, dormant, detachedLocal, cols: h.cols || 0, rows: h.rows || 0,
                   owner: !!h.owner, adopted: !!h.adopted, externalOwner: !!h.externalOwner,
                   hasCommand: !!h.hasCommand, shellOnly: !!h.shellOnly, ready: !!h.ready,
+                  // Additive: fresh OS truth that a live agent is running under this row's direct child
+                  // (a teed tab's shell with the agent typed in). False everywhere the host cannot prove
+                  // it, so a reader that ignores the field sees today's record exactly.
+                  agentUnderShell: agentUnderShellProven(h),
                   kind: h.kind || (dormant ? 'dormant' : (h.shellOnly ? 'shell' : 'command')),
                   // §7.3: a teed PC tab is a local terminal the relay mirrors, not a mux session. The badge
                   // and the PC-tabs group key on this flag, so it is derived here rather than inferred from

@@ -48,6 +48,10 @@ internal sealed class MuxLink : IDisposable
     // resized while the link was down comes back at the right dimensions. (B2 wires the resize path that
     // calls SetSize; today nothing changes it, so the reconnect hello equals the construction size.)
     private int _cols, _rows;
+    // The pid of the child this tee spawned for the tab (see Program.RunTee). The hello reports it so
+    // muxd can answer "is an agent running in this tab" from the process tree instead of from the launch
+    // command a teed tab never has. 0 means unknown and is sent as absent-equivalent.
+    private readonly int _childPid;
     private readonly string _uri;
     private readonly InputQueue _input;
     private readonly Action<string> _log;
@@ -88,9 +92,10 @@ internal sealed class MuxLink : IDisposable
     // ours the instant a viewer attaches, which is what the attach's `sb` request then reads back.
     public event Action? WatchChanged;
 
-    public MuxLink(string name, string ownerKey, int cols, int rows, string uri, InputQueue input, Action<string> log)
+    public MuxLink(string name, string ownerKey, int cols, int rows, string uri, InputQueue input, Action<string> log, int childPid = 0)
     {
         _name = name;
+        _childPid = childPid;
         _ownerKey = ownerKey;
         _cols = cols;
         _rows = rows;
@@ -102,6 +107,31 @@ internal sealed class MuxLink : IDisposable
         // "visible terminal input failed" - a failure that never happened, while the host link sat
         // blocked the whole time.
         _input.Written += OnRemoteInputWritten;
+    }
+
+    // The owner hello. Built from current state, so a reconnect announces the tab's CURRENT size, not the
+    // construction-time one. Split out of the connect path so a test can assert the fields the tee is
+    // responsible for - notably the child pid - without standing up a socket.
+    //
+    // A stream owner reports itself as a plain shell with no resolvable command identity (spec 6.3): it
+    // may not claim a writer slot. childPid is not a command identity; it is the tab's own child, which
+    // muxd already accepts on an owner hello and uses to answer "is an agent running in this tab" from
+    // the process tree. watchAck is per session: this tee answers every `watch` with a `watchAck` saying
+    // whether that watch produced a fresh ring snapshot, so a relay waits on it only where it is set.
+    internal object HelloPayload()
+    {
+        return new
+        {
+            t = "owner",
+            s = _name,
+            ownerKey = _ownerKey,
+            cmd = "",
+            cols = _cols,
+            rows = _rows,
+            childPid = _childPid,
+            stream = true,
+            watchAck = true,
+        };
     }
 
     private void OnRemoteInputWritten(string rid, bool ok)
@@ -337,23 +367,7 @@ internal sealed class MuxLink : IDisposable
             // 6.3): muxtee relays a terminal that muxd may not relaunch, so it must not claim a writer
             // slot. cols/rows are read NOW, so a reconnect announces the tab's current size, not the
             // construction-time one.
-            var hello = new
-            {
-                t = "owner",
-                s = _name,
-                ownerKey = _ownerKey,
-                cmd = "",
-                cols = _cols,
-                rows = _rows,
-                stream = true,
-                // This tee answers every `watch` with a `watchAck` saying whether that watch produced a
-                // fresh ring snapshot. Declared PER SESSION in the hello, not host-wide in muxd's CAPS:
-                // it is a property of this binary, and an older tee registered in the same muxd would
-                // never answer. A relay that waited on such a tee would pay the whole timeout for a
-                // snapshot that cannot arrive, so the relay arms that wait only where this flag is set.
-                watchAck = true,
-            };
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(hello);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(HelloPayload());
             await ws.SendAsync(bytes, WebSocketMessageType.Text, true, attempt.Token);
         }
         catch

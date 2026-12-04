@@ -402,4 +402,21 @@ public class UnitTests
         Assert.IsTrue((flags & BreakawayOk) != 0,
             $"BREAKAWAY_OK must be set or a breakaway gateway leaf is refused/trapped; got 0x{flags:X8}");
     }
+
+    // The owner hello is how muxd learns the tab's child. A stream owner that omits childPid leaves muxd
+    // unable to answer "is an agent running in this tab" from the process tree, because a teed tab has no
+    // launch command to fall back on. The tee MUST report the pid it spawned.
+    [TestMethod]
+    public void HelloPayload_CarriesTheTabsChildPid()
+    {
+        using var link = new MuxLink("verify-tab", new string('k', 32), 120, 30,
+            "ws://127.0.0.1:1", new InputQueue(_ => { }), _ => { }, 4321);
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            System.Text.Json.JsonSerializer.Serialize(link.HelloPayload()));
+        var root = doc.RootElement;
+        Assert.AreEqual("owner", root.GetProperty("t").GetString());
+        Assert.AreEqual(4321, root.GetProperty("childPid").GetInt32());
+        Assert.IsTrue(root.GetProperty("stream").GetBoolean());
+        Assert.AreEqual("", root.GetProperty("cmd").GetString());
+    }
 }
