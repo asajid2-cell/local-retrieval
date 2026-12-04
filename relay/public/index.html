@@ -6213,8 +6213,10 @@ async function pollUploadCmd(id, timeoutMs){
 async function insertUploadIntoPrompt(f, insert){
   if(!current) throw new Error('open a mux session first');
   const selected = findSession(current);
-  if(!selected?.sessionId || !selected?.generationId) throw new Error('Refresh the session list: exact chat identity is required for insertion');
-  const destination = { muxName: current, sessionId: selected.sessionId, generationId: selected.generationId };
+  // A teed local tab carries no chat session id - its epoch (generationId) IS its identity, and the PC
+  // re-checks it against the live tab before typing. A chat tab still sends its sessionId unchanged.
+  if(!selected?.generationId) throw new Error('Refresh the session list: the tab epoch is required for insertion');
+  const destination = { muxName: current, sessionId: selected.sessionId || '', generationId: selected.generationId };
   flash('Transferring “'+f.name+'” to the PC…');
   const payload={ type:'fetchfile', uploadId:f.id, filename:f.name, keep:!!f.keep, ...destination, insert:insert||'path' };
   const pendingKey='mux.upload-insertion.v1:'+JSON.stringify([base,f.id,destination.sessionId,destination.generationId,destination.muxName,payload.insert]);

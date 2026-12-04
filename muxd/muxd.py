@@ -4688,6 +4688,23 @@ def intent_id(value):
     raw = str(value or "").strip()
     return raw if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", raw) else ""
 
+
+def input_identity_matches(frame, session):
+    """True when an input frame names no identity, or names THIS session's exact identity.
+
+    A teed local tab has no chat session id - it is '' by design - and its epoch (generationId) is the
+    entire identity it has, so an exact match there means '' == '' plus a matching epoch. A chat session
+    still has to name its own non-empty sessionId and current epoch. Unknown shapes fail closed.
+    """
+    if "sessionId" not in frame and "generationId" not in frame:
+        return True
+    supplied_sid = frame.get("sessionId")
+    supplied_gen = frame.get("generationId")
+    if not isinstance(supplied_sid, str) or not isinstance(supplied_gen, str) or not supplied_gen:
+        return False
+    return (supplied_sid == (getattr(session, "session_id", "") or "")
+            and supplied_gen == getattr(session, "generation_id", ""))
+
 def intent_fingerprint(frame):
     payload = {
         str(key): value
@@ -5403,10 +5420,7 @@ async def main():
             if session is None or not session.alive():
                 return {"t": "err", "m": "session is not live: " + strict_mux_name(first.get("s", ""))}
             if "sessionId" in first or "generationId" in first:
-                if (sessions.get(session.name) is not session
-                        or not first.get("sessionId") or not first.get("generationId")
-                        or first.get("sessionId") != getattr(session, "session_id", "")
-                        or first.get("generationId") != getattr(session, "generation_id", "")):
+                if sessions.get(session.name) is not session or not input_identity_matches(first, session):
                     return {"t": "err", "m": "input destination identity changed"}
             if isinstance(session, OwnerSession):
                 ok, detail = await session.write_confirmed(data)
@@ -5447,10 +5461,7 @@ async def main():
             if session is None or not session.alive():
                 return {"t": "err", "m": "session is not live: " + strict_mux_name(first.get("s", ""))}
             if "sessionId" in first or "generationId" in first:
-                if (sessions.get(session.name) is not session
-                        or not first.get("sessionId") or not first.get("generationId")
-                        or first.get("sessionId") != getattr(session, "session_id", "")
-                        or first.get("generationId") != getattr(session, "generation_id", "")):
+                if sessions.get(session.name) is not session or not input_identity_matches(first, session):
                     return {"t": "err", "m": "input destination identity changed"}
             record = {
                 "kind": "input",

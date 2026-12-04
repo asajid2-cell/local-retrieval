@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -193,8 +193,12 @@ public static class RemoteUploadTransfer
         if (string.IsNullOrWhiteSpace(muxName))
             return new RemoteUploadResult(false, "file downloaded but no mux tab was selected for insertion", true);
 
-        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(generationId))
-            return new RemoteUploadResult(false, "file downloaded but exact session identity is required for insertion", true);
+        // A teed local tab has no chat session id (empty by design); its epoch - the generation id - is the
+        // whole identity it has, and muxd re-checks it against the live session before typing. A chat tab
+        // still sends its own non-empty sessionId, which muxd requires to match.
+        if (string.IsNullOrWhiteSpace(generationId))
+            return new RemoteUploadResult(false, "file downloaded but the tab epoch is required for insertion", true);
+        sessionId ??= "";
 
         var input = insertion == "element"
             ? BuildElement(filename, localPath)

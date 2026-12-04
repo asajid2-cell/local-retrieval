@@ -2953,8 +2953,11 @@ app.post('/api/app-commands', (req, res) => {     // web (owner) enqueues
     return res.status(400).json({ error: 'fetchfile insert must be path or element' });
   if (b.type === 'fetchfile' && b.insert && !(b.muxName || b.sessionName))
     return res.status(400).json({ error: 'fetchfile insertion requires muxName/sessionName' });
-  if (b.type === 'fetchfile' && b.insert && (!opaqueIdentity(b.sessionId) || !commandIntentId(b.generationId)))
-    return res.status(400).json({ error: 'fetchfile insertion requires exact sessionId and generationId' });
+  // A teed local tab has no chat session id - its epoch (generationId) is the entire identity it has, and
+  // the PC re-checks both against the live session before typing. The fence: a valid generationId always,
+  // plus a valid sessionId whenever the row carries one.
+  if (b.type === 'fetchfile' && b.insert && (!commandIntentId(b.generationId) || (b.sessionId && !opaqueIdentity(b.sessionId))))
+    return res.status(400).json({ error: 'fetchfile insertion requires an exact generationId (and a valid sessionId when the session has one)' });
   if (b.type === 'fetchfile') {
     const uploadId = String(b.uploadId || '');
     if (!/^u[a-z0-9]+-[a-z0-9]+$/i.test(uploadId))
