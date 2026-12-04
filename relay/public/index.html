@@ -2559,11 +2559,11 @@ hardenHelperTextarea();
 // stopPropagation, and xterm never sees the event at all. Special keys (Enter/Escape/Tab/arrows/Ctrl chords)
 // are left to xterm untouched — we only own plain text and the Android keyCode-229 "Unidentified" soft-key
 // events. Desktop is untouched (on() is false, nothing is stopped). Opt out with ?legacyinput=1.
-let _taLast='', _taComposing=false, _taCommittedValue='', _taCommittedAt=0;
+let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0;
 let mobileDeltaInstalled=false;
 const _mobileDeltaOn = !/[?&]legacyinput=1/.test(location.search);
 function resetTaDelta(clear){
-  _taLast=''; _taComposing=false; _taCommittedValue=''; _taCommittedAt=0;
+  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0;
   if(clear){ try{ const h=$('#term').querySelector('.xterm-helper-textarea'); if(h) h.value=''; }catch(e){} }
 }
 // A delta is an EDIT, and the event says which edit it was. Diffing the field alone cannot tell a real
@@ -2577,7 +2577,11 @@ function resetTaDelta(clear){
 // inserted text and re-anchors the baseline; the only exception is a genuine replacement (autocorrect), where
 // the event's own replacementText says the earlier chars are being swapped rather than appended.
 const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
-function taFlushDelta(h, ev){
+// `trusted` marks an IME composition commit: at compositionend the field is the IME's own committed text,
+// and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
+// ("hello" -> "Hello" on auto-capitalisation, auto-punctuation, or a corrected word) looks like a lost
+// baseline, so the deletions are dropped and the new word is APPENDED - the host line becomes "helloHello".
+function taFlushDelta(h, ev, trusted){
   const v = h.value || '', prev = _taLast;
   const inputType = (ev && ev.inputType) || '';
   let cp=0; const L=Math.min(v.length, prev.length);
@@ -2585,10 +2589,11 @@ function taFlushDelta(h, ev){
   let back = prev.length - cp;
   let add = v.slice(cp);
   // An INSERT never deletes. If the field does not simply extend the baseline, the baseline was lost (a
-  // reset, an IME commit, a blur) - so re-anchor to what is really in the field and send only the new text.
-  // A true replacement is the one case where the earlier characters really are being swapped out.
+  // reset, a blur) - so re-anchor to what is really in the field and send only the new text. A true
+  // replacement - an autocorrect input event, or a composition commit that started from the baseline -
+  // is the case where the earlier characters really are being swapped out.
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
-    const replacing = inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
+    const replacing = trusted === true || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
     if(!replacing){
       logMobileInputEvent('delta-reanchor', { v, prev, inputType, dropped: back });
       back = 0;
@@ -2619,21 +2624,38 @@ function installMobileInputDelta(){
   const on=()=>isMobile() && _mobileDeltaOn;
   const mine=ev=>on() && ev.target===h;
   const letXterm=ev=>MUX_SPECIAL_KEYS.has(ev.key) || ev.ctrlKey || ev.altKey || ev.metaKey;
-  document.addEventListener('compositionstart', ev=>{ if(!mine(ev)) return; _taComposing=true; ev.stopPropagation(); }, true);
+  document.addEventListener('compositionstart', ev=>{
+    if(!mine(ev)) return;
+    _taComposing=true;
+    // A composition that begins from the baseline we already sent is an authoritative edit: at commit the
+    // field is exactly what the IME meant, so a shrinking diff is a replacement, not a lost baseline. If
+    // the field was reset behind our back, it does NOT begin from the baseline and the old re-anchor rule
+    // still protects the prompt from a burst of DELs.
+    _taComposingFromBaseline = (h.value || '') === _taLast;
+    ev.stopPropagation();
+  }, true);
   document.addEventListener('compositionupdate', ev=>{ if(mine(ev)) ev.stopPropagation(); }, true);
   document.addEventListener('compositionend', ev=>{
     if(!mine(ev)) return;
     _taComposing=false;
-    taFlushDelta(h, ev);
+    // A commit that leaves the field EMPTY is a reset, not a replacement: trusting it would forward a
+    // burst of DELs and eat the prompt (the defect the re-anchor rule exists for). Dictation commits
+    // text, so a non-empty field is the case this trust is for.
+    const trusted = _taComposingFromBaseline && (h.value||'').length > 0;
+    _taComposingFromBaseline=false;
+    taFlushDelta(h, ev, trusted);
     _taCommittedValue=h.value||'';
     _taCommittedAt=Date.now();
     ev.stopPropagation();
   }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;
-    // Paste/drop is xterm's to forward (its own paste listener already sent the text); the browser's default
-    // insert still lands in the textarea, so resync rather than forward it a second time.
-    if(/^insertFrom/.test(ev.inputType||'')){ resetTaDelta(true); ev.stopPropagation(); return; }
+    // The browser's own commit of a composition is NOT a paste: it is the same text the compositionend
+    // above already forwarded, and clearing the field for it would lose the dictated line (and make the
+    // next projection re-send it). It falls through to the normal delta/commit-suppression path below.
+    // Only real paste/drop/yank is xterm's to forward (its own listener already sent the text); the
+    // browser's default insert still lands in the textarea, so resync rather than forward it a second time.
+    if(/^insertFrom(Paste|Drop|Yank)/.test(ev.inputType||'')){ resetTaDelta(true); ev.stopPropagation(); return; }
     if(_taComposing || ev.isComposing){ ev.stopPropagation(); return; }
     const v=h.value||'';
     if(v===_taCommittedValue && Date.now()-_taCommittedAt<250){
@@ -2941,6 +2963,9 @@ let tabFontScale = (()=>{          // A+/A- on a tab-owned grid becomes a zoom o
 let tabFitMode = (()=>{ const v=LS.get('mux_tab_fit'); return v==='fit' ? 'fit' : 'fill'; })();
 let tabFitRejected = 0, tabFitPaneW = -1, tabFitPaneH = -1, tabFitPaneScale = 0, tabFitPaneMode = '';
 let tabFitFollowup = 0;
+// A remembered A+/A- zoom must be solved ONCE per pane, not re-solved from the cell it just repainted:
+// see the zoom branch in fitTabOwnedGrid for the measured limit cycle this key exists to stop.
+let tabFitZoomKey = '', tabFitZoomFont = 0;
 // Cell metrics only change after the renderer repaints, so the estimate that drove one step was read at
 // the PREVIOUS font size. Re-running the fit once on the next frame is what makes the search converge in
 // one repaint instead of settling at a size that was never measured (seen live: 12 where 13 fits, and a
@@ -3035,6 +3060,7 @@ function fitTabOwnedGrid(){
   host.classList.toggle('tabfit', owned);
   if(!owned){
     tabFitRejected=0; tabFitPaneW=-1; tabFitPaneH=-1; tabFitPaneMode='';
+    tabFitZoomKey=''; tabFitZoomFont=0;
     if(appliedFont!==fontSize){ appliedFont=fontSize; try{ term.options.fontSize=fontSize; }catch(e){} }
     return;
   }
@@ -3093,11 +3119,36 @@ function fitTabOwnedGrid(){
   if(tabFontScale !== 1){
     // A zoomed view is the viewer's own choice: apply it exactly (fractionally, so every press of A+/A-
     // is visible instead of being rounded back to the size it already had) and let pan/rowpan follow.
-    const want = Math.max(4, Math.min(48, Math.round(fitFont*tabFontScale*10)/10));
+    //
+    // SOLVE ONCE PER PANE. Re-deriving the target from the cell metrics on every fit never reaches a fixed
+    // point: those metrics only change after the repaint the solve itself triggers, and a cell is quantised
+    // to device pixels, so the next solve reads a slightly different ratio and picks a slightly different
+    // font. Measured on a 49x30 teed tab at 1.4x: 20.1 -> 19.9 -> 20.4 -> 20.2 -> 20.0 -> 20.5 -> 20.3,
+    // every frame - the pane visibly resizes and zooms on its own, and does it again after every leave and
+    // return (the owner's "it resizes and zooms in weirdly"). The key is the INPUTS (pane, zoom, grid,
+    // mode); a re-entry at the same geometry re-applies the solved font instead of re-solving.
+    //
+    // The solve itself takes the WIDTH ratio from the font FACE (a canvas measure of the same family), not
+    // from the freshly repainted cell. That makes the target a function of the pane alone, so coming back
+    // to the same pane size solves to the same font it left with instead of to whatever the previous leg
+    // happened to paint. Height still comes from the painted cell; it only binds in 'fit' mode.
+    const zoomBase = appliedFont>0 ? appliedFont : fontSize;
+    const zoomKey = Math.round(availW)+'x'+Math.round(availH)+'@'+tabFontScale+'@'+term.cols+'x'+term.rows+'@'+tabFitMode;
+    if(zoomKey !== tabFitZoomKey){
+      // cellForFont measures the face on a canvas; a harness that drives this function without the rest
+      // of the page falls back to the painted cell, which is the old (still latched) arithmetic.
+      const face = typeof cellForFont==='function' ? cellForFont(zoomBase) : null;
+      const ratioW = face && face.w>0 ? face.w/zoomBase : (appliedFont>0 ? cell.w/appliedFont : 0);
+      const fitWFace = ratioW>0 ? availW/(term.cols*ratioW) : fitW;
+      const zoomFit = fill ? fitWFace : Math.min(fitWFace, fitH);
+      tabFitZoomKey = zoomKey;
+      tabFitZoomFont = Math.max(4, Math.min(48, Math.round(zoomFit*tabFontScale*10)/10));
+    }
+    const want = tabFitZoomFont;
     if(Math.abs(want-appliedFont) < 0.05) return;
     appliedFont=want;
     try{ term.options.fontSize=want; }catch(e){}
-    applyPan(); scheduleTerminalSurfaceAlign(); scheduleTabFitFollowup();
+    applyPan(); scheduleTerminalSurfaceAlign();
     healTerminalSurface('tabfit');
     return;
   }
@@ -3764,7 +3815,10 @@ function doFit(){ scheduleViewportFit(0); }
 // terminal growth, which the ResizeObserver below already turns into one settled PTY resize.
 function updateKeyboardInset(){
   const vv=window.visualViewport; if(!vv) return;
-  const inset=Math.max(0, Math.round((window.innerHeight||0) - (vv.height + (vv.offsetTop||0))));
+  // vv.height/offsetTop are LAYOUT CSS px only at scale 1: a pinch divides them, so a zoomed page would
+  // read as a giant keyboard and a half-height shell. Undo the scale for the inset.
+  const vs=vv.scale>0 ? vv.scale : 1;
+  const inset=Math.max(0, Math.round((window.innerHeight||0) - (vv.height*vs + (vv.offsetTop||0)*vs)));
   const open=inset>140;
   const root=document.documentElement;
   if(root.classList.contains('kb-open')!==open) root.classList.toggle('kb-open', open);
@@ -3779,7 +3833,14 @@ function applyViewport(){
     // which fires visualViewport 'scroll', which re-enters here — and every pass re-measures and
     // re-reports the grid, so the PTY got a resize storm and the terminal froze mid-keystroke.
     // Any future iOS offset handling must not change document height and must not re-fit on scroll.
-    const height=vv.height+'px';
+    // A PINCHED VISUAL VIEWPORT IS NOT A SMALLER PAGE. vv.height is the layout height divided by the
+    // page scale, so sizing #app from it at 2x made the whole shell 422px tall inside an 844px page - a
+    // half-size app in the top-left corner, which is exactly the "it resizes and zooms in weirdly" a
+    // phone user sees after returning with the browser's remembered zoom. The shell keeps the layout
+    // viewport's height; only a real keyboard inset (undoing the scale) may shrink it.
+    const zoomed = vv.scale > 1.01;
+    const inset = Math.max(0, Math.round((window.innerHeight||0) - (vv.height*(vv.scale||1) + (vv.offsetTop||0)*(vv.scale||1))));
+    const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
     if(height!==_lastViewportGeometry){
       _lastViewportGeometry=height;
       app.style.height=height;
