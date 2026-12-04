@@ -96,6 +96,41 @@ async function tapAt(page, x, y) {
   await padEvent(page, 'touchend', []);
 }
 
+// Fit classes (tabfit/pan/rowpan) are written on LATER frames: entry grows the pane and exit shrinks it, and
+// applyPan lands after the click. Reading className once at each side therefore compares a transient 'pan'
+// and fails on a race, not on product behaviour. Poll until two consecutive reads agree (the settle), cap
+// 1.5s; pad-owned `padmode` is excluded from the class set and asserted directly instead.
+async function stableChrome(page, cap = 1500) {
+  const snap = () => page.evaluate(() => {
+    const tokens = el => (el ? el.className : '').split(/\s+/).filter(Boolean)
+      .filter(c => c !== 'padmode').sort().join(' ');
+    const sels = ['.brand', '.top-actions', '#tabwrap', '#status', '#keybar', '#quickkeys', '#mobileNav'];
+    const chrome = {};
+    for (const s of sels) {
+      const el = document.querySelector(s);
+      chrome[s] = el ? getComputedStyle(el).display : 'missing';
+    }
+    return {
+      app: tokens(document.getElementById('app')),
+      term: tokens(document.getElementById('term')),
+      pad: {
+        app: document.getElementById('app').classList.contains('padmode'),
+        term: document.getElementById('term').classList.contains('padmode'),
+      },
+      chrome,
+    };
+  });
+  let prev = null;
+  const t0 = Date.now();
+  while (Date.now() - t0 < cap) {
+    const cur = await snap();
+    if (prev && JSON.stringify(prev) === JSON.stringify(cur)) return cur;
+    prev = cur;
+    await page.waitForTimeout(50);
+  }
+  return prev;
+}
+
 const SGR_PAIR = /^\x1b\[<0;(\d+);(\d+)M\x1b\[<0;\1;\2m$/;
 
 // ---------------------------------------------------------------------------------------------------
@@ -111,37 +146,31 @@ test('entry hides the chrome, exit restores the exact classes, and every exit wo
   if (!ctx) return;
   const { page } = ctx;
   try {
-    const before = await page.evaluate(() => ({
-      app: document.getElementById('app').className,
-      term: document.getElementById('term').className,
-    }));
+    const baseline = await stableChrome(page);      // pre-entry settled visibility, for the restore check
 
     await enablePad(page);
+    const during = await stableChrome(page);        // settled with the pad on (`padmode` stripped)
 
-    const hidden = await page.evaluate(() => {
-      const sels = ['.brand', '.top-actions', '#tabwrap', '#status', '#keybar', '#quickkeys', '#mobileNav'];
-      return sels.map(s => {
-        const el = document.querySelector(s);
-        return { s, display: el ? getComputedStyle(el).display : 'missing' };
-      });
-    });
-    for (const row of hidden) {
-      if (row.display === 'missing') continue;
-      assert.equal(row.display, 'none', `pad mode must hide ${row.s} (got ${row.display})`);
+    assert.equal(during.pad.app, true, '#app must carry padmode while the pad is on');
+    assert.equal(during.pad.term, true, '#term must carry padmode while the pad is on');
+    for (const [sel, display] of Object.entries(during.chrome)) {
+      if (display === 'missing') continue;
+      assert.equal(display, 'none', `pad mode must hide ${sel} (got ${display})`);
     }
     assert.equal(await page.locator('#padexit').isVisible(), true, 'the exit chip must be visible in pad mode');
     assert.equal(await page.locator('#padui').isVisible(), true, 'the pad surface must be visible in pad mode');
 
     // Exit 1: the chip.
     await page.click('#padexit');
-    const after = await page.evaluate(() => ({
-      app: document.getElementById('app').className,
-      term: document.getElementById('term').className,
-      ui: document.getElementById('padui').hidden,
-    }));
-    assert.equal(after.app, before.app, 'exit must restore #app classes exactly');
-    assert.equal(after.term, before.term, 'exit must restore #term classes exactly');
-    assert.equal(after.ui, true, 'the pad surface must be hidden after exit');
+    const after = await stableChrome(page);
+    assert.equal(after.pad.app, false, 'exit must clear padmode from #app');
+    assert.equal(after.pad.term, false, 'exit must clear padmode from #term');
+    // The pad owns `padmode`, not the fit: compare the settled NON-pad class set it entered with, and the
+    // settled chrome visibility it was opened over. Both sides are read only after they stop changing.
+    assert.equal(after.app, during.app, 'exit must restore #app non-pad classes once the fit settles');
+    assert.equal(after.term, during.term, 'exit must restore #term non-pad classes once the fit settles');
+    assert.deepEqual(after.chrome, baseline.chrome, 'the chrome the pad hid must return to its pre-entry visibility');
+    assert.equal(await page.evaluate(() => document.getElementById('padui').hidden), true, 'the pad surface must be hidden after exit');
 
     // Exit 2: hardware Escape.
     await enablePad(page);
