@@ -57,6 +57,12 @@ HOST_IDENTITY = (os.environ.get("COMPUTERNAME", "pc") if PROFILE.name == "produc
                  else PROFILE.host_identity)
 
 _DURABLE_TEMP_SEQUENCE = 0
+# Disabled by default: no clock reads or log output occur on the input hot path.
+MUX_INSTRUMENT = os.environ.get("MUX_INSTRUMENT", "").strip().lower() in ("1", "true", "yes")
+def instr(record):
+    if MUX_INSTRUMENT:
+        print("INSTR " + json.dumps(record, separators=(",", ":")), flush=True)
+
 
 
 def deployment_fenced():
@@ -3890,6 +3896,7 @@ class OwnerSession:
 
 async def handle_owner_binary(owner, frame: bytes):
     # The owner link's binary path (spec section 6.1). First byte is the kind, the rest is raw VT.
+    received_at = time.perf_counter() if MUX_INSTRUMENT else 0
     kind, payload = frame[0], frame[1:]
     if kind == OWNER_FRAME_INGEST:
         owner.ingest(payload)
@@ -3902,6 +3909,12 @@ async def handle_owner_binary(owner, frame: bytes):
         # remote write is visible rather than silently dropped.
         if payload:
             await owner.write_confirmed(payload)
+            if MUX_INSTRUMENT:
+                confirmed_at = time.perf_counter()
+                # Same muxd monotonic clock; relay/client absolute times are separate clock domains.
+                instr({"path": "input", "muxdReceiveMs": received_at * 1000,
+                       "ptyWriteConfirmedMs": confirmed_at * 1000,
+                       "muxdWriteMs": (confirmed_at - received_at) * 1000})
 
 sessions = {}          # name -> Session
 # The relay's last stated viewer interest, keyed by session name. It has to outlive the session object:
@@ -4084,8 +4097,8 @@ def owner_request_grid(owner, cols, rows, epoch, device, label=""):
     if want <= current:
         return False
     owner.grid_pending = {"epoch": want, "cols": size[0], "rows": size[1],
-                          "device": device, "label": str(label or "")[:64],
-                          "local": False, "at": time.time()}
+                          "device": device, "label": str(label or "")[:64], "at": time.time(),
+                          **({"instrReceivedAt": time.perf_counter()} if MUX_INSTRUMENT else {})}
     owner._send_owner({"t": "resize", "epoch": want, "cols": size[0], "rows": size[1]})
     log(f"[{owner.name}] resize req epoch={want} cols={size[0]} rows={size[1]} owner={device}")
     return True
@@ -4100,6 +4113,11 @@ def owner_size_ack(owner, message):
     if not pending or epoch != int(pending.get("epoch", -1)):
         return False                       # G4: an ack for a superseded request never rolls G back
     owner.grid_pending = None
+    if MUX_INSTRUMENT and pending.get("instrReceivedAt"):
+        replied_at = time.perf_counter()
+        instr({"path": "grid", "epoch": epoch, "muxdReceiveMs": pending["instrReceivedAt"] * 1000,
+               "ownerGridReplyMs": replied_at * 1000,
+               "muxdGridReplyMs": (replied_at - pending["instrReceivedAt"]) * 1000})
     ok = bool(message.get("ok"))
     if not ok:
         log(f"[{owner.name}] resize ack epoch={epoch} cols={pending['cols']} rows={pending['rows']} ok=false")
@@ -5348,6 +5366,7 @@ async def main():
             return result
 
     async def execute_input_intent(first, session, data, scope="local", principal=None):
+        received_at = time.perf_counter() if MUX_INSTRUMENT else 0
         # A verified principal replaces the caller-declared scope outright. `scope="relay"` said
         # "the relay asked for this", which is not an identity; `principal:<id>` names who
         # authorized it, so two principals can never collide on one intent id.
@@ -5372,6 +5391,12 @@ async def main():
                 ok, detail = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: session.write_confirmed(data)
                 )
+            if MUX_INSTRUMENT:
+                confirmed_at = time.perf_counter()
+                # muxd durations share this monotonic clock; relay/client absolute times are other clocks.
+                instr({"path": "input", "rid": str(first.get("rid") or (first.get("auth") or {}).get("intentId") or ""),
+                       "muxdReceivedMs": received_at * 1000, "ptyConfirmedMs": confirmed_at * 1000,
+                       "muxdWriteMs": (confirmed_at - received_at) * 1000, "ok": bool(ok)})
             return {"t": "input-ok", "s": session.name} if ok else {"t": "err", "m": detail}
 
         return await execute_durable_input_intent(
@@ -6873,6 +6898,7 @@ async def main():
                                     session = sessions[name]
                                     scrollback_limit = m.get("max", SB_SEND)
                                     scrollback_request_id = str(m.get("rid", "") or "")
+                                    scrollback_received_at = time.perf_counter() if MUX_INSTRUMENT else 0
                                     view = await asyncio.get_running_loop().run_in_executor(
                                         None,
                                         lambda current=session, limit=scrollback_limit: current.scrollback_view(limit),
@@ -6890,6 +6916,12 @@ async def main():
                                         "generationId": str(getattr(session, "generation_id", "") or ""),
                                         "resync": bool(view["resync"]),
                                     }))
+                                    if MUX_INSTRUMENT:
+                                        replied_at = time.perf_counter()
+                                        instr({"path": "attach", "rid": scrollback_request_id,
+                                               "muxdReceiveMs": scrollback_received_at * 1000,
+                                               "muxdSnapshotReplyMs": replied_at * 1000,
+                                               "muxdSnapshotMs": (replied_at - scrollback_received_at) * 1000})
                                     # Byte replay can't rebuild a full-screen TUI on its own; nudge the app to
                                     # emit an authoritative full frame right after the replay.
                                     await asyncio.get_running_loop().run_in_executor(None, repaint_viewer, session)

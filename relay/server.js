@@ -435,6 +435,9 @@ let hostBinarySlots = null;
 // quiet one. The cost of being wrong is bounded to one health field, and inventing an idle exemption for
 // a condition muxd does not have would suppress the only symptom the 3-day stall produced.
 const HOST_FRAME_STALE_MS = Math.max(1000, Number(process.env.MUX_HOST_FRAME_STALE_MS) || 15000);
+// Instrumentation is deliberately inert unless enabled: the hot path pays only this startup boolean.
+const MUX_INSTRUMENT = /^(1|true|yes)$/i.test(process.env.MUX_INSTRUMENT || '');
+function instr(record) { if (MUX_INSTRUMENT) console.log('INSTR ' + JSON.stringify(record)); }
 let hostFrame = { helloAt: 0, sessionsAt: 0 };
 const hostInputOrigins = new Map();
 function rememberHostInputOrigin(key, clientId) {
@@ -3933,7 +3936,14 @@ wssHost.on('connection', (ws, req) => {
         if (!req) continue;
         const committed = (v.gridEpoch | 0) === (req.epoch | 0)
           && (req.owner === 'local' ? v.gridOwner !== 'pin' : v.gridOwner === 'pin');
-        if (committed) st.gridReq = null;
+        if (committed) {
+          if (MUX_INSTRUMENT && req.instrSentAt) {
+            const committedAt = performance.now();
+            instr({ path: 'grid', epoch: req.epoch, relayRequestMs: req.instrSentAt,
+              relayCommitMs: committedAt, relayRequestToCommitMs: committedAt - req.instrSentAt });
+          }
+          st.gridReq = null;
+        }
       }
       // Anchor a new session, or one whose generation restarted, and forget vanished names. A
       // same-generation session keeps its running count: o frames for it may still be in flight.
@@ -4778,6 +4788,19 @@ function viewerBytes(data) {
 }
 function sendViewer(name, st, client, data, replayBurst = false) {
   if (client.removed || client.ws.readyState !== 1) return false;
+  if (MUX_INSTRUMENT && client.instrInput) {
+    const now = performance.now(), sample = client.instrInput;
+    client.instrInput = null;
+    instr({ path: 'input-echo', relayForwardedMs: sample.forwardedAt, relayFirstEchoMs: now,
+      relaySendToFirstEchoMs: now - sample.forwardedAt });
+  }
+  if (MUX_INSTRUMENT && client.instrAttach) {
+    const now = performance.now(), sample = client.instrAttach;
+    client.instrAttach = null;
+    instr({ path: 'attach', rid: sample.rid, relayRequestMs: sample.sentAt, relayFirstOutputMs: now,
+      relayRequestToFirstOutputMs: now - sample.sentAt });
+  }
+  if (client.removed || client.ws.readyState !== 1) return false;
   const limit = VIEWER_HIGH_WATER_BYTES + (replayBurst ? VIEWER_REPLAY_BURST_BYTES : 0);
   if (client.ws.bufferedAmount + viewerBytes(data) > limit) {
     removeViewer(name, st, client);
@@ -5034,6 +5057,7 @@ function requestSessionScrollback(name, st, client) {
   st.sbRid = 'sb' + Date.now().toString(36) + '-' + (++_scrollbackRequestSeq).toString(36);
   const rid = st.sbRid;
   if (sendHost({ t: 'sb', s: name, rid, max: HOST_SB_BYTES })) {
+    if (MUX_INSTRUMENT) client.instrAttach = { rid, sentAt: performance.now() };
     st.sbRequestTimer = setTimeout(() => {
       if (sessions.get(name) !== st || !st.sbInFlight || st.sbRid !== rid) return;
       clearScrollbackRequest(st);
@@ -5177,7 +5201,8 @@ function requestTabGrid(name, st, client, on) {
   // also dropped at every host boundary (see the reconnect hello), which is the same rule for a request
   // that was sent and then stranded by the link.
   if (!sendHost(frame)) return true;
-  st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false };
+  st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false,
+    ...(MUX_INSTRUMENT ? { instrSentAt: performance.now() } : {}) };
   return true;
 }
 function pinToDevice(name, client, on) {
@@ -5439,23 +5464,34 @@ wss.on('connection', async (ws, req) => {
     ws.on('message', m => {
       const s = m.toString();
       if (s[0] === 'i') {
+        const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
+        // Plain legacy input has no request id on its established wire shape. Signed input below
+        // carries auth.intentId and is the end-to-end keyed path; do not mutate this frame to invent one.
         rememberHostInputOrigin(name + ':', client.id);
         if (!sendHostInput(name, client.id, Buffer.from(s.slice(1), 'utf8'))) {
           try { ws.close(1013, 'PC mux host offline'); } catch {}
           return;
+        }
+        if (MUX_INSTRUMENT) {
+          const forwardedAt = performance.now();
+          // Same relay clock. A plain deployed `i` has no join key, so transport stays byte-identical.
+          client.instrInput = { receivedAt, forwardedAt };
+          instr({ path: 'input', relayReceivedMs: receivedAt, relayForwardedMs: forwardedAt, relayForwardMs: forwardedAt - receivedAt });
         }
         client.lastActive = Date.now(); return;
       }
       // 'I' signed input, 'L' signed lease op. The relay forwards the client's exact bytes: it has
       // no key to re-sign with, so any edit here would invalidate the proof rather than forge it.
       if (s[0] === 'I' || s[0] === 'L') {
+        const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
         const raw = s.slice(1);
         const out = s[0] === 'I'
           ? (leaseConduit.forwardSignedInput(name, raw) || leaseConduit.forwardDeliberateSend(name, raw))
           : leaseConduit.forwardSignedLeaseOp(name, raw);
         if (!out) return;                                   // unproven frame: dropped, never repaired
+        const instrumentRid = out.t === 'i' ? String(out.auth && out.auth.intentId || out.rid || '') : '';
         if (out.t === 'i') {
-          const intentId = String(out.auth && out.auth.intentId || '');
+          const intentId = instrumentRid;
           rememberHostInputOrigin(name + ':' + intentId, client.id);
         }
         if (out.t === 'i' && !hostSupportsCap('inputDurable')) {
@@ -5465,6 +5501,11 @@ wss.on('connection', async (ws, req) => {
           out.d = bodyB64;
         }
         if (!sendHost(out)) { try { ws.close(1013, 'PC mux host offline'); } catch {} return; }
+        if (MUX_INSTRUMENT && out.t === 'i') {
+          const forwardedAt = performance.now();
+          // These relay timestamps share one monotonic clock; client and muxd absolute timestamps do not.
+          instr({ path: 'input', rid: instrumentRid, relayReceivedMs: receivedAt, relayForwardedMs: forwardedAt, relayForwardMs: forwardedAt - receivedAt });
+        }
         client.lastActive = Date.now(); return;
       }
       handleClientMsg(name, client, s);
