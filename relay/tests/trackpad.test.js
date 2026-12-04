@@ -96,6 +96,39 @@ async function tapAt(page, x, y) {
   await padEvent(page, 'touchend', []);
 }
 
+// Pan and zoom SETTLE over frames: scrollLeft is fractional, and a font change re-runs the fit. Read the
+// geometry only once two consecutive polls agree (cap 1s) so a 1-column off-by-one cannot be a race between
+// the gesture and the paint. The expected cell is then derived from that settled geometry, never hardcoded.
+async function settleGeom(page, cap = 1000) {
+  const read = () => page.evaluate(() => {
+    const scr = document.querySelector('#term .xterm-screen').getBoundingClientRect();
+    const el = document.getElementById('term');
+    return [scr.left, scr.width, el.scrollLeft, term.cols, term.rows].map(n => Number(n).toFixed(3)).join('|');
+  });
+  let prev = null;
+  const t0 = Date.now();
+  while (Date.now() - t0 < cap) {
+    const cur = await read();
+    if (prev !== null && cur === prev) return cur;
+    prev = cur;
+    await page.waitForTimeout(50);
+  }
+  return prev;
+}
+
+// The cell the pointer is VISUALLY over at the geometry as it reads now - the same mapping bufferCellAt
+// applies, written independently here so the assertion is against geometry, not against a delta.
+function cellUnderPoint(page, point) {
+  return page.evaluate(p => {
+    const scr = document.querySelector('#term .xterm-screen').getBoundingClientRect();
+    const el = document.getElementById('term');
+    const cellW = scr.width / term.cols, cellH = scr.height / term.rows;
+    const col = Math.max(0, Math.min(term.cols - 1, Math.floor((p.x - scr.left) / cellW)));
+    const row = Math.max(0, Math.min(term.rows - 1, Math.floor((p.y - scr.top) / cellH)));
+    return { col, row, cellW, scrollCells: el.scrollLeft / cellW };
+  }, point);
+}
+
 // Fit classes (tabfit/pan/rowpan) are written on LATER frames: entry grows the pane and exit shrinks it, and
 // applyPan lands after the click. Reading className once at each side therefore compares a transient 'pan'
 // and fails on a race, not on product behaviour. Poll until two consecutive reads agree (the settle), cap
@@ -413,14 +446,18 @@ test('a panned tap reports the visually pointed cell, and zooming re-maps the cr
     assert.ok(m, `pre-pan tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
     const colBefore = Number(m[1]), rowBefore = Number(m[2]);
 
-    // Pan the mirror by exactly ten cells. The crosshair does not move, so the cell under it must.
+    // Pan the mirror by ten cells' worth of pixels, then wait for the pane to SETTLE before reading the
+    // geometry or tapping. The crosshair does not move, so the cell under it does - and that cell is derived
+    // from the settled scrollLeft, not assumed to be colBefore+10 (a fractional pan can really land either).
     await page.evaluate(() => {
       const el = document.getElementById('term');
       const scr = el.querySelector('.xterm-screen').getBoundingClientRect();
       const cellW = scr.width / term.cols;
       el.scrollLeft += 10 * cellW;
     });
-    await page.waitForTimeout(250);
+    await settleGeom(page);
+    const expectPan = await cellUnderPoint(page, point);
+    assert.equal(Math.round(expectPan.scrollCells), 10, 'the fixture must actually be a ten-cell pan');
     const panned = await crossCell(page, point);
     mark = host.messages.length;
     await tapAt(page, point.x, point.y);
@@ -430,14 +467,16 @@ test('a panned tap reports the visually pointed cell, and zooming re-maps the cr
     }, 'post-pan tap');
     m = SGR_PAIR.exec(frames[0]);
     assert.ok(m, `post-pan tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
-    assert.equal(Number(m[1]), panned.col + 1, 'the panned tap must name the cell now under the crosshair');
+    assert.equal(Number(m[1]), expectPan.col + 1, 'the panned tap must name the column whose cell contains the crosshair');
     assert.equal(Number(m[2]), panned.row - panned.vy + 1, 'the panned tap row must track the same mapping');
-    assert.equal(Number(m[1]), colBefore + 10, 'panning ten cells left must shift the reported column by ten');
+    assert.equal(expectPan.row, panned.row - panned.vy, 'the derived row must be the cell row under the crosshair');
     assert.equal(Number(m[2]), rowBefore, 'a horizontal pan must not move the row');
 
-    // A font change is a new cell; the next tap must use the new geometry, not a cached pixel mapping.
+    // A font change is a new cell; settle the re-fit, then the next tap must use the NEW geometry rather
+    // than a cached pixel mapping - again asserted against the settled cell, exactly.
     await page.evaluate(() => setFont(fontSize + 2));
-    await page.waitForTimeout(400);
+    await settleGeom(page);
+    const expectZoom = await cellUnderPoint(page, point);
     const zoomed = await crossCell(page, point);
     mark = host.messages.length;
     await tapAt(page, point.x, point.y);
@@ -447,8 +486,9 @@ test('a panned tap reports the visually pointed cell, and zooming re-maps the cr
     }, 'post-zoom tap');
     m = SGR_PAIR.exec(frames[0]);
     assert.ok(m, `post-zoom tap is not an SGR pair: ${JSON.stringify(frames[0])}`);
-    assert.equal(Number(m[1]), zoomed.col + 1, 'a zoomed tap must report the freshly mapped column');
+    assert.equal(Number(m[1]), expectZoom.col + 1, 'a zoomed tap must report the freshly mapped column');
     assert.equal(Number(m[2]), zoomed.row - zoomed.vy + 1, 'a zoomed tap must report the freshly mapped row');
+    assert.equal(expectZoom.row, zoomed.row - zoomed.vy, 'the derived zoomed row must be the cell under the crosshair');
   } finally {
     await teardown(ctx);
   }
