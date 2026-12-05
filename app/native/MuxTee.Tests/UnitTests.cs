@@ -318,6 +318,37 @@ public class UnitTests
     public void KeyTranslator_ShiftTabIsBackTab()
         => Assert.AreEqual("\x1b[Z", KeyTranslator.ForKeyDown(0x09, '\t', KeyTranslator.SHIFT_PRESSED));
 
+    // Escape is mapped from the KEY, so it survives every shape the console can deliver it in. Each of
+    // these records used to be dropped: no character (some hosts), ALT set on the ESC record itself, and
+    // the ordinary case where the character is the ESC byte.
+    [TestMethod]
+    public void KeyTranslator_EscapeIsOneEscByteInEveryRecordShape()
+    {
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\x1b', 0), "ordinary ESC carries the character");
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\0', 0), "a host that reports only the key still gets ESC");
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\x1b', KeyTranslator.LEFT_ALT_PRESSED), "ALT on the ESC record is not Alt+Esc text");
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\0', KeyTranslator.LEFT_CTRL_PRESSED), "Ctrl+Esc is still Escape to the child");
+    }
+
+    [TestMethod]
+    public void KeyTranslator_BareControlKeyContributesNothing()
+    {
+        Assert.AreEqual(string.Empty, KeyTranslator.ForKeyDown(0x11, '\0', KeyTranslator.LEFT_CTRL_PRESSED));
+        Assert.AreEqual(string.Empty, KeyTranslator.ForKeyDown(0xA2, '\0', KeyTranslator.LEFT_CTRL_PRESSED));
+        Assert.AreEqual(string.Empty, KeyTranslator.ForKeyDown(0xA3, '\0', KeyTranslator.RIGHT_CTRL_PRESSED));
+    }
+
+    // A standalone Escape is written on its own, so ConPTY cannot read it as the Alt prefix of the next
+    // key. An Alt+letter key is one record carrying an ESC-prefixed character and must NOT be split.
+    [TestMethod]
+    public void KeyTranslator_OnlyAStandaloneEscapeIsItsOwnWrite()
+    {
+        Assert.IsTrue(KeyTranslator.IsStandaloneWrite(0x1B, 1), "one Escape press is its own write");
+        Assert.IsFalse(KeyTranslator.IsStandaloneWrite(0x1B, 2), "a held Escape repeat stays batched");
+        Assert.IsFalse(KeyTranslator.IsStandaloneWrite(0x41, 1), "an ordinary key is batched");
+        Assert.IsFalse(KeyTranslator.IsStandaloneWrite(0x26, 1), "an arrow is batched");
+    }
+
     [TestMethod]
     public void KeyTranslator_AltPrintableGetsEscapePrefix()
     {

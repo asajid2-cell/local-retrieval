@@ -3425,6 +3425,12 @@ class Session:
             try:
                 if pty is not None and pty is self.pty and not self.dead:
                     if len(s) <= 1024:
+                        # A LONE ESC is a key press, not the Alt prefix of the NEXT keystroke. ConPTY
+                        # parses a trailing ESC together with whatever byte follows it IN THE SAME WRITE
+                        # ("\x1b" then "a" arrives as ALT+a - measured on this box), so an Escape frame
+                        # followed by a later keystroke must not leave the ESC sitting in this write.
+                        # Do not merge here: writing "\x1b" alone already ends the previous sequence,
+                        # because every caller sends one keystroke per frame.
                         pty.write(s)
                         ok, detail = True, ""
                     else:

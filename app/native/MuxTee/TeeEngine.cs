@@ -256,6 +256,24 @@ internal sealed class TeeEngine : IDisposable
                         // history was unreachable.
                         var text = KeyTranslator.ForKeyDown(k.wVirtualKeyCode, k.UnicodeChar, k.dwControlKeyState);
                         if (text.Length == 0) continue;
+                        // A STANDALONE Escape leaves in its own write. ConPTY treats a bare ESC followed by
+                        // another byte INSIDE ONE WRITE as the start of an Alt+key sequence (measured: "\x1b"
+                        // + "a" arrives as ALT+a). This loop batches every record of one console read into one
+                        // write, so Escape pressed and then a key - the ordinary way out of a detail view -
+                        // had its ESC swallowed as a modifier on the next key: Escape "did nothing", and
+                        // Ctrl+O then Escape looked like a collision. Flushing the pending text BEFORE a
+                        // standalone Escape makes it the last byte of its own write, which is a real Escape
+                        // press. It is keyed on the EVENT, not on the bytes, so an intentional Alt+letter
+                        // (one record carrying a character with ALT set) is never split.
+                        if (KeyTranslator.IsStandaloneWrite(k.wVirtualKeyCode, k.wRepeatCount))
+                        {
+                            AppendText(raw, pending);
+                            if (raw.Count > 0) { _input.Enqueue(raw.ToArray()); raw.Clear(); }
+                            pending.Append(text);
+                            AppendText(raw, pending);
+                            if (raw.Count > 0) { _input.Enqueue(raw.ToArray()); raw.Clear(); }
+                            continue;
+                        }
                         int repeat = Math.Max(1, (int)k.wRepeatCount);
                         for (int r = 0; r < repeat; r++) pending.Append(text);
                     }
