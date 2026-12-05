@@ -6,12 +6,14 @@
 set -euo pipefail
 SRV=/tmp/server.js.new
 SM=/tmp/screen-model.js.new
+TSTORE=/tmp/thread-store.js.new
 SRC=/tmp/index.html.new
 SRCJS=/tmp/threads.js.new
 DSTDIR=/home/harmonizer/multiplex-app
 STAMP='2026-11-16-leaf-switch-13'
 [ -s "$SRV" ] || { echo "staged server.js missing"; exit 3; }
 [ -s "$SM" ] || { echo "staged screen-model.js missing"; exit 3; }
+[ -s "$TSTORE" ] || { echo "staged thread-store.js missing"; exit 3; }
 [ -s "$SRC" ] || { echo "staged page missing"; exit 3; }
 [ -s "$SRCJS" ] || { echo "staged threads.js missing"; exit 3; }
 # The exact build, by marker, before anything is installed. A stale /tmp file that looks right is how a
@@ -33,16 +35,19 @@ grep -q "function inspectScreen" "$SRCJS" || { echo "staged threads.js lacks the
 grep -q "var BUILD = '$STAMP'" "$SRCJS" || { echo "staged threads.js carries a different build"; exit 4; }
 grep -q "window.__muxBuild='$STAMP'" "$SRC" || { echo "staged page and threads.js disagree on the build"; exit 4; }
 grep -q 'threads\.js?v=' "$SRC" || { echo "staged page does not version-load the segmenter"; exit 4; }
+grep -q "createThreadStore" "$TSTORE" || { echo "staged thread-store.js is not the durable conversation"; exit 4; }
 echo "staged.server.sha256 $(sha256sum "$SRV" | cut -d' ' -f1)"
 echo "staged.screenmodel.sha256 $(sha256sum "$SM" | cut -d' ' -f1)"
 echo "staged.page.sha256 $(sha256sum "$SRC" | cut -d' ' -f1)"
 TS="$(date +%Y%m%d-%H%M%S)"
 cp -a "$DSTDIR/server.js" "/home/harmonizer/server.js.bak-$TS"
 cp -a "$DSTDIR/screen-model.js" "/home/harmonizer/screen-model.js.bak-$TS"
+[ -f "$DSTDIR/thread-store.js" ] && cp -a "$DSTDIR/thread-store.js" "/home/harmonizer/thread-store.js.bak-$TS"
 cp -a "$DSTDIR/public/index.html" "/home/harmonizer/index.html.bak-$TS"
 [ -f "$DSTDIR/public/threads.js" ] && cp -a "$DSTDIR/public/threads.js" "/home/harmonizer/threads.js.bak-$TS"
 install -o harmonizer -g harmonizer -m 644 "$SRV" "$DSTDIR/server.js"
 install -o harmonizer -g harmonizer -m 644 "$SM" "$DSTDIR/screen-model.js"
+install -o harmonizer -g harmonizer -m 644 "$TSTORE" "$DSTDIR/thread-store.js"
 install -o harmonizer -g harmonizer -m 644 "$SRC" "$DSTDIR/public/index.html"
 install -o harmonizer -g harmonizer -m 644 "$SRCJS" "$DSTDIR/public/threads.js"
 echo "server.sha256 $(sha256sum "$DSTDIR/server.js" | cut -d' ' -f1)"
