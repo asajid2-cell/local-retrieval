@@ -223,8 +223,40 @@ function snapshot(name, cols, rows) {
   return snapshotWithReason(name, cols, rows).snap;
 }
 
+// The model's own rows, in the shape the browser's segmenter consumes: text, wrap flag, and the cell
+// style that classifies a thought (dim/italic). This is what lets the same segmenter run HERE, on the
+// server's copy of the screen, so the conversation can be kept for a reader who was never attached.
+// Null when there is no model for the name; a COLD model is still readable for accumulation - its rows
+// begin mid-stream, which only means the stored history begins at that point.
+function rows(name) {
+  const model = MODELS.get(name);
+  if (!model) return null;
+  let buffer;
+  try { buffer = model.term.buffer.active; } catch { return null; }
+  if (!buffer) return null;
+  const out = [];
+  for (let i = 0; i < buffer.length; i++) {
+    const line = buffer.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    const row = { i, text, wrapped: !!line.isWrapped };
+    let probe = -1;
+    for (let c = 0; c < text.length; c++) {
+      if (text[c] !== ' ' && text[c] !== '\t') { probe = c; break; }
+    }
+    if (probe >= 0) {
+      try {
+        const cell = line.getCell(probe);
+        if (cell) { row.dim = !!cell.isDim(); row.italic = !!cell.isItalic(); }
+      } catch {}
+    }
+    out.push(row);
+  }
+  return { type: buffer.type, rows: out, cols: model.cols, cold: model.cold, settled: model.settled };
+}
+
 function stats() {
   return { sessions: MODELS.size, available: available(), error: loadError ? String(loadError.message || loadError) : '' };
 }
 
-module.exports = { available, feed, seed, drain, snapshot, snapshotWithReason, dispose, stats };
+module.exports = { available, feed, seed, drain, snapshot, snapshotWithReason, rows, dispose, stats };

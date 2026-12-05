@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-11-16-leaf-switch-12';</script>
+<script>window.__muxBuild='2026-11-16-leaf-switch-13';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -1433,6 +1433,33 @@ function accumulateThreads(live, accKey){
   for(let i=0;i<out.length;i++) if(collapsed[i]) out[i].id=collapsed[i].id;
   return out;
 }
+// THE CONVERSATION OUTLIVES THIS PAGE. The relay keeps the same accumulation, fed by its own copy of the
+// screen, so history exists even when nobody was watching. Hydrate it once per session+leaf, and place it
+// in FRONT of whatever this page already recorded: the alignment merge below then folds the two instead of
+// drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
+const threadHydrated={};
+function hydrateThreadHistory(accKey, leafKey){
+  if(!current || threadHydrated[accKey]) return;
+  threadHydrated[accKey]='pending';
+  fetch(base+'/api/threads/'+encodeURIComponent(current)).then(r=>r.ok?r.json():null).then(d=>{
+    threadHydrated[accKey]='done';
+    if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
+    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || d.leaves.find(l=>l.key==='') || null;
+    if(!leaf || !Array.isArray(leaf.messages) || !leaf.messages.length) return;
+    const st=threadAccum[accKey] || (threadAccum[accKey]={msgs:[]});
+    const incoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
+    const rec=st.msgs||[];
+    // Longest run at the END of the stored history that is also the START of what this page recorded.
+    let overlap=0;
+    for(let k=Math.min(incoming.length, rec.length); k>0; k--){
+      let ok=true;
+      for(let i=0;i<k;i++){ if(threadsKey(incoming[incoming.length-k+i])!==threadsKey(rec[i])){ ok=false; break; } }
+      if(ok){ overlap=k; break; }
+    }
+    st.msgs=incoming.concat(rec.slice(overlap));
+    renderThreads(true);
+  }).catch(()=>{ threadHydrated[accKey]='done'; });
+}
 
 // ---- the conversation surface's own controls -------------------------------------------------------
 // Everything below is a RENDER of the same pty the terminal shows. The session chips come from the page's
@@ -1750,6 +1777,7 @@ function renderThreads(force){
     threadNodes[accKey]=[];
     threadsLastSig='';
   }
+  hydrateThreadHistory(accKey, leafKey);
   renderThreadNav(current, screen.chrome);
   renderTuiControls(screen.chrome);
   renderSlashTray(screen.chrome);
@@ -2628,7 +2656,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-11-16-leaf-switch-12';
+window.__muxBuild = window.__muxBuild || '2026-11-16-leaf-switch-13';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw

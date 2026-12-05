@@ -15,6 +15,9 @@ const { createRetention, pruneTranscripts: pruneTranscriptRetention } = require(
 // Every acknowledged state mutation commits through durable-state.js before it is published in memory.
 const { createLeaseConduit } = require('./lease-conduit');
 const screenModel = require('./screen-model');
+// The durable conversation: the same segmenter the phone runs, fed by the server's own screen model, so
+// the Threads view has history whether or not a viewer was attached when the turns happened.
+const { createThreadStore } = require('./thread-store');
 // OSC 21338: the renderer's semantic element map. The relay strips the sequence from the byte
 // stream (a browser must never see it) and forwards the decoded map as its own viewer frame.
 const elementMap = require('./element-map');
@@ -35,6 +38,41 @@ if (TEST_MODE && (!TEST_MARKER || String(process.env.MUX_BIND_HOST || '').trim()
   throw new Error('MUX_TEST_MODE requires MUX_TEST_FIXTURE=1 and MUX_BIND_HOST=127.0.0.1');
 }
 fs.mkdirSync(STATE_DIR, { recursive: true });
+const threadStore = createThreadStore(STATE_DIR);
+// One debounced observation per session: output arrives in bursts, and segmenting on every chunk would
+// cost the same work many times for one unchanged screen. A trailing observation is what sees the last
+// frame of a burst, which is the one that carries a completed message.
+const threadObserveTimers = new Map();
+// No viewer means no session STATE object (`sessions` is created on attach), but the conversation must
+// still be observed - that is the whole point of keeping it server-side. So the element-map strip state
+// the feed needs lives per session here, outside the viewer state, and is dropped when the session ends.
+const observeStrip = new Map();
+function observeStripFor(name) {
+  let strip = observeStrip.get(name);
+  if (!strip) { strip = elementMap.createStripState(); observeStrip.set(name, strip); }
+  return strip;
+}
+function forgetObserver(name) {
+  const timer = threadObserveTimers.get(name);
+  if (timer) { clearTimeout(timer); threadObserveTimers.delete(name); }
+  observeStrip.delete(name);
+  screenModel.dispose(name);
+}
+function observeThreadsSoon(name, cols) {
+  if (!screenModel.available() || !name) return;
+  if (threadObserveTimers.has(name)) return;
+  const timer = setTimeout(() => {
+    threadObserveTimers.delete(name);
+    screenModel.drain(name, alive => {
+      if (!alive) return;
+      try { threadStore.observe(name, screenModel.rows(name), cols); } catch (error) {
+        console.error('[threads] observe failed for ' + name + ': ' + (error && error.message));
+      }
+    });
+  }, 800);
+  if (timer.unref) timer.unref();
+  threadObserveTimers.set(name, timer);
+}
 let persistenceFailure = '';
 let persistenceBlocked = '';
 function requirePersistenceWritable() {
@@ -1263,6 +1301,15 @@ function listSessions() {
 }
 
 app.get('/api/sessions', (req, res) => res.json(listSessions()));
+
+// THE DURABLE CONVERSATION. The Threads view renders what the session showed; this keeps that render on
+// the relay, fed by the server's own screen model, so a reader who reloaded or was never attached still
+// has the turns. Read-only: there is no write path here that could invent a message.
+app.get('/api/threads/:name', (req, res) => {
+  const name = strictMuxName(req.params.name);
+  if (!name) return res.status(400).json({ error: 'invalid session name' });
+  res.json(threadStore.list(name));
+});
 
 // FLEET GLANCE: one request answers "what is every session doing right now" — every /api/sessions row
 // plus a hard-bounded tail snippet. Snippets ride the same muxd tail command as the per-session
@@ -4376,7 +4423,7 @@ wssHost.on('connection', (ws, req) => {
         // so the snapshot it triggers is exactly the ring; the held bytes are flushed verbatim after it.
         const status = screenModel.seed(n, gz.cols, gz.rows, buf, ok => {
           if (!after()) return;
-          if (ok) { paintAll(); return; }
+          if (ok) { observeThreadsSoon(n, gz.cols); paintAll(); return; }
           // One retry from the same ring: a geometry change may have replaced the model between the
           // request and this reply. A second failure is State L, not a third try.
           if (retry) {
@@ -4775,6 +4822,7 @@ function removeViewer(name, st, client) {
 }
 function deleteSessionViewerState(name, reason) {
   const st = sessions.get(name);
+  forgetObserver(name);
   if (!st) return;
   for (const client of [...st.clients.values()]) {
     removeViewer(name, st, client);
@@ -4978,7 +5026,18 @@ function deliverHostOutput(name, buf) {
   const rc = hostRecv.get(name);
   const rawStart = rc ? rc.recv : 0;
   if (rc) rc.recv += raw.length;
-  if (!st) return;
+  if (!st) {
+    // Nobody is attached, but the session is still talking. Keep the screen model and the durable
+    // conversation current all the same: a viewer that attaches later must not begin after the turns it
+    // opens the conversation to read. The strip state lives in observeStrip, not in a viewer's state.
+    const spoken = elementMap.stripElementMap(raw, observeStripFor(name)).text;
+    const geom = modelGeom(null, name);
+    if (geom && screenModel.available()) {
+      screenModel.feed(name, geom.cols, geom.rows, spoken);
+      observeThreadsSoon(name, geom.cols);
+    }
+    return;
+  }
   // Remove the element map before anything else touches these bytes: a viewer must never receive the
   // sequence, and the screen model must feed on the same text the viewers get.
   const stripped = elementMap.stripElementMap(raw, st.emap.strip);
@@ -4999,6 +5058,7 @@ function deliverHostOutput(name, buf) {
     st.seedHold.push(entry);
   } else if (geom && screenModel.available()) {
     screenModel.feed(name, geom.cols, geom.rows, buf);
+    observeThreadsSoon(name, geom.cols);
   }
   for (const c of st.clients.values()) {
     if (!c.hosted || c.ws.readyState !== 1) continue;

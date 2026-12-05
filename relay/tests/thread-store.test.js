@@ -1,0 +1,151 @@
+'use strict';
+// T10: the conversation must outlive the page. An agent TUI repaints in place, so history is not in the
+// byte stream; the only way to keep it is to observe the screen and merge. The relay now runs the SAME
+// segmenter on its own screen model, so a reader who reloads - or was never attached - still has the
+// turns. These tests drive the real relay with a real agent screen and assert the store, the merge and
+// that it survives a relay restart.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
+
+const SESSION = 'tab-thr';
+
+// Captured shape from a live agent screen: the glyph sits at column 0 and body text is indented.
+// The frame REPAINTS IN PLACE (home + clear-below), the way an agent TUI does - a plain append would
+// scroll the old screen into scrollback and turn this into a test of two screens, not of a repaint.
+function screen(replyExtra = '') {
+  const lines = [
+    '     [10/Nov/2026:22:38:53 "GET /auth/login 200',
+    '⏺ Paired and drove the set.',
+    '',
+    '  What the set did:',
+    ...(replyExtra ? ['  ' + replyExtra] : []),
+    '',
+    '  Two fixes, gated and deployed:',
+    '',
+    '✻ Cooked for 46m 39s',
+    '❯ ',
+  ];
+  return '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+}
+
+function sessionRow() {
+  return {
+    name: SESSION, alive: true, created: Date.now(), lastOut: Date.now(), cols: 100, rows: 30,
+    hasCommand: true, shellOnly: false, ready: true, owner: true, kind: 'local-tab',
+    sessionId: '', generationId: 'gthreads', aliases: [], tail: '',
+  };
+}
+
+async function boot(t, stateDir) {
+  const h = new RelayHarness();
+  h.fixedPort = await freePort();
+  if (stateDir) h.env.MUX_STATE_DIR = stateDir;
+  h.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${h.fixedPort}`;
+  await h.start(); t.after(() => h.stop());
+  const host = await h.connectHost([sessionRow()]);
+  t.after(() => host.close());
+  return { h, host };
+}
+
+async function waitThreads(h, fn, label) {
+  return waitFor(async () => {
+    const body = await h.json('GET', `/api/threads/${SESSION}`);
+    return fn(body) || null;
+  }, label, 10000);
+}
+
+test('the relay keeps a conversation no viewer saw', async t => {
+  const { h, host } = await boot(t);
+  host.sendOutput(SESSION, screen());
+  const body = await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const assistant = msgs.find(m => m.role === 'assistant');
+    return assistant && /Paired and drove the set/.test(assistant.text) ? d : null;
+  }, 'stored assistant message');
+  const msgs = body.leaves.flatMap(l => l.messages);
+  assert.ok(msgs.length >= 2, 'the screen is several messages, not one blob');
+  assert.ok(body.build, 'the store reports the segmenter build it was rendered with');
+});
+
+test('the same screen twice does not duplicate a turn', async t => {
+  const { h, host } = await boot(t);
+  host.sendOutput(SESSION, screen());
+  const first = await waitThreads(h, d => {
+    const n = (d.leaves || []).flatMap(l => l.messages).length;
+    return n >= 2 ? n : null;
+  }, 'first observation stored');
+  host.sendOutput(SESSION, screen());
+  await new Promise(r => setTimeout(r, 2000));
+  const again = await h.json('GET', `/api/threads/${SESSION}`);
+  assert.equal(again.leaves.flatMap(l => l.messages).length, first, 'a repaint that changes nothing must append nothing');
+});
+
+test('a streaming reply grows in place instead of appending a second copy', async t => {
+  const { h, host } = await boot(t);
+  host.sendOutput(SESSION, screen(''));
+  await waitThreads(h, d => {
+    const a = (d.leaves || []).flatMap(l => l.messages).find(m => m.role === 'assistant');
+    return a && a.text.includes('Paired') ? true : null;
+  }, 'first frame stored');
+  host.sendOutput(SESSION, screen('It is enrolled now.'));
+  const grown = await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const assistants = msgs.filter(m => m.role === 'assistant');
+    return assistants.length === 1 && /enrolled now/.test(assistants[0].text) ? msgs : null;
+  }, 'the grown reply replaced the short one, not duplicated it');
+  assert.equal(grown.filter(m => m.role === 'assistant').length, 1);
+});
+
+test('the conversation survives a relay restart on the same state directory', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-'));
+  const first = await boot(t, stateDir);
+  first.host.sendOutput(SESSION, screen('Kept across a restart.'));
+  await waitThreads(first.h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /Kept across a restart/.test(m.text)) ? true : null;
+  }, 'first run stored the turn');
+  await new Promise(r => setTimeout(r, 2200));   // let the debounced write land
+  await first.h.stop();
+  const second = new RelayHarness();
+  second.fixedPort = await freePort();
+  second.env.MUX_STATE_DIR = stateDir;
+  second.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${second.fixedPort}`;
+  await second.start(); t.after(() => second.stop());
+  const body = await second.json('GET', `/api/threads/${SESSION}`);
+  const msgs = (body.leaves || []).flatMap(l => l.messages);
+  assert.ok(msgs.some(m => /Kept across a restart/.test(m.text)), 'history is restored from disk');
+});
+
+test('the phone shows stored history its own buffer no longer has', async t => {
+  let browser;
+  try { browser = await launchBrowser(); } catch (e) { t.skip('Chromium unavailable: ' + (e && e.message)); return; }
+  t.after(() => browser.close());
+  const { h, host } = await boot(t);
+  // The turn happened before any viewer existed.
+  host.sendOutput(SESSION, screen('It happened while nobody watched.'));
+  await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages)
+    .some(m => /happened while nobody watched/.test(m.text)) ? true : null, 'turn stored server-side');
+
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  await page.goto(`http://127.0.0.1:${h.fixedPort}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(s => (window._sessions || []).some(x => x.name === s), SESSION);
+  await page.evaluate(s => connect(s), SESSION);
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === SESSION), 'scrollback request');
+  // The live screen the phone paints carries NONE of that turn - just a fresh prompt.
+  host.sendScrollback(SESSION, '❯ ', { t: 'sb', s: SESSION, rid: host.messages.filter(m => m.t === 'sb').pop().rid });
+  await page.evaluate(() => setMobileView('threads'));
+  const label = await waitFor(() => page.evaluate(() => {
+    const el = document.getElementById('threads');
+    if (!el) return null;
+    const hit = Array.from(el.querySelectorAll('.th-msg')).find(n => n.textContent.includes('happened while nobody watched'));
+    return hit ? hit.textContent.trim().slice(0, 80) : null;
+  }), 'stored turn rendered in Threads');
+  assert.match(label, /happened while nobody wat/);
+});
