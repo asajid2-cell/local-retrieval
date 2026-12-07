@@ -186,10 +186,14 @@ test('quick keys send their sequences without opening the keyboard', async t => 
   await withPhone(t, async ({ host, page }) => {
     await page.evaluate(() => document.activeElement && document.activeElement.blur && document.activeElement.blur());
     const mark = host.messages.length;
-    await page.evaluate(() => {
-      document.querySelector('#quickkeys [data-qk="up"]').click();
-      document.querySelector('#quickkeys [data-qk="enter"]').click();
-    });
+    // T9: the loose strip keys moved into the one pinned keyboard sheet. Drive them there, through the
+    // pinned button, exactly as a phone user would.
+    await page.locator('#sheetbtn').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    await page.locator('[data-sheet="keys"]').click();
+    await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'keys');
+    await page.locator('#actionsheet .shpanel.active .key.core', { hasText: /↑/ }).first().tap();
+    await page.locator('#actionsheet .shpanel.active .key.core', { hasText: /⏎/ }).first().tap();
     await page.waitForTimeout(250);
     assert.equal(inputSince(host, mark), '\x1b[A\r', 'arrow-up then Enter, exactly the Keys view bytes');
     const focused = await page.evaluate(() => !!(document.activeElement && /xterm-helper-textarea/.test(document.activeElement.className || '')));

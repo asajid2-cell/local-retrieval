@@ -173,12 +173,12 @@ test('the keybar sticky Alt applies ESC to the next char and clears after it', a
   await withClient(t, 'MacIntel', 'opt-keybar', async (page, host) => {
     // Tap the keybar Alt, then type 'p' - the sticky modifier must prefix ESC and then reset.
     host.messages.length = 0;
-    await page.locator('.key.mod-alt').first().click();
+    await page.locator('#keybar .key.mod-alt').first().click();
     await sleep(120);
     await page.keyboard.press('p');
     await sleep(200);
     assert.deepEqual(hostInputs(host), ['\x1bp'], 'keybar Alt then p must send ESC+p');
-    assert.equal(await page.locator('.key.mod-alt').first().evaluate(el => el.classList.contains('active')), false,
+    assert.equal(await page.locator('#keybar .key.mod-alt').first().evaluate(el => el.classList.contains('active')), false,
       'the sticky Alt must clear once it has been applied');
 
     // The very next char is plain - the modifier did not stick across keystrokes.

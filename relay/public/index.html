@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-11-16-leaf-switch-14';</script>
+<script>window.__muxBuild='2026-12-06-actionsheet-1';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -42,8 +42,8 @@
        clientHeight that included the 42px strip and an xterm that started 42px down. On a phone that put
        the app's own bottom rows (its status line and leaf bar) outside the pane's box and clipped them.
        As a row, the pane's height IS the room the grid has, and the grid's last row is the last row. */
-    grid-template-rows: auto auto minmax(0,1fr) auto auto auto;
-    grid-template-areas: "topbar" "tabs" "term" "quickkeys" "status" "keys";
+    grid-template-rows: auto auto minmax(0,1fr) auto auto auto auto;
+    grid-template-areas: "topbar" "tabs" "term" "quickkeys" "sheet" "status" "keys";
     isolation:isolate;
     /* No double-tap zoom anywhere in the app shell (see #term for why). Deliberate pinch still works. */
     touch-action:manipulation;
@@ -242,6 +242,20 @@
      is not focusable-by-tap into the terminal: a key button takes focus and BLURS on send, so tapping Esc
      does not leave the keyboard up over the screen. */
   #quickkeys { display:none; grid-area:quickkeys; }
+  /* THE PINNED BAR BUTTON. It lives in the TAB ROW, not the (now single-button) quickkeys strip: the tab row
+     is shown on the phone's terminal view, so this button does not depend on the strip being laid out, and
+     it sits at the bottom of the phone as the one fixed way into the keyboard sheet. It stays visible while
+     the sheet is OPEN - the sheet's own grid has no quickkeys row, so it is the sheet's always-reachable
+     toggle. (The strip itself is kept for the desktop keybar toggle path; on a phone it is now redundant.) */
+  /* Phone-only, like #navtoggle: desktop has a real keyboard. It is the ONE pinned door to the sheet, and it
+     belongs to the Terminal surface: the conversation view has its own composer, so there it is not shown. */
+  #sheetbtn { display:none; color:var(--rose); }
+  #sheetbtn[aria-expanded="true"] { background:var(--rose-dim); color:var(--rose); }
+  @media (max-width:59.99rem) { #sheetbtn { display:inline-grid; } }
+  @media (max-width:59.99rem) {
+    #app.mobile-view-threads #sheetbtn, #app.mobile-view-sessions #sheetbtn,
+    #app.mobile-view-fleet #sheetbtn { display:none; }
+  }
   @media (max-width:59.99rem) {
     #quickkeys {
       display:flex; gap:5px; align-items:center; overflow-x:auto; overflow-y:hidden;
@@ -257,15 +271,84 @@
       font:600 12.5px/1 ui-monospace,monospace; touch-action:manipulation;
     }
     #quickkeys button:active { background:var(--panel-2); }
-    #quickkeys .qk-go { border-color:var(--rose); background:var(--rose-dim); color:var(--rose); min-width:46px; }
-    /* The way to the full keyboard is PINNED at the right edge: it is the escape hatch, so it must never be
-       the item that scrolled off the screen (which is exactly how the nav's Keys item went missing). */
-    #quickkeys .qk-more { margin-left:auto; position:sticky; right:0; border-color:var(--line); color:var(--muted); }
+    /* ONE PINNED BUTTON. This strip used to carry Esc/Tab/arrows/pad as separate items, which is exactly
+       the split the sheet replaces: typing, keys, scrolling and the pad now live in one popup, and this is
+       its only door. It spans the strip so it is a real target at the bottom of the phone. */
+    #quickkeys #sheetbtn { flex:1 1 auto; border-color:var(--line); color:var(--txt); }
+    #quickkeys #sheetbtn[aria-expanded="true"] { border-color:var(--rose); background:var(--rose-dim); color:var(--rose); }
     /* While the soft keyboard is UP the strip is the first thing to go: the phone has no room for chrome and
        the user is typing, not pressing arrows. (This rule used to sit OUTSIDE this media query after a
        stray closing brace, which both closed the block early and left an unmatched brace behind.) */
     html.kb-open #quickkeys { display:none; }
   }
+
+  /* ---- THE ONE KEYBOARD SHEET (T9) ------------------------------------------------------------------
+     A single popup that carries every input surface: typing, the key grid, scrolling, and the mouse pad.
+     It replaces the quickkeys strip's loose keys AND the Keys view, each of which was a separate place to
+     do the same job. It lives in the app grid as a bottom row, never as a fixed overlay: the terminal is
+     laid out ABOVE it, so the sheet can never cover the cursor row - the pane refits once, on open.
+     Sheet and pad are mutually exclusive (one popup); the Pointer section hands over to the pad. */
+  #actionsheet {
+    grid-area:sheet; display:none; flex-direction:column; min-height:0;
+    /* ONE CONSTANT HEIGHT for every section. Switching Type/Keys/Scroll/Pointer must never resize the
+       terminal above it, so the sheet keeps this box and its body scrolls (the Keys page's old defect was
+       exactly a panel that changed height per mode). */
+    height:min(58vh, 400px); background:var(--panel-2);
+    border-top:1px solid var(--line);
+    padding-bottom:max(var(--sp2), env(safe-area-inset-bottom));
+  }
+  /* The pinned keyboard button lives in the TOP BAR and stays visible while the sheet is open, so it is the
+     sheet's always-reachable toggle; the sheet's own ✕ is the second way to close. It costs no terminal row
+     (a phone has none to spare) and never overlays another bar's taps. */
+  #app.sheet-open { grid-template-rows:auto minmax(0,1fr) auto !important; grid-template-areas:"topbar" "term" "sheet" !important; }
+  #app.sheet-open #actionsheet { display:flex; }
+  /* The pinned opener is the sheet's CLOSE while it is open, so it must stay visible (it is in the
+     tabwrap row on a phone). Closing also lives on the sheet's own ✕. */
+  #app.sheet-open #quickkeys, #app.sheet-open #status, #app.sheet-open #mobileNav,
+  #app.sheet-open #keybar, #app.sheet-open #empty { display:none !important; }
+  #sheetgrab { flex:0 0 auto; height:14px; display:grid; place-items:center; }
+  #sheetgrab::before { content:""; width:38px; height:4px; border-radius:999px; background:var(--faint); }
+  .sheet-head { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:0 var(--sp2) 6px; }
+  .shseg { flex:1 1 auto; min-width:0; display:flex; gap:3px; background:var(--panel); border:1px solid var(--line); border-radius:var(--r-m); padding:3px; }
+  .shseg button {
+    flex:1 1 0; min-width:0; height:34px; border:none; border-radius:var(--r-s); background:transparent;
+    color:var(--muted); font:600 12.5px/1 inherit; cursor:pointer; touch-action:manipulation;
+  }
+  .shseg button.active { background:var(--raised); color:var(--txt); }
+  #sheetclose {
+    flex:0 0 auto; width:38px; height:38px; display:grid; place-items:center; border-radius:var(--r-m);
+    border:1px solid var(--line); background:var(--panel); color:var(--muted); font:600 15px/1 inherit;
+    cursor:pointer; touch-action:manipulation;
+  }
+  .shbody { flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:0 var(--sp2) var(--sp1); }
+  .shpanel { display:none; flex-direction:column; gap:6px; }
+  .shpanel.active { display:flex; }
+  .shrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+  .shgrid { display:grid; gap:6px; min-width:0; }
+  .shgrid.shkeys { grid-template-columns:repeat(4,minmax(0,1fr)); }
+  .shgrid.modekeys { grid-template-columns:repeat(6,minmax(0,1fr)); height:calc(2*40px + 6px); overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
+  .shgrid.modekeys.kcustom { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .shgrid .key { min-width:0; width:100%; height:40px; padding:0 4px; font-size:12.5px; white-space:nowrap; overflow:hidden; }
+  .shgrid.modekeys .key { height:40px; }
+  .shmodes { display:flex; gap:3px; background:var(--panel); border:1px solid var(--line); border-radius:var(--r-m); padding:3px; }
+  .shmodes .kmode { flex:1 1 0; min-width:0; height:32px; padding:0 4px; }
+  #sheettext {
+    width:100%; min-height:44px; max-height:110px; resize:none; padding:9px 10px; border-radius:var(--r-m);
+    border:1px solid var(--line); background:var(--panel); color:var(--txt); font:500 14px/1.35 inherit;
+    -webkit-text-size-adjust:100%;
+  }
+  .shsend { height:40px; padding:0 14px; border-radius:var(--r-m); border:1px solid var(--line); background:var(--panel); color:var(--txt); font:600 13px/1 inherit; cursor:pointer; }
+  .shsend.primary { border-color:var(--rose); background:var(--rose-dim); color:var(--rose); }
+  .shscroll { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .shscroll .key { height:46px; font-size:15px; }
+  .shhint { margin:0; color:var(--muted); font-size:12px; line-height:1.35; }
+  .shexpand { width:100%; height:48px; border-radius:var(--r-m); border:1px solid var(--rose); background:var(--rose-dim); color:var(--rose); font:600 14px/1 inherit; cursor:pointer; }
+  /* KEYBOARD-UP: a phone typing on the soft keyboard has no room for the sheet's header and key rows. Only
+     the composer row stays, so the terminal gets the rest of the sheet's height back (columns unchanged). */
+  html.kb-open #actionsheet #sheetgrab, html.kb-open #actionsheet .sheet-head,
+  html.kb-open #actionsheet .shkeys { display:none; }
+  /* With the key rows gone the sheet shrinks to its composer, so the terminal gets the difference back. */
+  html.kb-open #actionsheet { height:auto; max-height:none; }
   /* MOUSE PAD. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf the carousel
      scrolled past. The pad turns the whole screen into a relative trackpad over the SAME grid, and hides
      every piece of chrome that would steal a gesture or a row. The exit chip lives INSIDE the surface but
@@ -293,6 +376,14 @@
     position:absolute; top:10px; right:10px; width:44px; height:44px; min-width:44px; z-index:2;
     display:grid; place-items:center; border-radius:50%; border:1px solid var(--line);
     background:rgba(0,0,0,.72); color:var(--txt); font:600 17px/1 ui-monospace,monospace;
+    touch-action:manipulation;
+  }
+  /* The way back to the one keyboard sheet from the pad. The ✕ still just exits (the pad tests pin that);
+     this chip is the pad's hand-off to the sheet, so the two surfaces are one round trip apart. */
+  #padkb {
+    position:absolute; bottom:12px; right:10px; width:44px; height:44px; min-width:44px; z-index:2;
+    display:grid; place-items:center; border-radius:50%; border:1px solid var(--line);
+    background:rgba(0,0,0,.72); color:var(--txt); font:600 16px/1 ui-monospace,monospace;
     touch-action:manipulation;
   }
   #padchip {
@@ -903,6 +994,9 @@
       grid-template-rows:auto minmax(0,1fr) auto auto auto;
       grid-template-areas:"topbar" "term" "quickkeys" "status" "mobileNav";
     }
+    /* The tab strip stays out of the Terminal view; the keyboard button is the one control re-shown in that
+       row. These sit at the end of the mobile block deliberately: the sheet/tab rules near the top name the
+       same element and an earlier equal-specificity rule would lose to `display:none` here. */
     #app.mobile-view-terminal #tabwrap, #app.mobile-view-terminal #keybar { display:none; }
 
     /* THREADS: the same teemux output rendered as a conversation instead of a grid. Rows come from the
@@ -920,30 +1014,6 @@
     #app.mobile-view-threads #composer { display:flex; }
     #app.mobile-view-threads #threadnav { display:flex; }
 
-    #app.mobile-view-keys {
-      grid-template-rows:auto minmax(4rem,1fr) auto auto auto;
-      grid-template-areas:"topbar" "term" "status" "keys" "mobileNav";
-    }
-    #app.mobile-view-keys #tabwrap, #app.mobile-view-keys #quickkeys { display:none; }
-    #app.mobile-view-keys #term { min-height:0; }
-    #app.mobile-view-keys #keybar {
-      display:flex; flex-wrap:wrap; align-items:flex-start; align-content:flex-start;
-      gap:6px; min-height:0; max-height:none; overflow:visible; padding:6px var(--sp2);
-    }
-    #app.mobile-view-keys .kkeys, #app.mobile-view-keys .kmodes { flex-wrap:wrap; min-width:0; }
-    #app.mobile-view-keys .kkeys { flex:1 1 auto; gap:6px; }
-    #app.mobile-view-keys .key { height:38px; min-width:40px; padding:0 10px; font-size:13px; }
-    #app.mobile-view-keys .kmode { height:34px; min-width:34px; padding:0 8px; }
-    #app.mobile-view-keys .kdiv { display:none; }
-    /* FIXED GEOMETRY. Switching a mode tab used to swap 7, 12 or 27 keys into a wrapping flow, so the panel
-       grew and shrank (361 -> 449 -> 273px) and the terminal above it was resized with every tap. The core
-       keys and the mode keys are now fixed-column grids and the mode keys live in a panel of ONE constant
-       height (two key rows) that scrolls vertically for the long modes, so no key press moves anything. */
-    #app.mobile-view-keys .kcore, #app.mobile-view-keys .kmodekeys { display:grid; flex:1 1 100%; gap:6px; align-content:start; }
-    #app.mobile-view-keys .kcore { grid-template-columns:repeat(4,minmax(0,1fr)); }
-    #app.mobile-view-keys .kmodekeys { grid-template-columns:repeat(6,minmax(0,1fr)); height:calc(2*38px + 6px); overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
-    #app.mobile-view-keys .kmodekeys.kcustom { grid-template-columns:repeat(3,minmax(0,1fr)); }
-    #app.mobile-view-keys .kcore .key, #app.mobile-view-keys .kmodekeys .key { min-width:0; padding:0 4px; white-space:nowrap; overflow:hidden; }
     #app.zen #mobileNav, #app.zen #status, #app.zen #keybar, #app.zen #quickkeys { display:none; }
     #app.zen { grid-template-rows:auto minmax(0,1fr); grid-template-areas:"topbar" "term"; }
     /* BOTTOM BAR HIDDEN (the #navtoggle button). Each view mode names the bar in its own row list, so the
@@ -954,7 +1024,6 @@
     #app.nonav.mobile-view-sessions { grid-template-rows:auto minmax(0,1fr) auto; grid-template-areas:"topbar" "tabs" "status"; }
     #app.nonav.mobile-view-fleet, #app.nonav.mobile-view-terminal { grid-template-rows:auto minmax(0,1fr) auto auto; grid-template-areas:"topbar" "term" "quickkeys" "status"; }
     #app.nonav.mobile-view-threads { grid-template-rows:auto auto minmax(0,1fr) auto auto auto auto; grid-template-areas:"topbar" "threadnav" "threads" "tui" "slash" "composer" "status"; }
-    #app.nonav.mobile-view-keys { grid-template-rows:auto minmax(4rem,1fr) auto auto; grid-template-areas:"topbar" "term" "status" "keys"; }
     #empty { padding:var(--sp4) var(--sp3); }
     #empty .quick button { min-height:44px; }
   }
@@ -1018,6 +1087,13 @@
       <button class="icon" id="copybtn" title="Select &amp; copy terminal text" aria-label="Select and copy terminal text">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="M15 5.5A1.5 1.5 0 0013.5 4h-8A1.5 1.5 0 004 5.5v9A1.5 1.5 0 005.5 16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
       </button>
+      <!-- THE PINNED KEYBOARD BUTTON. One door to the one keyboard sheet (T9): typing, keys, scrolling and
+           the pointer pad in one popup. Phone-only (a desktop has a real keyboard) and in the top bar on
+           purpose - it costs no terminal row and never overlays another bar's taps. It stays visible while
+           the sheet is open, so it is also its always-reachable toggle; the sheet's ✕ is the second way. -->
+      <button class="icon" id="sheetbtn" aria-haspopup="dialog" aria-expanded="false" aria-label="Keyboard: type, keys, scroll and pointer" title="Keyboard: type, keys, scroll and pointer">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="1.6" stroke="currentColor" stroke-width="1.7"/><path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M7 13.5h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
       <button class="icon" id="kbtoggle" title="Show the touch keybar (mobile buttons) on desktop" aria-label="Toggle on-screen keybar">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="1.6" stroke="currentColor" stroke-width="1.6"/><path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M7 13.5h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
       </button>
@@ -1054,16 +1130,60 @@
        fit or align code knowing: #term.clientHeight still counted those pixels, so the xterm was measured
        against room it did not have, started below the pane's top edge, and pushed the app's own bottom
        rows - its status line and its leaf bar - past the pane's bottom where overflow:hidden ate them. -->
-  <div id="quickkeys" aria-label="Quick keys">
-    <button type="button" id="qk-pad" aria-label="Mouse pad" aria-pressed="false" title="Mouse pad: drag to move the pointer, tap to click, two fingers to scroll">◉</button>
-    <button type="button" data-qk="esc" aria-label="Escape">Esc</button>
-    <button type="button" data-qk="tab" aria-label="Tab">Tab</button>
-    <button type="button" data-qk="up" aria-label="Arrow up">↑</button>
-    <button type="button" data-qk="down" aria-label="Arrow down">↓</button>
-    <button type="button" data-qk="left" aria-label="Arrow left">←</button>
-    <button type="button" data-qk="right" aria-label="Arrow right">→</button>
-    <button type="button" data-qk="enter" class="qk-go" aria-label="Enter">⏎</button>
-    <button type="button" id="qk-all" class="qk-more" aria-label="All keys">⌨ keys</button>
+  <!-- The quickkeys strip is retired on the phone: the one pinned keyboard button above is its door. The row
+       stays in the grid/desktop keybar path so nothing else that names it breaks. -->
+  <div id="quickkeys" aria-label="Keyboard" hidden></div>
+
+  <!-- THE ONE KEYBOARD SHEET (T9). Typing, the key grid, scrolling and the mouse pad in one popup, opened
+       from the single pinned bar button above. It is a grid row, not a floating overlay, so the terminal is
+       laid out above it and the sheet never covers the cursor row. Sheet and pad are mutually exclusive:
+       the Pointer section hands the screen to the shipped pad, and the pad's ⌨ chip brings the sheet back. -->
+  <div id="actionsheet" role="dialog" aria-label="Keyboard and controls" hidden>
+    <div id="sheetgrab" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <div class="shseg" role="tablist" aria-label="Keyboard sections">
+        <button type="button" role="tab" data-sheet="type" aria-selected="false">Type</button>
+        <button type="button" role="tab" data-sheet="keys" aria-selected="false">Keys</button>
+        <button type="button" role="tab" data-sheet="scroll" aria-selected="false">Scroll</button>
+        <button type="button" role="tab" data-sheet="pointer" aria-selected="false">Pointer</button>
+      </div>
+      <button type="button" id="sheetclose" aria-label="Close keyboard">✕</button>
+    </div>
+    <div class="shbody">
+      <section class="shpanel" data-sheet-panel="type" aria-label="Type">
+        <div class="shrow" data-sheet-mods="type"></div>
+        <textarea id="sheettext" rows="1" placeholder="Type a message…" aria-label="Message this session"
+                  autocapitalize="sentences" spellcheck="true"></textarea>
+        <div class="shrow">
+          <button type="button" id="sheetsend" class="shsend">Send</button>
+          <button type="button" id="sheetsendenter" class="shsend primary">Send + Enter</button>
+          <span class="shhint">Esc goes to the app while you type.</span>
+        </div>
+      </section>
+      <section class="shpanel" data-sheet-panel="keys" aria-label="Keys">
+        <div class="shrow" data-sheet-mods="keys"></div>
+        <div class="shgrid shkeys" data-sheet-core="keys"></div>
+        <div class="shmodes" data-sheet-modetabs></div>
+        <div class="shgrid modekeys" id="sheetKeys"></div>
+      </section>
+      <section class="shpanel" data-sheet-panel="scroll" aria-label="Scroll">
+        <div class="shgrid shscroll">
+          <button type="button" class="key" data-scroll="top" aria-label="Scroll to the top">⤒ top</button>
+          <button type="button" class="key" data-scroll="pgup" aria-label="Page up">⇞ pgup</button>
+          <button type="button" class="key" data-scroll="up" aria-label="Scroll up one line">▲ up</button>
+          <button type="button" class="key" data-scroll="down" aria-label="Scroll down one line">▼ down</button>
+          <button type="button" class="key" data-scroll="pgdn" aria-label="Page down">⇟ pgdn</button>
+          <button type="button" class="key" data-scroll="bottom" aria-label="Scroll to the bottom">⤓ bottom</button>
+        </div>
+        <label class="ck"><input type="checkbox" id="sheetwheel"> Send the wheel to the app at the pointer when it has armed the mouse</label>
+        <p class="shhint" id="scrollhint">Scrolling stays on this device unless the app has taken the mouse and this box is ticked.</p>
+      </section>
+      <section class="shpanel" data-sheet-panel="pointer" aria-label="Pointer">
+        <p class="shhint">The whole screen becomes a trackpad: drag to aim the crosshair, tap to click, two fingers to scroll at the pointer, three fingers to scroll this device.</p>
+        <button type="button" id="sheetpointergo" class="shexpand">Open the mouse pad</button>
+        <p class="shhint" id="pointerhint">The pad hides this sheet while it is on; its ⌨ chip brings the sheet back.</p>
+      </section>
+    </div>
   </div>
 
   <!-- MOUSE PAD SURFACE. A fixed overlay, not a child of #term: touching it must never reach the pane's own
@@ -1071,6 +1191,7 @@
        The crosshair is the single source of truth for the pointed cell; nothing here draws a cursor. -->
   <div id="padui" role="application" aria-label="Mouse pad" hidden>
     <button type="button" id="padexit" aria-label="Exit mouse pad">✕</button>
+    <button type="button" id="padkb" aria-label="Back to the keyboard" title="Back to the keyboard">⌨</button>
     <div id="padchip" role="status" hidden></div>
     <div id="padcross" aria-hidden="true"></div>
     <div id="padhint" aria-hidden="true">drag to move · tap to click · two fingers to scroll</div>
@@ -1266,9 +1387,13 @@ const base = location.pathname.replace(/\/[^/]*$/, '') || '';
 const api = p => fetch(base + '/api/' + p, { headers:{'Content-Type':'application/json'} });
 const LS = { get:(k,d)=>{ try{ return JSON.parse(localStorage.getItem(k)) ?? d; }catch(e){ return d; } }, set:(k,v)=>{ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} } };
 const mobileMQ = window.matchMedia ? window.matchMedia('(max-width: 59.99rem)') : {matches:false,addEventListener:()=>{},addListener:()=>{}};
-const MOBILE_VIEWS = ['sessions','fleet','threads','terminal','keys'];
+const MOBILE_VIEWS = ['sessions','fleet','threads','terminal'];
 let mobileView = LS.get('mux_mobile_view','terminal');
 if(!MOBILE_VIEWS.includes(mobileView)) mobileView='terminal';
+// The one keyboard sheet's state: null (closed) or one of type|keys|scroll|pointer. Declared here because
+// setMobileView (below) closes the sheet on a view change and runs during boot, before the sheet's own
+// block is reached.
+let sheetSection = null;
 const isMobile = () => !!mobileMQ.matches;
 let fleetPollInterval = null;
 
@@ -1281,9 +1406,10 @@ function refreshFleet(){
 
 function setMobileView(view, persist=true){
   if(!MOBILE_VIEWS.includes(view)) view='terminal';
-  // The pad is a Terminal-view surface. Leaving it (threads/keys/sessions/fleet) drops the mode, so the
-  // user can never end up on another view with the terminal-sized overlay still swallowing every gesture.
+  // The pad and the sheet are both Terminal-view surfaces. Leaving the view drops them, so the user can
+  // never end up on another view with a terminal-sized overlay still swallowing every gesture.
   if(padMode && view!==mobileView) setPadMode(false);
+  if(sheetSection!==null && view!==mobileView) sheetClose(false);
   const wasTerminalHidden = mobileView==='sessions' || mobileView==='fleet';
   mobileView=view;
   if(persist) LS.set('mux_mobile_view', view);
@@ -1311,7 +1437,9 @@ function setMobileView(view, persist=true){
     // repaints the rows xterm drew while this view was display:none. Only when the terminal was actually
     // AWAY — a redundant re-set (a boot sync, a media-query refresh) has no stale frame to answer for.
     const heal = wasTerminalHidden;
-    setTimeout(()=>{ applyViewport(); if(heal) healTerminalSurface('mobile-view-'+view); try{ if(view!=='keys') term.focus(); }catch(e){} }, 60);
+    setTimeout(()=>{ applyViewport(); if(heal) healTerminalSurface('mobile-view-'+view);
+      // The sheet owns focus while it is open: a view restore must not steal it (and raise the keyboard).
+      if(sheetSection===null){ try{ term.focus(); }catch(e){} } }, 60);
   }
 }
 // ---- threads: the same session bytes, rendered as a conversation ---------------------------------------
@@ -1914,8 +2042,13 @@ function syncMobileView(){
   }
 }
 function initMobileViews(){
-  document.querySelectorAll('[data-mobile-view]').forEach(b=> b.onclick=()=>setMobileView(b.dataset.mobileView));
+  document.querySelectorAll('[data-mobile-view]').forEach(b=> b.onclick=()=>{
+    // The Keys nav item is the sheet's Keys section now - one popup, not a second keyboard page.
+    if(b.dataset.mobileView==='keys'){ sheetShow('keys'); return; }
+    setMobileView(b.dataset.mobileView);
+  });
   wireQuickKeys();
+  wireSheet();
   const threadForm=$('#composer');
   if(threadForm){
     threadForm.addEventListener('submit', e=>{ e.preventDefault(); sendThreadMessage(); });
@@ -2656,7 +2789,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-11-16-leaf-switch-14';
+window.__muxBuild = window.__muxBuild || '2026-12-06-actionsheet-1';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -4190,15 +4323,15 @@ function padUpdateChip(){
 }
 function setPadMode(on){
   on=!!on;
-  if(on && !isMobile()) return false;              // the pad is a phone surface; quickkeys is where it lives
+  if(on && !isMobile()) return false;              // the pad is a phone surface; the sheet's Pointer section is where it starts
   if(on && padMode) return true;
+  if(on && sheetSection!==null) sheetClose(false);  // one popup ever: the pad takes the screen from the sheet
   if(on && mobileView!=='terminal') setMobileView('terminal');
   padMode=on;
-  const app=$('#app'), termEl=$('#term'), ui=$('#padui'), b=$('#qk-pad');
+  const app=$('#app'), termEl=$('#term'), ui=$('#padui');
   if(app) app.classList.toggle('padmode', on);
   if(termEl) termEl.classList.toggle('padmode', on);
   if(ui) ui.hidden=!on;
-  if(b) b.setAttribute('aria-pressed', on?'true':'false');
   padGest.active=false; padGest.two=false; padGest.three=false; padGest.onExit=false; padGest.accY=0;
   if(on){
     const r=padVisibleRect();
@@ -4223,6 +4356,10 @@ function setPadMode(on){
   if(!ui) return;
   const exitBtn=document.getElementById('padexit');
   if(exitBtn) exitBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); });
+  // The hand-off back to the one keyboard sheet. ✕ stays a plain exit (the pad tests pin that); this is the
+  // second, explicitly-labelled way back into the same surface the Pointer section launched the pad from.
+  const kbBtn=document.getElementById('padkb');
+  if(kbBtn) kbBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); sheetShow('pointer'); });
   // Hardware Escape is the second exit, and it must reach us before xterm turns it into a key for the app.
   document.addEventListener('keydown', e=>{
     if(padMode && e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); setPadMode(false); }
@@ -4234,9 +4371,9 @@ function setPadMode(on){
   ui.addEventListener('touchstart', e=>{
     if(!padMode) return;
     const t=e.target;
-    // The exit chip owns its own tap. Do NOT preventDefault here, or the synthesized click never lands and
-    // the user is trapped by the very control that exists to release them.
-    if(t && t.closest && t.closest('#padexit')){ padGest.onExit=true; return; }
+    // The exit chip and the keyboard chip own their own taps. Do NOT preventDefault here, or the
+    // synthesized click never lands and the user is trapped by the very control that exists to release them.
+    if(t && t.closest && (t.closest('#padexit') || t.closest('#padkb'))){ padGest.onExit=true; return; }
     padGest.onExit=false;
     e.preventDefault(); e.stopPropagation();
     padUpdateChip();
@@ -4463,7 +4600,7 @@ function updateMeta(){
   // The chip describes the GRID. On a view with no grid - the conversation, the session list, the fleet -
   // "⚠ too wide · 100×30" is an accusation about something the reader is not looking at, and it was reading
   // as a defect on the conversation surface. Blank it there; it comes back with the terminal.
-  const hasGrid = !!(current && isMobile() ? (mobileView==='terminal' || mobileView==='keys') : true);
+  const hasGrid = !!(current && isMobile() ? mobileView==='terminal' : true);
   b.textContent = hasGrid ? view.text : '';
   b.title = hasGrid ? view.title : '';
   b.disabled = !hasGrid;
@@ -5308,6 +5445,7 @@ function connect(name, isRetry){
   // The pad is bound to the session it was opened on: a switch (not a re-attach) drops it so the overlay
   // cannot carry a stale crosshair onto another app's screen.
   if(padMode && name!==prevName) setPadMode(false);
+  if(sheetSection!==null && name!==prevName) sheetClose(false);
   intentional = true;
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
@@ -6104,21 +6242,29 @@ function openCompose(){ openDialog('#composedlg'); setTimeout(()=>$('#composetex
 // then refused it (over the 4 KB cap, or no signing key in this origin), and the dialog closed on a message
 // that was never going to arrive. A dropped text also suppresses the trailing Enter: a bare CR arriving
 // alone would submit whatever was already sitting on the prompt line.
-async function submitCompose(withEnter){
-  const t=$('#composetext').value;
-  if(!t){ $('#composedlg').close(); term.focus(); return 'sent'; }
-  // The one case we can settle without touching the terminal: no socket and no signer means no path at all.
-  // Anything else has to actually attempt the send, because only the buffer knows whether it can hold the
-  // bytes — and a refused buffer is a drop, not a queue.
-  if(!(ws && ws.readyState===1) && !inputQueue){ flash('Not sent - no connection. Your text is still here.'); return 'dropped'; }
+// One paste path for both composers: the compose dialog and the sheet's Type section. term.paste routes
+// through onData -> send, and the disposition is OBSERVED (the probe), never predicted from ws.readyState.
+// The ONE disposition report both senders share: a drop says so exactly once, and the text is left where it
+// was. Returns 'sent' | 'queued' | 'dropped' - never a prediction from socket state.
+async function pasteTextThen(text, withEnter){
   const seen=[];
   inputSendProbe.sink=seen;
-  try{ term.paste(t); } finally { inputSendProbe.sink=null; }
-  const settled=await Promise.all(seen.map(r=>Promise.resolve(r)));
-  const status = settled.includes('dropped') || !settled.length ? 'dropped'
+  let pasted=true;
+  try{ term.paste(text); }catch(e){ pasted=false; } finally { inputSendProbe.sink=null; }
+  let settled=[]; try{ settled=await Promise.all(seen.map(r=>Promise.resolve(r))); }catch(e){}
+  const status = (!pasted || settled.includes('dropped') || !settled.length) ? 'dropped'
                : (settled.includes('sent') ? 'sent' : 'queued');
   if(status==='dropped'){ flash('Not sent - nothing reached the session. Your text is still here.'); return 'dropped'; }
   if(withEnter) send('i','\r');
+  return status;
+}
+async function submitCompose(withEnter){
+  const t=$('#composetext').value;
+  if(!t){ $('#composedlg').close(); term.focus(); return 'sent'; }
+  // No socket and no signer: there is no path at all, so say so without touching the terminal.
+  if(!(ws && ws.readyState===1) && !inputQueue){ flash('Not sent - no connection. Your text is still here.'); return 'dropped'; }
+  const status=await pasteTextThen(t, withEnter);
+  if(status==='dropped') return 'dropped';
   $('#composedlg').close();
   term.focus();
   return status;
@@ -6318,9 +6464,13 @@ function seqForKey(k){
 // terminal keeps focus there and the user can carry on typing.
 function termHasFocus(){ const a=document.activeElement; return !!(a && a.classList && a.classList.contains('xterm-helper-textarea')); }
 function keepTypingFocus(){ if(!isMobile() || termHasFocus()) term.focus(); }
-function sendKey(k){ const s=seqForKey(k); clearMods(); if(s) send('i',s); keepTypingFocus(); }
-function sendChar(ch){ const out=applyModsToChar(ch); clearMods(); send('i',out); keepTypingFocus(); }
-function sendRaw(seq){ clearMods(); send('i',seq); keepTypingFocus(); }   // a ctrl-shortcut that already IS the combo
+// A key pressed from the SHEET is a command, never an invitation to type: the soft keyboard the user may
+// have up must not be dismissed by it, and a blurred terminal must NOT be focused by it (that would throw
+// the soft keyboard over the very keys they are pressing). Same rule the strip used; kept in one place so
+// the sheet's key grids and the mode-key rows share it.
+function sendKey(k){ const s=seqForKey(k); clearMods(); if(s) send('i',s); sheetSection?markActive():keepTypingFocus(); }
+function sendChar(ch){ const out=applyModsToChar(ch); clearMods(); send('i',out); sheetSection?markActive():keepTypingFocus(); }
+function sendRaw(seq){ clearMods(); send('i',seq); sheetSection?markActive():keepTypingFocus(); }   // a ctrl-shortcut that already IS the combo
 // A QUICK KEY is the same bytes as sendKey, but it must not summon the soft keyboard on a phone. Pressing Esc
 // or an arrow is a command, not an invitation to type: the user is reading the screen, and focus() would throw
 // the keyboard back over it. On desktop the focus is what lets them keep typing, so it is kept there.
@@ -6331,18 +6481,229 @@ function sendQuickKey(k){
   if(!isMobile()) term.focus();
 }
 function wireQuickKeys(){
-  const strip=$('#quickkeys'); if(!strip || strip.dataset.wired) return;
-  strip.dataset.wired='1';
-  strip.addEventListener('click', ev=>{
-    const b=ev.target.closest('button'); if(!b) return;
+  const btn=$('#sheetbtn'); if(!btn || btn.dataset.wired) return;
+  btn.dataset.wired='1';
+  btn.addEventListener('click', ev=>{
     ev.preventDefault();
-    if(b.id==='qk-all'){ setMobileView('keys'); return; }
-    if(b.id==='qk-pad'){ setPadMode(!padMode); return; }
-    const k=b.dataset.qk; if(k) sendQuickKey(k);
+    if(sheetSection!==null) sheetClose();
+    else sheetShow(LS.get('mux_sheet_section','type'));
   });
   document.addEventListener('touchstart', ev=>{
-    if(ev.target.closest && ev.target.closest('#quickkeys')) markActive();
+    if(ev.target.closest && ev.target.closest('#sheetbtn')) markActive();
   }, { passive:true, capture:true });
+}
+
+// ---- THE ONE KEYBOARD SHEET (T9) ---------------------------------------------------------------------
+// One popup, four sections, one state at a time. The invariants this code exists to keep:
+//   * sheet and pad are mutually exclusive - one popup ever (Pointer hands over; the pad's ⌨ chip returns);
+//   * Type raises the soft keyboard, the other three leave it closed, and closing the sheet closes it;
+//   * opening or switching sections sends NO input bytes, and ONE layout turn refits the terminal per OPEN
+//     (never per section switch or key press), so the shared grid is resized once and then stays put;
+//   * every key leaves through the same signed send() seam the keybar used;
+//   * Escape while typing goes to the app, never doubles as "close".
+function sheetEditable(){
+  const a=document.activeElement;
+  return !!(a && (a.tagName==='TEXTAREA' || a.tagName==='INPUT' || a.isContentEditable));
+}
+function sheetRefit(tag){
+  try{ applyViewport(); }catch(e){}
+  try{ doFit(); }catch(e){}
+  try{ healTerminalSurface(tag||'sheet'); }catch(e){}
+}
+function sheetSetSection(section){
+  const sh=$('#actionsheet'); if(!sh) return;
+  for(const p of sh.querySelectorAll('[data-sheet-panel]')) p.classList.toggle('active', p.dataset.sheetPanel===section);
+  for(const b of sh.querySelectorAll('[data-sheet]')){
+    const on=b.dataset.sheet===section;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on?'true':'false');
+  }
+  sh.dataset.section=section;
+  // Keyboard policy. Type is an explicit invitation to type; the other sections are commands, so the
+  // soft keyboard is put away rather than left covering the keys the user came here to press.
+  if(section==='type'){
+    setTimeout(()=>{ try{ const t=$('#sheettext'); if(t && sheetSection==='type') t.focus({preventScroll:true}); }catch(e){} }, 30);
+  } else {
+    const a=document.activeElement;
+    if(sheetEditable() && a && a.blur) a.blur();
+  }
+  if(section==='keys') buildSheetKeys();
+}
+function sheetShow(section){
+  if(!isMobile()) return false;
+  if(!['type','keys','scroll','pointer'].includes(section)) section='type';
+  if(padMode) setPadMode(false);                       // one popup ever
+  if(sheetSection===section) return true;
+  if(mobileView!=='terminal') setMobileView('terminal');
+  const first = sheetSection===null;
+  sheetSection=section;
+  LS.set('mux_sheet_section', section);
+  const app=$('#app'), sh=$('#actionsheet');
+  app.classList.add('sheet-open');
+  sh.hidden=false;
+  const btn=$('#sheetbtn');
+  if(btn){ btn.setAttribute('aria-expanded','true'); btn.setAttribute('aria-pressed','true'); }
+  sheetSetSection(section);
+  // ONE refit per open. The sheet is a grid row, so the terminal's box changed once; section switches keep
+  // a fixed sheet height, so they never resize anything. Both timers go through reportViewport's gate, which
+  // only sends a 'v' when the size actually changed, so the second is free unless the soft keyboard settled
+  // late - and on a phone it does, which is why it exists.
+  if(first){
+    setTimeout(()=>{ if(sheetSection!==null) sheetRefit('sheet'); }, 60);
+    setTimeout(()=>{ if(sheetSection!==null) sheetRefit('sheet-kb-settled'); }, 360);
+  }
+  return true;
+}
+function sheetClose(refit=true){
+  if(sheetSection===null) return;
+  sheetSection=null;
+  const app=$('#app'), sh=$('#actionsheet');
+  app.classList.remove('sheet-open');
+  sh.hidden=true;
+  if(sh.dataset) delete sh.dataset.section;
+  const btn=$('#sheetbtn');
+  if(btn){ btn.setAttribute('aria-expanded','false'); btn.setAttribute('aria-pressed','false'); }
+  if(sheetEditable() && document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  if(refit) setTimeout(()=>sheetRefit('sheet-close'), 60);
+}
+function sheetPointer(){
+  // Hand the screen to the shipped pad. The sheet leaves WITHOUT its own refit; setPadMode does the single
+  // layout turn for the new surface.
+  sheetClose(false);
+  setPadMode(true);
+}
+function sheetModsRow(row){
+  row.innerHTML='';
+  const mk=(label,cls,m)=>{
+    const b=document.createElement('button'); b.type='button'; b.className='key mod mod-'+m+' '+cls;
+    b.textContent=label; b.onclick=()=>{ toggleMod(m); markActive(); }; return b;
+  };
+  // Same sticky-modifier vocabulary as the keybar; reflectMods() updates both surfaces at once.
+  row.append(mk('Ctrl','shm','ctrl'), mk('Alt','shm','alt'), mk('Shift','shm','shift'));
+  reflectMods();
+}
+function sheetCoreKeys(grid){
+  grid.innerHTML='';
+  [['Esc','esc'],['Tab','tab'],['⇧Tab','backtab'],['⏎','enter'],['↑','up'],['↓','down'],['←','left'],['→','right']]
+    .forEach(([l,k])=>{
+      const b=document.createElement('button'); b.type='button'; b.className='key core'; b.textContent=l;
+      b.onclick=()=>{ sendQuickKey(k); markActive(); };
+      grid.appendChild(b);
+    });
+}
+function buildSheetKeys(){
+  const tabs=$('[data-sheet-modetabs]'), grid=$('#sheetKeys');
+  if(!tabs || !grid) return;
+  tabs.innerHTML='';
+  [['^','ctl'],['nav','nav'],['Fn','fn'],['{ }','sym'],['★','custom']].forEach(([label,id])=>{
+    const b=document.createElement('button'); b.type='button';
+    b.className='kmode'+(kmode===id?' active':'');
+    b.textContent=label;
+    b.onclick=()=>{ kmode=id; LS.set('mux_kmode',id); buildSheetKeys(); markActive(); };
+    tabs.appendChild(b);
+  });
+  grid.innerHTML='';
+  grid.classList.toggle('kcustom', kmode==='custom');
+  const mk=(label,on)=>{ const b=document.createElement('button'); b.type='button'; b.className='key'; b.textContent=label; b.onclick=()=>{ on(); markActive(); }; return b; };
+  if(kmode==='custom'){
+    const cbs=customButtons();
+    if(!cbs.length){ const h=mk('+ create in ?', openHelp); h.style.opacity='.75'; grid.appendChild(h); return; }
+    cbs.forEach(c=> grid.appendChild(mk(c.label, ()=>sendRaw(c.seq))));
+    return;
+  }
+  const mode=KEYMODES[kmode];
+  mode.items.forEach(item=>{
+    if(mode.kind==='raw'){ const [l,seq]=item; grid.appendChild(mk(l, ()=>sendRaw(seq))); }
+    else if(mode.kind==='key'){ const [l,k]=item; grid.appendChild(mk(l, ()=>sendKey(k))); }
+    else { grid.appendChild(mk(item, ()=>sendChar(item))); }
+  });
+}
+function sheetScroll(kind){
+  const rows=(term.rows|0)||24;
+  const linePx=(cellMetrics().h)||18;
+  // The optional app path: only when the app has actually armed the mouse AND the box is ticked. This is
+  // the shipped wheel seam (sendOwnerWheel) at the pointer, so a full-screen app that owns its transcript
+  // can be scrolled from the same sheet. Off by default, and a bare shell can never receive it.
+  const wheelBox=$('#sheetwheel');
+  if(wheelBox && wheelBox.checked && appTakesMouse()){
+    const r=(typeof padVisibleRect==='function') ? padVisibleRect() : null;
+    const pt=(typeof padPoint!=='undefined' && padPoint) ? padPoint
+      : (r ? { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 } : { x:innerWidth/2, y:innerHeight/2 });
+    const up = (kind==='up' || kind==='pgup' || kind==='top');
+    const notches = (kind==='pgup'||kind==='pgdn') ? Math.max(1, Math.floor(rows/3)) : (kind==='top'||kind==='bottom') ? 8 : 1;
+    if(sendOwnerWheel((up?-1:1)*notches*WHEEL_NOTCH_PX, pt.x, pt.y, true)){ markActive(); return; }
+  }
+  let alt=false; try{ alt=term.buffer.active.type==='alternate'; }catch(e){}
+  // A full-screen app owns its own scrollback. This section's promise is "drives only LOCAL scrollback",
+  // so with no local scrollback there is nothing to drive and NOTHING is written into the app's stdin -
+  // the wheel path above (opt-in, armed app) is the only way the sheet ever scrolls a full-screen app.
+  if(alt){ markActive(); return; }
+  try{
+    if(kind==='top') term.scrollToTop();
+    else if(kind==='bottom') forceJumpBottom();
+    else {
+      const lines = kind==='pgup' ? -(rows-1) : kind==='pgdn' ? (rows-1) : kind==='up' ? -1 : 1;
+      term.scrollLines(lines);
+    }
+  }catch(e){}
+  noteUserScroll(); markActive();
+}
+async function sheetSend(withEnter){
+  const ta=$('#sheettext'); if(!ta) return;
+  const t=ta.value;
+  if(!t){ if(withEnter) send('i','\r'); markActive(); return; }
+  const status=await pasteTextThen(t, withEnter);
+  if(status==='dropped'){ flash('Not sent - nothing reached the session. Your text is still here.'); return; }
+  ta.value=''; ta.style.height='auto';
+  markActive();
+}
+function wireSheet(){
+  const sh=$('#actionsheet'); if(!sh || sh.dataset.wired) return;
+  sh.dataset.wired='1';
+  // A button mousedown steals focus before click (and would dismiss a soft keyboard the user raised). Cancel
+  // only that default, exactly as the keybar does, so iOS still synthesizes the click that acts.
+  sh.addEventListener('mousedown', e=>{
+    const b=e.target && e.target.closest ? e.target.closest('button') : null;
+    if(b && sh.contains(b)) e.preventDefault();
+  }, true);
+  for(const row of sh.querySelectorAll('[data-sheet-mods]')) sheetModsRow(row);
+  for(const grid of sh.querySelectorAll('[data-sheet-core]')) sheetCoreKeys(grid);
+  sh.addEventListener('click', ev=>{
+    const b=ev.target.closest('button'); if(!b) return;
+    if(b.dataset.sheet){ ev.preventDefault(); sheetShow(b.dataset.sheet); return; }
+    if(b.id==='sheetclose' || b.id==='sheetgrab'){ ev.preventDefault(); sheetClose(); return; }
+    if(b.dataset.scroll){ ev.preventDefault(); sheetScroll(b.dataset.scroll); return; }
+    if(b.id==='sheetpointergo'){ ev.preventDefault(); sheetPointer(); return; }
+    if(b.id==='sheetsend'){ ev.preventDefault(); Promise.resolve(sheetSend(false)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
+    if(b.id==='sheetsendenter'){ ev.preventDefault(); Promise.resolve(sheetSend(true)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
+  });
+  const grab=$('#sheetgrab'); if(grab) grab.addEventListener('click', ()=>sheetClose());
+  const ta=$('#sheettext');
+  if(ta){
+    ta.addEventListener('input', ()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight, 110)+'px'; });
+    ta.addEventListener('keydown', e=>{
+      // ESCAPE GOES TO THE APP. While the user is typing, Escape is the app's key (cancel a menu, leave
+      // insert mode), not the sheet's close button - sending it as its own lone ESC byte is the same rule
+      // the tee enforces on a local pane.
+      if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); send('i','\x1b'); markActive(); return; }
+      if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); Promise.resolve(sheetSend(true)).catch(err=>flash('Send failed: '+(err&&err.message||err))); }
+    });
+  }
+  const wheel=$('#sheetwheel');
+  if(wheel) wheel.addEventListener('change', ()=>{
+    const hint=$('#scrollhint');
+    if(hint) hint.textContent = wheel.checked
+      ? 'The wheel goes to the app at the pointer when it has armed the mouse; otherwise this device scrolls.'
+      : 'Scrolling stays on this device unless the app has taken the mouse and this box is ticked.';
+  });
+  // A hardware Escape outside an editable field is a plain way out of the sheet. While typing it is the
+  // app's key (the textarea handler above), never a double-action close.
+  document.addEventListener('keydown', e=>{
+    if(sheetSection===null || e.key!=='Escape') return;
+    if(sheetEditable()) return;                 // the textarea / terminal owns this Escape
+    e.preventDefault(); e.stopPropagation(); sheetClose();
+  }, true);
+  buildSheetKeys();
 }
 
 const KEYMODES = {

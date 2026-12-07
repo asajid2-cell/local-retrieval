@@ -64,8 +64,19 @@ test('the click gate is the app arm state alone, recorded once for both halves o
   // an app behind it. A bare shell (shellOnly/no command) must still be refused.
   assert.match(source, /function clickForwardable\(\)\{ return appTakesMouse\(\) \|\| ownerClickPane\(\); \}/,
     'clickForwardable() no longer keeps the arm state first and adds the owner pane as a fallback');
-  assert.match(source, /return !!s\.hasCommand && !s\.shellOnly;/,
-    'the owner-pane fallback stopped refusing a bare shell — a click would be written into a shell stdin');
+  // The owner pane is an app behind the shell (hasCommand && !shellOnly), OR a teed tab whose shell has an
+  // interactive agent running UNDER it (agentUnderShell - muxd's process proof, the T11/T13-era addition).
+  // Either way a BARE shell is still refused, which is the security half this test exists for.
+  assert.match(source, /if\(!!s\.hasCommand && !s\.shellOnly\) return true;/,
+    'the owner-pane fallback stopped requiring a command behind the shell');
+  assert.match(source, /return s\.agentUnderShell === true;/,
+    'the owner-pane fallback must authorise only on the process proof, never on a bare shell');
+  // Structural: the only two authorising returns are the command-behind-shell gate and the process proof.
+  // A bare shell (hasCommand false, shellOnly true) reaches `return false` because neither holds.
+  assert.match(source, /if\(!!s\.hasCommand && !s\.shellOnly\) return true;/,
+    'a bare shell has no command and fails the first gate');
+  assert.doesNotMatch(source, /if\(s\.shellOnly\) return true;/,
+    'shellOnly must never authorise on its own');
   // The release half must consume that same stored value, not recompute a second expression.
   assert.match(source, /if\(!press\.forward\) return;/,
     'the release handler no longer consumes the arm state recorded at press time');

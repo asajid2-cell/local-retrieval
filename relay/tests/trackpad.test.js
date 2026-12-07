@@ -62,7 +62,13 @@ async function teardown(ctx) {
 }
 
 async function enablePad(page) {
-  await page.locator('#qk-pad').click();
+  // T9: the pad is reached through the ONE keyboard sheet now - the quickkeys strip has a single pinned
+  // button, and the sheet's Pointer section hands the screen to the shipped pad. The pad itself is
+  // unchanged, so every gesture assertion below is exactly as it was.
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.locator('[data-sheet="pointer"]').click();
+  await page.locator('#sheetpointergo').click();
   await page.waitForFunction(() => document.getElementById('app').classList.contains('padmode'));
   await page.waitForTimeout(250);   // the chrome leaves and the pane re-fits
 }
@@ -227,7 +233,7 @@ test('entry hides the chrome, exit restores the exact classes, and every exit wo
     // Exit 5: a reload never restores it (it is never persisted).
     await enablePad(page);
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => !!document.getElementById('qk-pad'));
+    await page.waitForFunction(() => !!document.getElementById('sheetbtn'));
     const afterReload = await page.evaluate(() => ({
       padmode: document.getElementById('app').classList.contains('padmode'),
       ui: document.getElementById('padui').hidden,

@@ -1,0 +1,377 @@
+'use strict';
+// T9: the ONE keyboard sheet. Typing, the key grid, local scrolling and the mouse pad used to live in five
+// different places (quickkeys strip, Keys view, keybar, compose dialog, pad). They are now four sections of
+// one popup, opened from one pinned bar button. This file asserts the STATE MODEL and the BYTES:
+//   sheet ∈ {closed, open(section)}; pointer ∈ {off,on}; keyboard ∈ {closed,up}
+//   * pointer and sheet are mutually exclusive, and the pad hands back to the sheet;
+//   * Type raises the soft keyboard; Keys/Scroll/Pointer leave it closed; closing closes it;
+//   * opening or switching sends ZERO input frames, and the terminal refits ONCE per open, never per switch;
+//   * every key leaves through the signed seam with exactly the terminal bytes;
+//   * local scroll sends nothing; the wheel is opt-in and only when the app armed the mouse;
+//   * Escape while typing goes to the app and never doubles as close;
+//   * keyboard-up frees the key area and never changes the column count.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
+
+const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
+const TEST_TIMEOUT_MS = 15000;
+const SESSION = 'sheet';
+const ARMED = '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h';
+const ALT = '\x1b[?1049h';
+
+let browser = null, browserError = null;
+test.before(async () => { try { browser = await launchBrowser(); } catch (e) { browserError = e; } });
+test.after(async () => { if (browser) await browser.close(); });
+
+async function boot(t, opts = {}) {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return null; }
+  const harness = new RelayHarness();
+  harness.fixedPort = await freePort();
+  harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
+  await harness.start();
+  const sessions = opts.sessions || [
+    { name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true },
+    { name: 'other', alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true },
+  ];
+  const host = await harness.connectHost(sessions);
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'en-US',
+  });
+  context.setDefaultTimeout(TEST_TIMEOUT_MS);
+  // Record every frame the page puts on its socket: a 'v' is a grid-size report, which is the resize.
+  await context.addInitScript(() => {
+    window.__out = [];
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (d) { try { window.__out.push(String(d)); } catch (e) {} return send.call(this, d); };
+  });
+  const page = await context.newPage();
+  t.after(async () => { try { await context.close(); } catch (e) {} try { host.close(); } catch (e) {} try { await harness.stop(); } catch (e) {} });
+  await page.goto(`http://127.0.0.1:${harness.fixedPort}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(s => window._sessions && window._sessions.some(x => x.name === s), SESSION);
+  await page.evaluate(s => connect(s), SESSION);
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === SESSION), 'scrollback request');
+  host.sendScrollback(SESSION, 'boot\n');
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(SESSION) && text.includes('live') ? text : null;
+  }, 'live terminal status');
+  await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
+  await page.waitForTimeout(700);
+  return { harness, host, context, page };
+}
+
+const bytes = m => Buffer.from(String(m.d || ''), 'base64').toString('latin1');
+const inputFrames = (host, mark) => host.messages.slice(mark).filter(m => m && m.t === 'i').map(bytes);
+const inputSince = (host, mark) => inputFrames(host, mark).join('');
+const viewFrames = page => page.evaluate(() => window.__out.filter(s => s[0] === 'v'));
+const sheetOpen = page => page.evaluate(() => document.getElementById('app').classList.contains('sheet-open'));
+const sheetVisible = page => page.evaluate(() => !document.getElementById('actionsheet').hidden);
+const section = page => page.evaluate(() => document.getElementById('actionsheet').dataset.section || '');
+const helperFocused = page => page.evaluate(() =>
+  !!(document.activeElement && document.activeElement.classList.contains('xterm-helper-textarea')));
+const textFocused = page => page.evaluate(() =>
+  !!(document.activeElement && document.activeElement.id === 'sheettext'));
+
+async function openSheet(page) {
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.waitForTimeout(450);   // one refit settles
+}
+async function go(page, name) {
+  await page.locator(`[data-sheet="${name}"]`).click();
+  await page.waitForFunction(s => document.getElementById('actionsheet').dataset.section === s, name);
+  await page.waitForTimeout(120);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 1. The state model. One popup, section switching is free, pointer and sheet never coexist.
+test('one popup: open/switch/close, pointer exclusivity, and zero bytes on open or switch', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    assert.equal(await sheetOpen(page), false, 'the sheet starts closed');
+    let mark = host.messages.length;
+
+    await openSheet(page);
+    assert.equal(await sheetVisible(page), true, 'opening shows the sheet');
+    assert.equal(await section(page), 'type', 'the sheet opens on the remembered/default section');
+    assert.equal(await textFocused(page), true, 'Type is an explicit invitation to type: the composer has focus');
+
+    for (const name of ['keys', 'scroll', 'pointer', 'type']) {
+      await page.locator(`[data-sheet="${name}"]`).click();
+      await page.waitForFunction(s => document.getElementById('actionsheet').dataset.section === s, name);
+    }
+    assert.deepEqual(inputFrames(host, mark), [], 'opening or switching sections must send zero input frames');
+
+    // Keyboard policy: Type raises it, the command sections put it away. (Entering a section that is
+    // ALREADY active is click-focus on the tab itself - that is the browser's, not the sheet's, so the
+    // focus assertion is made after a REAL transition into Type.)
+    await go(page, 'keys');
+    await go(page, 'type');
+    assert.equal(await textFocused(page), true, 'Type focuses the composer (the soft keyboard)');
+    for (const name of ['keys', 'scroll', 'pointer']) {
+      await go(page, name);
+      assert.equal(await textFocused(page), false, `${name} must not leave the composer focused`);
+      assert.equal(await helperFocused(page), false, `${name} must not focus the terminal textarea`);
+    }
+
+    // Pointer hands the screen to the pad; sheet and pad are mutually exclusive.
+    await go(page, 'pointer');
+    await page.locator('#sheetpointergo').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('padmode'));
+    assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('sheet-open')), false,
+      'the sheet must leave when the pad takes the screen');
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').hidden), true,
+      'the sheet is not merely behind the pad - it is closed');
+
+    // The pad's keyboard chip returns to the same sheet, and the pad leaves.
+    await page.locator('#padkb').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('padmode')), false,
+      'returning to the sheet must turn the pad off (one popup ever)');
+    assert.equal(await section(page), 'pointer', 'the pad hands back to the Pointer section');
+
+    // Closing closes the keyboard too.
+    await go(page, 'type');
+    assert.equal(await textFocused(page), true);
+    await page.locator('#sheetclose').click();
+    await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
+    assert.equal(await textFocused(page), false, 'closing the sheet must close the soft keyboard');
+
+    // The pinned button toggles.
+    await page.locator('#sheetbtn').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    await page.locator('#sheetbtn').click();
+    await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
+
+    // A hardware Escape, when nothing is editable, is a plain way out.
+    await openSheet(page);
+    await go(page, 'keys');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
+
+    // A view switch and a session switch both drop the sheet.
+    await openSheet(page);
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
+    await page.evaluate(() => setMobileView('terminal'));
+    await openSheet(page);
+    await page.evaluate(() => connect('other'));
+    await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
+    await page.waitForTimeout(150);
+    assert.deepEqual(inputFrames(host, mark), [], 'state traffic alone must never write into a session');
+  } finally { /* boot registers teardown */ }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 2. One refit per OPEN, never per section switch or key press, and every key's exact bytes.
+test('one refit per open; section switches and key presses resize nothing; keys send exact bytes', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    const geom = () => page.evaluate(() => {
+      const r = s => { const b = document.querySelector(s).getBoundingClientRect(); return [Math.round(b.top), Math.round(b.height)]; };
+      return { term: r('#term'), sheet: r('#actionsheet'), app: Math.round(document.querySelector('#app').getBoundingClientRect().height) };
+    });
+    const before = await geom();
+    const vBefore = (await viewFrames(page)).length;
+
+    await openSheet(page);
+    // ONE refit per OPEN: both of the open's timers go through the same size gate, so a settle that agrees
+    // sends nothing extra. (Section switches are asserted below with no further frames at all.)
+    const vOpen = await viewFrames(page);
+    assert.equal(vOpen.length - vBefore, 1, `opening must refit exactly once (one 'v' frame), got ${vOpen.length - vBefore}`);
+    const open = await geom();
+    assert.ok(open.term[1] < before.term[1], 'the sheet must take its room from the terminal, not cover it');
+
+    await go(page, 'keys');
+    const keysGeom = await geom();
+    assert.deepEqual(keysGeom, open, 'switching to Keys must not move anything');
+
+    const cases = [
+      ['Esc', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /^Esc$/ }).first(), '\x1b'],
+      ['Tab', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /^Tab$/ }).first(), '\t'],
+      ['Shift-Tab', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /⇧Tab/ }).first(), '\x1b[Z'],
+      ['Enter', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /⏎/ }).first(), '\r'],
+      ['Up', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /↑/ }).first(), '\x1b[A'],
+      ['Down', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /↓/ }).first(), '\x1b[B'],
+      ['Left', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /←/ }).first(), '\x1b[D'],
+      ['Right', () => page.locator('#actionsheet .shpanel.active .key.core', { hasText: /→/ }).first(), '\x1b[C'],
+      ['Ctrl-C', () => page.locator('#actionsheet .shpanel.active .key', { hasText: /^\^C$/ }).first(), '\x03'],
+    ];
+    for (const [label, loc, want] of cases) {
+      const mark = host.messages.length;
+      await loc().tap();
+      await page.waitForTimeout(150);
+      assert.equal(inputSince(host, mark), want, `${label}: got ${JSON.stringify(inputSince(host, mark))}, want ${JSON.stringify(want)}`);
+      assert.deepEqual(await geom(), open, `${label} moved the layout`);
+    }
+    // Sticky Ctrl combines with the next key once, then is spent.
+    let mark = host.messages.length;
+    await page.locator('#actionsheet .shpanel.active .key.mod-ctrl').tap();
+    await page.locator('#actionsheet .shpanel.active .key.core', { hasText: /↑/ }).first().tap();
+    await page.waitForTimeout(150);
+    assert.equal(inputSince(host, mark), '\x1b[1;5A', 'Ctrl+Up');
+    mark = host.messages.length;
+    await page.locator('#actionsheet .shpanel.active .key.core', { hasText: /↑/ }).first().tap();
+    await page.waitForTimeout(150);
+    assert.equal(inputSince(host, mark), '\x1b[A', 'the modifier must not stick');
+
+    // A burst of Esc must all arrive.
+    mark = host.messages.length;
+    for (let i = 0; i < 4; i++) await page.locator('#actionsheet .shpanel.active .key.core', { hasText: /^Esc$/ }).first().tap();
+    await page.waitForTimeout(250);
+    assert.equal(inputSince(host, mark), '\x1b'.repeat(4), 'four Esc taps');
+
+    // A real SECTION SWITCH must still add no size report. (Proven by the explicit switch + wait below.)
+    await go(page, 'keys');
+    await go(page, 'scroll');
+    assert.equal((await viewFrames(page)).length, vOpen.length, 'section switches must send no size report');
+    // Switching modes and pressing keys never adds a resize report. (Back on the Keys section first.)
+    await go(page, 'keys');
+    const vAfterKeys = (await viewFrames(page)).length;
+    for (const label of ['nav', 'Fn', '{ }', '^']) { await page.locator('#actionsheet .shpanel.active .kmode', { hasText: label }).tap(); await page.waitForTimeout(200); }
+    assert.equal((await viewFrames(page)).length, vAfterKeys, 'section/key traffic must send no further size reports');
+    assert.deepEqual(await geom(), open, 'mode switching must not move the layout');
+  } finally { /* boot registers teardown */ }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 3. Type: compose then send through the paste seam; Escape while typing goes to the APP.
+test('Type sends the composed text (with and without Enter) and Escape goes to the app, not the close', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    await openSheet(page);   // opens on Type
+    assert.equal(await section(page), 'type');
+
+    let mark = host.messages.length;
+    await page.locator('#sheettext').fill('hello world');
+    await page.locator('#sheetsendenter').click();
+    const got = await waitFor(() => { const s = inputSince(host, mark); return s.includes('\r') ? s : null; }, 'composed send');
+    assert.equal(got, 'hello world\r', 'Send+Enter must paste the text then send Enter');
+    assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), '', 'the composer clears after a send');
+
+    mark = host.messages.length;
+    await page.locator('#sheettext').fill('plain');
+    await page.locator('#sheetsend').click();
+    const only = await waitFor(() => { const s = inputSince(host, mark); return s.includes('plain') ? s : null; }, 'send without enter');
+    assert.equal(only, 'plain', 'Send must not append Enter');
+
+    // Escape while typing is the app's key - and the sheet stays open.
+    mark = host.messages.length;
+    await page.locator('#sheettext').focus();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(inputSince(host, mark), '\x1b', 'Escape while typing must reach the app as ONE ESC byte');
+    assert.equal(await sheetOpen(page), true, 'Escape while typing must never double as close');
+
+    // Shift+Enter is a newline in the composer.
+    await page.locator('#sheettext').fill('');
+    await page.locator('#sheettext').focus();
+    await page.keyboard.type('a');
+    await page.keyboard.press('Shift+Enter');
+    await page.keyboard.type('b');
+    assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'a\nb', 'Shift+Enter inserts a newline');
+  } finally { /* boot registers teardown */ }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 4. Scroll: local scrollback only by default; the wheel is an explicit opt-in and only when armed.
+test('scroll drives this device; the wheel is opt-in and only reaches an armed app', async t => {
+  const lines = Array.from({ length: 200 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
+  const ctx = await boot(t, {
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, lines.join('\r\n') + '\r\n');
+    await page.waitForFunction(() => term.buffer.active.baseY > 50, null, { timeout: 4000 });
+    await page.evaluate(() => term.scrollToBottom());
+    await page.waitForTimeout(200);
+    await openSheet(page);
+    await go(page, 'scroll');
+    const vy0 = await page.evaluate(() => term.buffer.active.viewportY);
+    let mark = host.messages.length;
+    await page.locator('#actionsheet [data-scroll="up"]').tap();
+    await page.waitForFunction(v => term.buffer.active.viewportY < v, vy0, { timeout: 3000 });
+    assert.deepEqual(inputFrames(host, mark), [], 'a local scroll must send nothing');
+    await page.locator('#actionsheet [data-scroll="bottom"]').tap();
+    await page.waitForFunction(v => term.buffer.active.viewportY >= v, vy0, { timeout: 3000 });
+
+    // Armed app + the opt-in box = one wheel report at the pointer.
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await page.locator('#sheetwheel').check();
+    mark = host.messages.length;
+    await page.locator('#actionsheet [data-scroll="up"]').tap();
+    const frames = await waitFor(() => { const f = inputFrames(host, mark); return f.length ? f : null; }, 'wheel report');
+    assert.equal(frames.length, 1, `one scroll action must be one frame, got ${JSON.stringify(frames)}`);
+    assert.match(frames[0], /^\x1b\[<64;\d+;\d+M$/, `the opt-in scroll must be an SGR wheel-up at a cell: ${JSON.stringify(frames[0])}`);
+
+    // Unarmed app: even ticked, nothing can reach its stdin.
+    host.sendOutput(SESSION, '\x1b[?1000l\x1b[?1002l\x1b[?1003l');
+    await page.waitForTimeout(300);
+    mark = host.messages.length;
+    await page.locator('#actionsheet [data-scroll="down"]').tap();
+    await page.waitForTimeout(250);
+    assert.deepEqual(inputFrames(host, mark), [], 'an unarmed app must never receive a wheel report');
+  } finally { /* boot registers teardown */ }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 5. Keyboard-up: the sheet loses its key rows, the terminal gains exactly that, columns unchanged.
+test('keyboard-up frees exactly the key area and never changes the column count', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await openSheet(page);
+    await go(page, 'keys');
+    const before = await page.evaluate(() => {
+      // The key area is everything the keyboard-up rule hides: the grabber, the section header and the key
+      // grid. Measure that whole block against the sheet, so the assertion is about the room it promises.
+      const sheet = document.getElementById('actionsheet');
+      const parts = [...sheet.querySelectorAll('#sheetgrab, .sheet-head, .shkeys')]
+        .filter(el => el.closest('.shpanel.active') || !el.closest('.shpanel'));
+      const keyH = parts.reduce((n, el) => n + el.getBoundingClientRect().height, 0);
+      return {
+        termH: document.getElementById('term').getBoundingClientRect().height,
+        sheetH: sheet.getBoundingClientRect().height,
+        keyH, cols: term.cols,
+      };
+    });
+    assert.ok(before.keyH > 0, 'the Keys section must show its chrome and key grid with the keyboard closed');
+
+    // The soft keyboard is a real visualViewport inset on a phone; headless Chromium has none, so apply the
+    // class applyViewport() sets from that inset. The LAYOUT response is what this asserts.
+    await page.evaluate(() => document.documentElement.classList.add('kb-open'));
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const after = await page.evaluate(() => ({
+      termH: document.getElementById('term').getBoundingClientRect().height,
+      sheetH: document.getElementById('actionsheet').getBoundingClientRect().height,
+      cols: term.cols,
+    }));
+    assert.equal(after.cols, before.cols, 'the keyboard must never change the column count');
+    assert.ok(after.sheetH < before.sheetH, 'the sheet must collapse while typing');
+    const freed = after.termH - before.termH, lost = before.sheetH - after.sheetH;
+    assert.ok(Math.abs(freed - lost) <= 2,
+      `the freed height must be exactly what the sheet gave up (term +${freed.toFixed(1)}px, sheet -${lost.toFixed(1)}px)`);
+    // The sheet collapses past its own key chrome: with the keyboard up it is the composer row alone. So the
+    // terminal must gain MORE than the key block, and the key grid must be gone from the layout.
+    assert.ok(freed > before.keyH - 2,
+      `the terminal must gain at least the key chrome it hid (+${freed.toFixed(1)}px, key block ${before.keyH.toFixed(1)}px)`);
+    assert.equal(await page.evaluate(() => { const g = document.querySelector('#actionsheet .shpanel.active .shkeys'); return !g || g.getBoundingClientRect().height === 0; }), true,
+      'the key grid must leave the layout while typing');
+
+    await page.evaluate(() => document.documentElement.classList.remove('kb-open'));
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const restored = await page.evaluate(() => ({
+      termH: document.getElementById('term').getBoundingClientRect().height,
+      cols: term.cols,
+    }));
+    assert.ok(Math.abs(restored.termH - before.termH) <= 2, 'dropping the keyboard must give the room back');
+    assert.equal(restored.cols, before.cols, 'columns still unchanged');
+  } finally { /* boot registers teardown */ }
+});

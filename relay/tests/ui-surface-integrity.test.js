@@ -159,9 +159,16 @@ test('the terminal surface stays reachable across every transition', async t => 
     const view = name => page.getByRole('button', { name, exact: true }).click();
 
     await settle('after attach');
-    for (const name of ['Sessions', 'Terminal', 'Fleet', 'Terminal', 'Keys', 'Terminal']) {
+    for (const name of ['Sessions', 'Terminal', 'Fleet', 'Terminal']) {
       await settle(`view: ${name}`, () => view(name));
     }
+    // T9: the Keys destination opens the ONE keyboard sheet (its Keys section) over the terminal - the
+    // bottom nav goes away with it, which is the "reachable" property this matrix checks: the sheet's own ✕
+    // and the pinned top-bar button both bring the surface back.
+    await settle('keyboard sheet: Keys section', () => view('Keys'));
+    assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('sheet-open')), true,
+      'the Keys destination opens the keyboard sheet');
+    await settle('keyboard sheet closed', () => jsClick('#sheetclose'));
     await settle('copy overlay open', () => jsClick('#copybtn'));
     await settle('copy overlay closed', () => jsClick('#copyclose'));
     await settle('zen on', () => jsClick('#zen'));

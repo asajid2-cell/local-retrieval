@@ -81,14 +81,14 @@ async function geometry(page) {
     const last = rowsEls.length ? rowsEls[rowsEls.length - 1] : null;
     return {
       term: box(termEl), screen: box(scr), lastRow: box(last),
-      quickkeys: box(document.querySelector('#quickkeys')),
+      quickkeys: box(document.querySelector('#sheetbtn')),
       status: box(document.querySelector('#status')), nav: box(document.querySelector('#mobileNav')),
       classes: termEl.className,
       overflowY: getComputedStyle(termEl).overflowY,
       scrollTop: Math.round(termEl.scrollTop),
       scrollHeight: termEl.scrollHeight, clientHeight: termEl.clientHeight,
       lastRowText: last ? last.textContent.trim() : '',
-      quickkeysInTerm: !!termEl.querySelector('#quickkeys'),
+      quickkeysInTerm: !!termEl.querySelector('#sheetbtn'),
     };
   });
 }
@@ -113,13 +113,15 @@ test('the pane contains the whole painted grid, leaf bar included', async t => {
   });
 });
 
-test('the quick-keys strip is its own row, above the pane boundary, not inside it', async t => {
+test('the pinned keyboard button is its own control in the chrome, never inside the pane', async t => {
   await withPhone(t, { cols: 100, rows: 30 }, async ({ page }) => {
     const g = await geometry(page);
-    assert.equal(g.quickkeysInTerm, false, '#quickkeys must not be a child of #term');
-    assert.ok(g.quickkeys && g.quickkeys.top >= g.term.bottom - 1,
-      `quick keys must sit below the pane: qkTop=${g.quickkeys && g.quickkeys.top} termBottom=${g.term.bottom}`);
-    assert.ok(g.status.top >= g.quickkeys.bottom - 1, 'the status strip follows the quick keys');
+    assert.equal(g.quickkeysInTerm, false, 'the keyboard button must not be a child of #term');
+    // It lives in the top bar on purpose: it costs no terminal row and never overlays another bar's taps.
+    assert.ok(g.quickkeys && g.quickkeys.bottom <= g.term.top + 1,
+      `the keyboard button sits above the pane, in the header: btnBottom=${g.quickkeys && g.quickkeys.bottom} termTop=${g.term.top}`);
+    assert.ok(g.quickkeys && g.quickkeys.h > 0, 'the keyboard button must have a real, tappable height');
+    assert.ok(g.status.top >= g.term.bottom - 1, 'the status strip follows the pane');
     assert.ok(g.nav.top >= g.status.bottom - 1, 'the nav follows the status strip');
   });
 });
@@ -154,13 +156,21 @@ test('a grid taller than the pane row-pans so the leaf bar stays above the relay
   });
 });
 
-test('the quick-keys strip is not shown on views that have no terminal', async t => {
+test('the keyboard button is not shown on views that have no terminal', async t => {
   await withPhone(t, { cols: 100, rows: 30 }, async ({ page }) => {
-    for (const view of ['threads', 'sessions', 'fleet', 'keys']) {
+    for (const view of ['threads', 'sessions', 'fleet']) {
       await page.evaluate(v => setMobileView(v), view);
       await page.waitForTimeout(300);
-      const shown = await page.evaluate(() => getComputedStyle(document.querySelector('#quickkeys')).display);
-      assert.equal(shown, 'none', `#quickkeys must be hidden on the ${view} view`);
+      const shown = await page.evaluate(() => getComputedStyle(document.querySelector('#sheetbtn')).display);
+      assert.equal(shown, 'none', `the keyboard button must be hidden on the ${view} view`);
     }
+    // The Keys nav item is now the sheet's Keys section - one popup - not a second view with a button.
+    await page.evaluate(() => setMobileView('terminal'));
+    await page.waitForTimeout(200);
+    await page.evaluate(() => document.querySelector('[data-mobile-view="keys"]').click());
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').dataset.section), 'keys',
+      'the Keys nav item opens the sheet on its Keys section');
+    await page.evaluate(() => sheetClose());
   });
 });

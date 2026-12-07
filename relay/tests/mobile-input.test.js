@@ -433,15 +433,25 @@ test('every bottom-nav destination is on screen at phone widths', () => {
     'items must be allowed to shrink into their column');
 });
 
-test('the terminal view has quick keys, and they do not summon the soft keyboard', () => {
-  assert.match(source, /id="quickkeys"/, 'the terminal needs a quick-key strip');
+test('the one pinned keyboard button opens a sheet whose keys do not summon the soft keyboard', () => {
+  // T9: the loose strip keys moved into the ONE keyboard sheet. What must remain true is that there is a
+  // single pinned door to it, and that pressing its keys never focuses the terminal (which would raise the
+  // soft keyboard over the very keys the user is pressing) while still sending the terminal's exact bytes.
+  assert.match(source, /id="sheetbtn"/, 'the terminal needs its one pinned keyboard button');
+  assert.match(source, /id="actionsheet"/, 'the sheet that button opens must exist');
+  assert.match(source, /data-sheet="type"/, 'the sheet needs its Type section');
+  assert.match(source, /data-sheet="keys"/, 'the sheet needs its Keys section');
+  assert.match(source, /data-sheet="scroll"/, 'the sheet needs its Scroll section');
+  assert.match(source, /data-sheet="pointer"/, 'the sheet needs its Pointer section');
   for (const key of ['esc', 'tab', 'up', 'down', 'left', 'right', 'enter']) {
-    assert.match(source, new RegExp(`data-qk="${key}"`), `the strip is missing ${key}`);
+    assert.match(source, new RegExp(`\['[^']*',\s*'${key}'\]`), `the key grid is missing ${key}`);
   }
-  const send = functionSection('sendQuickKey', 'quick keys must not steal focus on a phone');
-  assert.match(send, /seqForKey\s*\(/, 'a quick key sends the same sequence the Keys view does');
+  const send = functionSection('sendQuickKey', 'a quick key must not steal focus on a phone');
+  assert.match(send, /seqForKey\s*\(/, 'a quick key sends the same sequence the key grid does');
   assert.match(send, /!isMobile\(\)\),?\s*term\.focus\(\)|if\s*\(\s*!isMobile\(\)\s*\)\s*term\.focus\(\)/,
     'focus is returned on desktop only - on a phone it would pop the keyboard');
+  const centre = functionSection('sendKey', 'a sheet key press must not focus the terminal');
+  assert.match(centre, /sheetSection\?markActive\(\)/, 'a press while the sheet is open is a command, not a focus change');
 });
 
 test('a display-only control never pulls focus into the terminal on a phone', () => {

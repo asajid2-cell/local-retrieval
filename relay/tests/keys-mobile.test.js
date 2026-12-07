@@ -57,23 +57,25 @@ async function open(t) {
 
 // Start from a blurred page: connecting the terminal legitimately focuses it, and the question is what
 // NAVIGATING to Keys does on top of that.
+// T9: the Keys nav item opens the ONE keyboard sheet in its Keys section (the old Keys page is gone).
 async function goKeys(page) {
   await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); });
   await page.locator('[data-mobile-view="keys"]').tap();
-  await page.waitForTimeout(600);
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.waitForTimeout(400);
 }
 
 const helperFocused = page => page.evaluate(() =>
   !!(document.activeElement && document.activeElement.classList.contains('xterm-helper-textarea')));
 const geometry = page => page.evaluate(() => {
   const r = sel => { const b = document.querySelector(sel).getBoundingClientRect(); return [Math.round(b.top), Math.round(b.height)]; };
-  return { term: r('#term'), keybar: r('#keybar'), app: Math.round(document.querySelector('#app').getBoundingClientRect().height),
+  return { term: r('#term'), sheet: r('#actionsheet'), app: Math.round(document.querySelector('#app').getBoundingClientRect().height),
     scrollY: window.scrollY, scrollX: window.scrollX };
 });
 const viewFrames = page => page.evaluate(() => window.__out.filter(s => s[0] === 'v'));
-const mode = (page, label) => page.locator('#keybar .kmode', { hasText: label }).tap();
-const coreKey = (page, re) => page.locator('#keybar .key.core', { hasText: re }).first();
-const anyKey = (page, re) => page.locator('#keybar .key', { hasText: re }).first();
+const mode = (page, label) => page.locator('#actionsheet .shpanel.active .kmode', { hasText: label }).tap();
+const coreKey = (page, re) => page.locator('#actionsheet .shpanel.active .key.core', { hasText: re }).first();
+const anyKey = (page, re) => page.locator('#actionsheet .shpanel.active .key', { hasText: re }).first();
 
 test('1. no key press resizes the terminal or shifts the page', async t => {
   if (!browser) return t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`);
@@ -107,11 +109,11 @@ test('2. every key is reachable at 360 CSS px without horizontal scrolling', asy
     await page.waitForTimeout(400);
     const m = await page.evaluate(() => {
       const bad = [];
-      for (const b of document.querySelectorAll('#keybar button')) {
+      for (const b of document.querySelectorAll('#actionsheet .shpanel.active button')) {
         const r = b.getBoundingClientRect();
         if (r.width > 0 && (r.right > 360.5 || r.left < -0.5)) bad.push(`${b.textContent.trim()}@${Math.round(r.left)}-${Math.round(r.right)}`);
       }
-      const kb = document.querySelector('#keybar');
+      const kb = document.querySelector('#actionsheet');
       return { bad, docW: document.documentElement.scrollWidth, kbW: kb.scrollWidth, kbClient: kb.clientWidth };
     });
     assert.deepEqual(m.bad, [], `mode ${label}: keys outside 0..360: ${m.bad.join(' ')}`);
@@ -122,10 +124,10 @@ test('2. every key is reachable at 360 CSS px without horizontal scrolling', asy
   for (const label of ['^', 'nav', 'Fn', '{ }', '\u2605']) {
     await mode(page, label);
     await page.waitForTimeout(300);
-    const count = await page.locator('#keybar button').count();
+    const count = await page.locator('#actionsheet .shpanel.active button').count();
     for (let i = 0; i < count; i++) {
       const hit = await page.evaluate(n => {
-        const b = document.querySelectorAll('#keybar button')[n];
+        const b = document.querySelectorAll('#actionsheet .shpanel.active button')[n];
         b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         const r = b.getBoundingClientRect();
         const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);

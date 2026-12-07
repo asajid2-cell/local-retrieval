@@ -190,8 +190,8 @@ test('the other innerHTML templates keep their dynamic parts escaped', () => {
   // BOOLEAN selects one of two literal spans, so no session-controlled string reaches markup.
   assert.doesNotMatch(tabChips.split('t.innerHTML')[0], /\$\{(?!s\.hosted|s\.legacyTwin|s\.legacyBlocked|s\.localTab)/,
     'tab chips must stay literal-only');
-  assert.match(source, /t\.querySelector\('\.nm'\)\.textContent = s\.name/, 'the tab name is set as text');
-  assert.match(source, /m\.querySelector\('\.mtitle'\)\.textContent = s\.name/, 'the menu title is set as text');
+  assert.match(source, /t\.querySelector\('\.nm'\)\.textContent = tabLabel\(s\)/, 'the tab label (title or name) is set as text');
+  assert.match(source, /m\.querySelector\('\.mtitle'\)\.textContent = tabLabel\(s\)/, 'the menu title (title or name) is set as text');
   assert.match(source, /pop\.innerHTML='<div class="mtitle">Tab color · '\+esc\(s\.name\)/);
   assert.match(source, /label\.innerHTML=.*\+esc\(\(e\.title\|\|e\.id\)\.slice\(0,90\)\)/);
 });
