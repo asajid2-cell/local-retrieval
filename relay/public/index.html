@@ -408,6 +408,19 @@
     font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.5); white-space:nowrap;
   }
   #paused[hidden] { display:none; }
+
+  /* A failed user-confirmed action stays until dismissed: flash() reverts in 1.4 s and erased the reason. Fixed
+     position, so it never changes the grid row heights the terminal fit depends on. */
+  #failtoast {
+    position:fixed; right:12px; bottom:44px; z-index:60; max-width:min(520px, calc(100vw - 24px));
+    display:flex; align-items:flex-start; gap:var(--sp2); padding:8px var(--sp3);
+    border-radius:8px; border:1px solid var(--warn); background:var(--panel-2); color:var(--txt);
+    font-size:12.5px; line-height:1.4; box-shadow:0 6px 20px rgba(0,0,0,.5);
+  }
+  #failtoast[hidden] { display:none; }
+  #failtoast #failtoasttext { min-width:0; overflow-wrap:anywhere; }
+  #failtoast button { flex:0 0 auto; border:0; background:transparent; color:var(--muted); font:inherit; cursor:pointer; padding:0 2px; }
+  #failtoast button:hover { color:var(--rose); }
   #paused:hover { border-color:var(--rose); color:var(--txt); }
 
   /* ---- workbench status strip ---- */
@@ -1220,6 +1233,7 @@
   <div id="slashTray" hidden aria-label="Slash commands"></div>
 
 
+  <div id="failtoast" role="alert" hidden><span id="failtoasttext"></span><button type="button" id="failtoastclose" aria-label="Dismiss">&times;</button></div>
   <div id="status"><span class="sdot"></span><span id="statustext">connecting&hellip;</span><button type="button" class="meta" id="statusmeta" aria-label="Shared terminal size"></button></div>
   <div id="keybar"></div>
   <nav id="mobileNav" aria-label="Mobile views">
@@ -3608,6 +3622,12 @@ function onControl(s){
   let m; try{ m=JSON.parse(s.slice(1)); }catch(e){ return; }
   const prevOwner=sizeGridOwner, prevPinned=sizePinned, prevTabOwned=sizeTabOwned;
   winSize={cols:m.cols, rows:m.rows}; sizeModeLabel=m.modeLabel||'';
+  // The relay refused or could not send a grid take/release and says why. Stop the "taking the grid" chip
+  // and keep the reason on screen: a 1.4 s flash is gone before anyone reads it.
+  if(m.gridFail){
+    _gridBusy = null; if(_takeTimer){ clearTimeout(_takeTimer); _takeTimer = null; }
+    flashFail(String(m.gridFail));
+  }
   sizeGridOwner = m.gridOwner || 'local'; sizeGridEpoch = Number.isInteger(m.gridEpoch) ? m.gridEpoch : 0; sizeGridOwnerLabel = m.gridOwnerLabel || '';
   if(sizeGridOwner === 'mine' && _takeTimer){ clearTimeout(_takeTimer); _takeTimer = null; }
   const gridHeld = sizeGridOwner === 'mine' || sizeGridOwner === 'other';
@@ -3789,7 +3809,7 @@ function sendViewport(dim){
 }
 function takeGrid(){
   if(_gridBusy) return;
-  _gridBusy = 'take';
+  clearFail(); _gridBusy = 'take';
   updateSizeBtn();
   flash('Taking this screen\'s grid');
   window.__muxGridTiming = { clickAt: Math.round(performance.now()), ackAt: 0 };
@@ -3947,7 +3967,7 @@ function cycleSize(){
   }
   if(_gridBusy) return;
   const releasing = !!(sizePinned && sizeMine);
-  _gridBusy = releasing ? 'release' : 'take';
+  clearFail(); _gridBusy = releasing ? 'release' : 'take';
   updateSizeBtn();
   if(send('P', releasing ? '0' : '') === 'dropped'){
     _gridBusy = null; updateSizeBtn();
@@ -5964,6 +5984,14 @@ async function killSession(s){
 }
 // flash() text is frequently attacker-influenced (collection names, API/bridge error details,
 // uploaded filenames) — it goes out as text; only the live-status restore renders markup.
+// Failures of an action the user asked for persist until dismissed (or the next action clears them); success
+// stays on the transient flash().
+function flashFail(msg){
+  const box=$('#failtoast'); if(!box) return flash(msg);
+  $('#failtoasttext').textContent=String(msg==null?'':msg); box.hidden=false;
+}
+function clearFail(){ const box=$('#failtoast'); if(box) box.hidden=true; }
+$('#failtoastclose').onclick=clearFail;
 function flash(msg){ setStatus('', msg); setTimeout(()=>{ if(current) setStatusHtml(ws&&ws.readyState===1?'live':'busy', `<span class="name">${esc(current)}</span> &middot; ${esc(ws&&ws.readyState===1?'live':'reconnecting…')}`); }, 1400); }
 
 function syncedChat(name){
@@ -5990,7 +6018,7 @@ async function relaunchSession(s){
   const tool=s.tool||(chat&&chat.tool)||'';
   if(!sessionId && !s.hasCommand){ flash('No trusted session identity is available for "'+s.name+'". Open it once from the desktop app to link it.'); return; }
   if(!confirm('Relaunch the agent for "'+s.name+'"?\n\nThis stops any matching running copy first, then restarts the mux session on your PC.')) return;
-  flash('Relaunching '+s.name+'...');
+  clearFail(); flash('Relaunching '+s.name+'...');
   try{
     const body=sessionId?{sessionId,tool}:{};
     const res=await postIntent(base+'/api/sessions/'+encodeURIComponent(s.name)+'/relaunch',body,'relaunch');
@@ -5999,7 +6027,7 @@ async function relaunchSession(s){
     connect(s.name);
     loadSessions(s.name);
     flash('Relaunched '+s.name+' - agent restarting');
-  }catch(e){ flash('Relaunch failed: '+(e.message||e)); loadSessions(); }
+  }catch(e){ flashFail('Relaunch failed: '+(e.message||e)); loadSessions(); }
 }
 // ---- manage tabs: bulk kill + export (names and opaque session history) -----------------------------
 $('#managebtn').onclick=()=>{ $('#managecount').textContent=(window._sessions||[]).length; openDialog('#managedlg'); };
@@ -6085,7 +6113,7 @@ $('#historyclear').onclick=async()=>{
 // Relaunch a TAB to a specific (possibly historical) session — its resume command restarts THAT chat here.
 async function relaunchTabTo(name, e){
   if(!confirm('Relaunch tab "'+name+'" as:\n\n'+((e.title||e.id).slice(0,90))+'\n\nStops any running copy first, then starts that session on your PC.')) return;
-  flash('Relaunching '+name+'…');
+  clearFail(); flash('Relaunching '+name+'…');
   try{
     const body = {sessionId:e.id||'', tool:e.tool||''};
     const res=await postIntent(base+'/api/sessions/'+encodeURIComponent(name)+'/relaunch',body,'relaunch');
@@ -6093,7 +6121,7 @@ async function relaunchTabTo(name, e){
     if(current===name) term.reset();
     connect(name); loadSessions(name);
     flash('Relaunched '+name);
-  }catch(err){ flash('Relaunch failed: '+(err.message||err)); loadSessions(); }
+  }catch(err){ flashFail('Relaunch failed: '+(err.message||err)); loadSessions(); }
 }
 // ---- dialogs ----
 function openDialog(sel){ $('#app').inert=true; const d=$(sel); d.showModal(); }

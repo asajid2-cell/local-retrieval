@@ -743,6 +743,11 @@
     };
   }
 
+  function relayBase(host) {
+    if (host.base != null) return host.base;
+    return (global.location?.pathname || '').replace(/\/[^/]*$/, '');
+  }
+
   function install(host) {
     var h = host || {};
     var doc = h.document || global.document;
@@ -754,14 +759,14 @@
     if (!list || !status || !stateBox) return null;
 
     var resumePicker = global.MuxResumePicker && global.MuxResumePicker.createPicker({
-      base: h.base || '',
+      base: relayBase(h),
       fetch: h.fetch || global.fetch.bind(global),
       postIntent: h.postIntent || global.postIntent,
       pollTimeoutMs: 60000,
       offlineTimeoutMs: 4000,
     });
     var management = createManagement({
-      base: h.base || '',
+      base: relayBase(h),
       fetch: h.fetch || global.fetch.bind(global),
       postIntent: h.postIntent || global.postIntent,
       sleep: h.managementSleep,
@@ -1490,7 +1495,7 @@
     if (!dlg || !form) return null;
     var statusEl = $('#startstatus');
     var start = createStartChat({
-      base: h.base || '',
+      base: relayBase(h),
       discoveryBase: h.apiBase || global.MUX_DISCOVERY_BASE || DEFAULT_API,
       fetch: h.fetch || (global.fetch && global.fetch.bind(global)),
       postIntent: h.postIntent || global.postIntent,
