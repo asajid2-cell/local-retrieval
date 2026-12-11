@@ -78,9 +78,19 @@ let persistenceBlocked = '';
 function requirePersistenceWritable() {
   if (persistenceBlocked) throw new Error('persistence is blocked pending operator recovery: ' + persistenceBlocked);
 }
+// Async state writes to the SAME file must not overlap: each one reads the current file for the .bak,
+// then renames and reads back, so two concurrent requests could interleave the backup, the rename and
+// the in-memory `_projects` update. Chain them per path; a failed write does not break the chain.
+const jsonStateWriteChains = new Map();
+function serializeJsonStateWrite(file, run) {
+  const previous = jsonStateWriteChains.get(file) || Promise.resolve();
+  const next = previous.then(run);
+  jsonStateWriteChains.set(file, next.then(() => {}, () => {}));
+  return next;
+}
 async function writeJsonStateAsync(file, value) {
   requirePersistenceWritable();
-  await durableJsonWriteAsync(file, value);
+  await serializeJsonStateWrite(file, () => durableJsonWriteAsync(file, value));
   persistenceFailure = "";
 }
 function writeJsonState(file, value) {
