@@ -127,6 +127,7 @@
   .runrow .rmeta .t { display:block; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .runrow .rmeta .realname { display:block; font-size:12px; color:var(--rose); opacity:.85; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .runrow .rmeta .realname[hidden] { display:none; }
+  .runrow .rmeta .rwhy { display:block; font-size:11.5px; color:var(--warn,#d9a441); white-space:normal; margin-top:2px; }
   .runrow .rmeta .sub { display:block; font-size:11.5px; color:var(--faint); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .runrow.killing { opacity:.6; }
   /* PC tabs (§7.3): a teed local terminal, not a mux session - tint the row and tag it apart from agents. */
@@ -606,6 +607,15 @@ function runRow(s){
     openBtn.disabled = true; openBtn.title = 'No transcript id yet — type in the session, then hit refresh.';
     renBtn.disabled = true;  renBtn.title  = 'No transcript id yet — type in the session, then hit refresh.';
   }
+  // HAR-44: an unresolved session must say WHAT is missing and WHAT to do next. Otherwise Reclaim (the
+  // destructive action) is the only live control and nothing explains why the others are off.
+  const unresolved = !s.sessionId || (s.identityStatus && s.identityStatus!=='resolved');
+  if(unresolved){
+    const why=document.createElement('span'); why.className='rwhy';
+    const missing = !s.sessionId ? 'no chat identity captured yet' : ('identity '+s.identityStatus);
+    why.textContent='Open and Mirror are off: '+missing+'. Next: type a message in that session, then refresh this list. Reclaim stops the process now and cannot be undone.';
+    row.querySelector('.rmeta').appendChild(why);
+  }
   const muxName=muxNameForSession(s);
   const alreadyMirrored=!!muxName && actionableMuxNames().has(muxName);
   if(alreadyMirrored){
@@ -625,7 +635,9 @@ function runRow(s){
   }
   const reclaimBtn=row.querySelector('.killbtn');
   reclaimBtn.textContent='Reclaim';
-  reclaimBtn.title='Stop this chat’s processes and release its custody without deleting its transcript';
+  reclaimBtn.title = unresolved
+    ? 'Stops this process while its identity is unresolved. Its chat cannot be matched yet, so confirm you mean to stop it.'
+    : 'Stop this chat’s processes and release its custody without deleting its transcript';
   reclaimBtn.onclick = (ev)=> reclaimSession(s, row, ev.currentTarget);
   return row;
 }
@@ -734,8 +746,11 @@ function updateRunningCertainty(){
 function pcTabRow(s){
   const row=document.createElement('div'); row.className='runrow pctabrow';
   row.innerHTML=`<span class="tool">PC</span><span class="rmeta"><span class="t"></span><span class="realname" hidden></span><span class="sub"></span></span><div class="ractions"><button class="openbtn" type="button">Attach</button></div>`;
-  row.querySelector('.t').textContent=s.name;
+  // HAR-38: the tab's own title (what the terminal strip shows); the hash name is only the fallback.
+  const real=String(s.title||'').trim();
+  row.querySelector('.t').textContent=real || s.name;
   const bits=[];
+  if(real && real!==s.name) bits.push(s.name);
   if(s.cols && s.rows) bits.push(s.cols+'×'+s.rows);
   const agent=pcTabHasAgent(s);
   bits.push(agent ? (s.agentLabel || s.agentState || 'agent') : 'plain shell');
@@ -757,7 +772,7 @@ function openPcTabs(origin){
   head.querySelector('.dcount').textContent=`${shown.length} of ${tabs.length}`;
   el.appendChild(head);
   const note=document.createElement('div'); note.className='reslabel';
-  note.textContent='Local terminals on your PC, mirrored by the relay. Their size is the PC screen, so it cannot be pinned from here.';
+  note.textContent='Local terminals on your PC, mirrored by the relay. Open one and tap the size chip to take the grid at your screen’s size: the PC terminal confirms and redraws to fit, and tapping again hands the grid back.';
   el.appendChild(note);
   if(!tabs.length){ const e2=document.createElement('div'); e2.className='projempty'; e2.textContent='No PC tabs right now.'; el.appendChild(e2); }
   else if(!shown.length){ const e2=document.createElement('div'); e2.className='projempty'; e2.textContent='No PC tab has an agent bound. Expand to show the plain shells.'; el.appendChild(e2); }
@@ -810,7 +825,9 @@ async function reclaimSession(s, row, btn){
   if(!bridgeLive()){ flash(row, 'PC bridge is not live - open the app or bridge and try again.'); return; }
   const label=s.title || s.realTitle || ('session '+String(s.sessionId||'').slice(0,8));
   const tool=s.tool==='codex' ? 'Codex' : 'Claude';
-  if(!confirm(`Reclaim this chat?\n\n“${label}” · ${tool} · pid ${s.pid||'?'}\n\nThis stops the chat's processes and releases its custody. The transcript is kept, so the chat can be resumed afterwards.`)) return;
+  const unresolved = !s.sessionId || !!(s.identityStatus && s.identityStatus!=='resolved');
+  const idWarn = unresolved ? `\n\nIts chat identity is not resolved (${s.sessionId ? 'identity '+s.identityStatus : 'none captured yet'}), so the PC may not be able to match it to a transcript.` : '';
+  if(!confirm(`Reclaim this chat?\n\n“${label}” · ${tool} · pid ${s.pid||'?'}${idWarn}\n\nThis stops the chat's processes and releases its custody. The transcript is kept, so the chat can be resumed afterwards.`)) return;
   btn.disabled=true; btn.textContent='Reclaiming…'; row.classList.add('killing');
   const restore=(msg)=>{ btn.disabled=false; btn.textContent='Reclaim'; row.classList.remove('killing'); if(msg) alert(msg); };
   // A reclaim intent is retained until the PC confirms a terminal outcome, so a reload or a late reply
