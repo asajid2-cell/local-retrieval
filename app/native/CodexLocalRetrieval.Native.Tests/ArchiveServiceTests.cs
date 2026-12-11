@@ -2038,6 +2038,118 @@ public sealed class ArchiveServiceTests
         Assert.IsFalse(launch.Command.Contains("--resume", StringComparison.Ordinal));
     }
 
+    private static string WriteTempGatewayScript()
+    {
+        var script = Path.Combine(Path.GetTempPath(), $"cc-har46-{Guid.NewGuid():N}.cmd");
+        File.WriteAllText(script, "@echo off" + Environment.NewLine);
+        return script;
+    }
+
+    // HAR-46: a blank claude start with no launch mode must use the trusted gateway launcher.
+    [TestMethod]
+    public void TryBuildRemoteMuxLaunch_BlankClaudeNoMode_DefaultsToGatewayLauncher()
+    {
+        var service = new ArchiveService(useBundledStore: true);
+        var script = WriteTempGatewayScript();
+        try
+        {
+            var ok = service.TryBuildRemoteMuxLaunch(
+                "", "claude", out var launch, out var detail, gatewayCliScriptOverride: script);
+
+            Assert.IsTrue(ok, detail);
+            Assert.AreEqual(ArchiveService.GatewayLaunchMode, launch!.LaunchMode);
+            StringAssert.Contains(launch.Command, "cmd.exe");
+            StringAssert.Contains(launch.Command, "/c");
+            StringAssert.Contains(launch.Command, Path.GetFileName(script));
+            Assert.IsFalse(launch.Command.Contains("claude.exe", StringComparison.OrdinalIgnoreCase));
+        }
+        finally { File.Delete(script); }
+    }
+
+    [TestMethod]
+    public void TryBuildRemoteMuxLaunch_ExplicitNativeClaude_StaysNative()
+    {
+        var service = new ArchiveService(useBundledStore: true);
+        var script = WriteTempGatewayScript();
+        try
+        {
+            var ok = service.TryBuildRemoteMuxLaunch(
+                "", "claude", out var launch, out var detail,
+                launchMode: ArchiveService.NativeLaunchMode,
+                multiplexStartCommandFactory: (tool, mode) => service.BuildMultiplexStartCommand(
+                    tool, exeOverride: @"C:\Trusted\claude.exe", launchModeOverride: mode),
+                gatewayCliScriptOverride: script);
+
+            Assert.IsTrue(ok, detail);
+            Assert.AreEqual(ArchiveService.NativeLaunchMode, launch!.LaunchMode);
+            StringAssert.Contains(launch.Command, "claude.exe");
+            Assert.IsFalse(launch.Command.Contains(Path.GetFileName(script), StringComparison.OrdinalIgnoreCase));
+        }
+        finally { File.Delete(script); }
+    }
+
+    [TestMethod]
+    public void TryBuildRemoteMuxLaunch_BlankClaudeGatewayScriptMissing_FallsBackToNative()
+    {
+        var service = new ArchiveService(useBundledStore: true);
+        var missing = Path.Combine(Path.GetTempPath(), $"no-such-cc-{Guid.NewGuid():N}.cmd");
+
+        var ok = service.TryBuildRemoteMuxLaunch(
+            "", "claude", out var launch, out var detail,
+            multiplexStartCommandFactory: (tool, mode) => service.BuildMultiplexStartCommand(
+                tool, exeOverride: @"C:\Trusted\claude.exe", launchModeOverride: mode),
+            gatewayCliScriptOverride: missing);
+
+        Assert.IsTrue(ok, detail);
+        Assert.AreEqual(ArchiveService.NativeLaunchMode, launch!.LaunchMode);
+        StringAssert.Contains(launch.Command, "claude.exe");
+    }
+
+    [TestMethod]
+    public void TryBuildRemoteMuxLaunch_BlankCodexNoMode_StaysNativeEvenWithGatewayScript()
+    {
+        var service = new ArchiveService(useBundledStore: true);
+        var script = WriteTempGatewayScript();
+        try
+        {
+            var ok = service.TryBuildRemoteMuxLaunch(
+                "", "codex", out var launch, out var detail,
+                multiplexStartCommandFactory: (tool, mode) => service.BuildMultiplexStartCommand(
+                    tool, exeOverride: @"C:\Trusted\codex.exe", launchModeOverride: mode),
+                gatewayCliScriptOverride: script);
+
+            Assert.IsTrue(ok, detail);
+            Assert.AreEqual(ArchiveService.NativeLaunchMode, launch!.LaunchMode);
+            StringAssert.Contains(launch.Command, "codex.exe");
+        }
+        finally { File.Delete(script); }
+    }
+
+    [TestMethod]
+    public void TryBuildRemoteMuxLaunch_ResumeKeepsChatsOwnLaunchMode()
+    {
+        var service = new ArchiveService(useBundledStore: true);
+        var script = WriteTempGatewayScript();
+        try
+        {
+            foreach (var (id, mode) in new[] { ("resume-native", ArchiveService.NativeLaunchMode), ("resume-gateway", ArchiveService.GatewayLaunchMode) })
+            {
+                service.Store.Sessions[id] = new ArchiveSession
+                {
+                    Id = id, Tool = "claude", LaunchMode = mode,
+                    Workspace = Path.GetTempPath(), SourcePath = Path.Combine(Path.GetTempPath(), id + ".jsonl")
+                };
+                var ok = service.TryBuildRemoteMuxLaunch(
+                    id, "claude", out var launch, out var detail,
+                    s => "# resume " + s.Id, gatewayCliScriptOverride: script);
+
+                Assert.IsTrue(ok, detail);
+                Assert.AreEqual(mode, launch!.LaunchMode, id);
+            }
+        }
+        finally { File.Delete(script); }
+    }
+
     [TestMethod]
     public void TryBuildRemoteMuxLaunch_RejectsUnknownOpaqueSessionId()
     {
