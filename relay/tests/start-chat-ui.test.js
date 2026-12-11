@@ -173,6 +173,31 @@ test('start controller loads four pickers, sends opaque identity payload, polls,
   assert.doesNotMatch(JSON.stringify(posted[0].payload), /command|cwd|path|exe|snapshot|transcript/i);
 });
 
+test('mounted Chats submits and polls a Start intent under the relay mount', async () => {
+  const sandbox = loadClient();
+  sandbox.location = { pathname: '/multiplex/chats.html' };
+  const posted = [];
+  const calls = [];
+  const ui = sandbox.MuxChats.installStartChat({
+    document: fakeDocument(),
+    fetch: optionsFetch(calls),
+    postIntent: async url => {
+      posted.push(url);
+      return { ok: true, status: 200, json: async () => ({ id: 'cmd-1' }) };
+    },
+    navigate: async () => {},
+    pollIntervalMs: 1,
+  });
+  await ui.controller.load();
+  ui.controller.setField('name', 'mounted-start');
+  ui.controller.setField('tool', 'codex');
+  ui.controller.setField('workspaceId', 'workspace-1');
+  const outcome = await ui.controller.submit();
+  assert.deepEqual(posted, ['/multiplex/api/app-commands']);
+  assert.ok(calls.includes('/multiplex/api/app-commands/cmd-1'));
+  assert.equal(outcome.state, 'done');
+});
+
 test('handoff opens a new Claude Gateway start with frozen source identity', async () => {
   const sandbox = loadClient();
   const doc = fakeDocument();

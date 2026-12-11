@@ -408,6 +408,19 @@
     font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.5); white-space:nowrap;
   }
   #paused[hidden] { display:none; }
+
+  /* A failed user-confirmed action stays until dismissed: flash() reverts in 1.4 s and erased the reason. Fixed
+     position, so it never changes the grid row heights the terminal fit depends on. */
+  #failtoast {
+    position:fixed; right:12px; bottom:44px; z-index:60; max-width:min(520px, calc(100vw - 24px));
+    display:flex; align-items:flex-start; gap:var(--sp2); padding:8px var(--sp3);
+    border-radius:8px; border:1px solid var(--warn); background:var(--panel-2); color:var(--txt);
+    font-size:12.5px; line-height:1.4; box-shadow:0 6px 20px rgba(0,0,0,.5);
+  }
+  #failtoast[hidden] { display:none; }
+  #failtoast #failtoasttext { min-width:0; overflow-wrap:anywhere; }
+  #failtoast button { flex:0 0 auto; border:0; background:transparent; color:var(--muted); font:inherit; cursor:pointer; padding:0 2px; }
+  #failtoast button:hover { color:var(--rose); }
   #paused:hover { border-color:var(--rose); color:var(--txt); }
 
   /* ---- workbench status strip ---- */
@@ -1220,6 +1233,7 @@
   <div id="slashTray" hidden aria-label="Slash commands"></div>
 
 
+  <div id="failtoast" role="alert" hidden><span id="failtoasttext"></span><button type="button" id="failtoastclose" aria-label="Dismiss">&times;</button></div>
   <div id="status"><span class="sdot"></span><span id="statustext">connecting&hellip;</span><button type="button" class="meta" id="statusmeta" aria-label="Shared terminal size"></button></div>
   <div id="keybar"></div>
   <nav id="mobileNav" aria-label="Mobile views">
@@ -1743,7 +1757,7 @@ function renderThreadNav(name, chrome){
     const dot=document.createElement('span'); dot.className='dot';
     const nm=document.createElement('span'); nm.className='nm'; nm.textContent=tabLabel(s)+(s.unread?' ·':'');
     b.appendChild(dot); b.appendChild(nm);
-    b.onclick=()=>{ if(s.name!==current) connect(s.name); };
+    b.onclick=()=>{ if(s.name!==current) userConnect(s.name); };
     host.appendChild(b);
   }
 }
@@ -2067,7 +2081,7 @@ function initMobileViews(){
     const attach=$('#threadattach');
     if(attach) attach.onclick=()=>{ try{ openUpload(); }catch(e){ flash('Attach is unavailable right now'); } };
   }
-  if(window.MuxFleet) MuxFleet.attachFleet($("#fleetList"), function(name){ setMobileView("terminal"); connect(name, false); });
+  if(window.MuxFleet) MuxFleet.attachFleet($("#fleetList"), function(name){ setMobileView("terminal"); _pushFor=name; connect(name, false); });
   if(mobileMQ.addEventListener) mobileMQ.addEventListener('change', syncMobileView);
   else if(mobileMQ.addListener) mobileMQ.addListener(syncMobileView);
   syncMobileView();
@@ -3608,6 +3622,12 @@ function onControl(s){
   let m; try{ m=JSON.parse(s.slice(1)); }catch(e){ return; }
   const prevOwner=sizeGridOwner, prevPinned=sizePinned, prevTabOwned=sizeTabOwned;
   winSize={cols:m.cols, rows:m.rows}; sizeModeLabel=m.modeLabel||'';
+  // The relay refused or could not send a grid take/release and says why. Stop the "taking the grid" chip
+  // and keep the reason on screen: a 1.4 s flash is gone before anyone reads it.
+  if(m.gridFail){
+    _gridBusy = null; if(_takeTimer){ clearTimeout(_takeTimer); _takeTimer = null; }
+    flashFail(String(m.gridFail));
+  }
   sizeGridOwner = m.gridOwner || 'local'; sizeGridEpoch = Number.isInteger(m.gridEpoch) ? m.gridEpoch : 0; sizeGridOwnerLabel = m.gridOwnerLabel || '';
   if(sizeGridOwner === 'mine' && _takeTimer){ clearTimeout(_takeTimer); _takeTimer = null; }
   const gridHeld = sizeGridOwner === 'mine' || sizeGridOwner === 'other';
@@ -3789,7 +3809,7 @@ function sendViewport(dim){
 }
 function takeGrid(){
   if(_gridBusy) return;
-  _gridBusy = 'take';
+  clearFail(); _gridBusy = 'take';
   updateSizeBtn();
   flash('Taking this screen\'s grid');
   window.__muxGridTiming = { clickAt: Math.round(performance.now()), ackAt: 0 };
@@ -3947,7 +3967,7 @@ function cycleSize(){
   }
   if(_gridBusy) return;
   const releasing = !!(sizePinned && sizeMine);
-  _gridBusy = releasing ? 'release' : 'take';
+  clearFail(); _gridBusy = releasing ? 'release' : 'take';
   updateSizeBtn();
   if(send('P', releasing ? '0' : '') === 'dropped'){
     _gridBusy = null; updateSizeBtn();
@@ -5435,6 +5455,23 @@ function afterTerminalParserDrain(generation, callback){
   try{ term.write('', finish); }catch(e){ finish(); }
   setTimeout(finish, 2500);
 }
+// The address bar names the selected session so a reload, a copied link and the back button all land on it.
+// An explicit user switch (tab click, create) pushes an entry; everything implicit (first attach, auto-select
+// after a kill, rename, reconnect) replaces the current one so history is not spammed.
+let _pushFor=null;
+function userConnect(name){ _pushFor=name; connect(name); }
+function syncUrl(name, prev){
+  const push=_pushFor===name; _pushFor=null;
+  const u=new URL(location.href);
+  if(u.searchParams.get('s')===name) return;
+  u.searchParams.set('s',name);
+  const next=u.pathname+u.search+u.hash;
+  try{ if(push && prev && prev!==name) history.pushState(null,'',next); else history.replaceState(null,'',next); }catch(e){}
+}
+window.addEventListener('popstate', ()=>{
+  const want=new URLSearchParams(location.search).get('s');
+  if(want && want!==current && (window._sessions||[]).some(x=>x.name===want)) connect(want);
+});
 function connect(name, isRetry){
   clearReconnect();
   const blocker = attachBlocker(findSession(name));
@@ -5449,7 +5486,7 @@ function connect(name, isRetry){
   intentional = true;
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
-  current = name; LS.set('mux_last', name); markRead(name);
+  current = name; LS.set('mux_last', name); markRead(name); syncUrl(name, prevName);
   $('#empty').style.display='none';
   clearTermWriteQueue();
   autoFreeze=false; selectMode=false; _frozenBuf=[]; _frozenBytes=0; _frozenLost=false;
@@ -5656,9 +5693,9 @@ function renderTabs(){
     }
     if (s.legacyTwin || s.legacyBlocked) t.title += ' - legacy tmux blocker';
     t.querySelector('.kebab').setAttribute('aria-label', 'Actions for '+s.name);
-    t.onclick = (ev)=>{ if(ev.target.closest('.kebab')) return; if(s.legacyBlocked){ setStatus('warn', s.detail || 'Legacy tmux blocker'); return; } connect(s.name); };
+    t.onclick = (ev)=>{ if(ev.target.closest('.kebab')) return; if(s.legacyBlocked){ setStatus('warn', s.detail || 'Legacy tmux blocker'); return; } userConnect(s.name); };
     t.onkeydown = (ev)=>{
-      if((ev.key==='Enter'||ev.key===' ') && !ev.target.closest('.kebab')){ ev.preventDefault(); if(s.legacyBlocked) setStatus('warn', s.detail || 'Legacy tmux blocker'); else connect(s.name); }
+      if((ev.key==='Enter'||ev.key===' ') && !ev.target.closest('.kebab')){ ev.preventDefault(); if(s.legacyBlocked) setStatus('warn', s.detail || 'Legacy tmux blocker'); else userConnect(s.name); }
       else if(ev.key==='Delete'||ev.key==='Backspace'||ev.key==='ContextMenu'){ ev.preventDefault(); openMenu(s, t.querySelector('.kebab')); }   // keyboard route to actions
     };
     t.querySelector('.kebab').onclick = (ev)=>{ ev.stopPropagation(); openMenu(s, ev.currentTarget); };
@@ -5746,7 +5783,7 @@ document.addEventListener('click', e=>{ if(menuFor && !e.target.closest('#menu')
 document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeMenu(); });
 function menuAction(a, s){
   if(a==='open' && s.dormant){ flash(s.detail || 'Dormant session - relaunch from Projects or run mux locally.'); return; }
-  if(a==='open') connect(s.name);
+  if(a==='open') userConnect(s.name);
   else if(a==='addcol') addToCollection(s);
   else if(a==='autoheal') toggleAutoheal(s);
   else if(a==='mute') toggleNotifyMute(s);
@@ -5754,7 +5791,7 @@ function menuAction(a, s){
   else if(a==='history') openTabHistory(s);
   else if(a==='reader') openReader(s.sessionId||'', s.chatTitle||s.name);
   else if(a==='opencmd'){ navigator.clipboard?.writeText('mux '+s.name).then(()=>flash('Open command copied — paste it in a fresh local terminal')).catch(()=>{}); }
-  else if(a==='reload'){ if(current===s.name) reloadTerminal(); else connect(s.name); }
+  else if(a==='reload'){ if(current===s.name) reloadTerminal(); else userConnect(s.name); }
   else if(a==='rename'){ openRenameDialog(s); }
   else if(a==='color'){ pickTabColor(s); }
   else if(a==='copy'){ const url=location.origin+location.pathname+'?s='+encodeURIComponent(s.name); navigator.clipboard?.writeText(url).then(()=>flash('Link copied')).catch(()=>{}); }
@@ -5947,6 +5984,14 @@ async function killSession(s){
 }
 // flash() text is frequently attacker-influenced (collection names, API/bridge error details,
 // uploaded filenames) — it goes out as text; only the live-status restore renders markup.
+// Failures of an action the user asked for persist until dismissed (or the next action clears them); success
+// stays on the transient flash().
+function flashFail(msg){
+  const box=$('#failtoast'); if(!box) return flash(msg);
+  $('#failtoasttext').textContent=String(msg==null?'':msg); box.hidden=false;
+}
+function clearFail(){ const box=$('#failtoast'); if(box) box.hidden=true; }
+$('#failtoastclose').onclick=clearFail;
 function flash(msg){ setStatus('', msg); setTimeout(()=>{ if(current) setStatusHtml(ws&&ws.readyState===1?'live':'busy', `<span class="name">${esc(current)}</span> &middot; ${esc(ws&&ws.readyState===1?'live':'reconnecting…')}`); }, 1400); }
 
 function syncedChat(name){
@@ -5973,7 +6018,7 @@ async function relaunchSession(s){
   const tool=s.tool||(chat&&chat.tool)||'';
   if(!sessionId && !s.hasCommand){ flash('No trusted session identity is available for "'+s.name+'". Open it once from the desktop app to link it.'); return; }
   if(!confirm('Relaunch the agent for "'+s.name+'"?\n\nThis stops any matching running copy first, then restarts the mux session on your PC.')) return;
-  flash('Relaunching '+s.name+'...');
+  clearFail(); flash('Relaunching '+s.name+'...');
   try{
     const body=sessionId?{sessionId,tool}:{};
     const res=await postIntent(base+'/api/sessions/'+encodeURIComponent(s.name)+'/relaunch',body,'relaunch');
@@ -5982,7 +6027,7 @@ async function relaunchSession(s){
     connect(s.name);
     loadSessions(s.name);
     flash('Relaunched '+s.name+' - agent restarting');
-  }catch(e){ flash('Relaunch failed: '+(e.message||e)); loadSessions(); }
+  }catch(e){ flashFail('Relaunch failed: '+(e.message||e)); loadSessions(); }
 }
 // ---- manage tabs: bulk kill + export (names and opaque session history) -----------------------------
 $('#managebtn').onclick=()=>{ $('#managecount').textContent=(window._sessions||[]).length; openDialog('#managedlg'); };
@@ -6068,7 +6113,7 @@ $('#historyclear').onclick=async()=>{
 // Relaunch a TAB to a specific (possibly historical) session — its resume command restarts THAT chat here.
 async function relaunchTabTo(name, e){
   if(!confirm('Relaunch tab "'+name+'" as:\n\n'+((e.title||e.id).slice(0,90))+'\n\nStops any running copy first, then starts that session on your PC.')) return;
-  flash('Relaunching '+name+'…');
+  clearFail(); flash('Relaunching '+name+'…');
   try{
     const body = {sessionId:e.id||'', tool:e.tool||''};
     const res=await postIntent(base+'/api/sessions/'+encodeURIComponent(name)+'/relaunch',body,'relaunch');
@@ -6076,7 +6121,7 @@ async function relaunchTabTo(name, e){
     if(current===name) term.reset();
     connect(name); loadSessions(name);
     flash('Relaunched '+name);
-  }catch(err){ flash('Relaunch failed: '+(err.message||err)); loadSessions(); }
+  }catch(err){ flashFail('Relaunch failed: '+(err.message||err)); loadSessions(); }
 }
 // ---- dialogs ----
 function openDialog(sel){ $('#app').inert=true; const d=$(sel); d.showModal(); }
@@ -6099,6 +6144,7 @@ $('#createnew').onclick = async ()=>{
     const body=newProfile==='shell'?{name}:{name,tool:newProfile};
     const r=await postIntent(base+'/api/sessions',body,'create-session');
     if(!r.ok) throw new Error(await apiError(r));
+    _pushFor=name;
     loadSessions(name);
   }catch(e){ flash('Create failed: '+(e.message||e)); loadSessions(); }
 };
@@ -6946,7 +6992,7 @@ term.attachCustomKeyEventHandler(e=>{
   // Alt+1..9 = switch session — the native terminal-multiplexer convention (GNOME Terminal/Tilix).
   // It deliberately shadows readline's rarely-used digit-argument; we keep ONLY this + F11 so we don't
   // swallow Alt-letter / Esc-bracket sequences that shells, vim, and tmux rely on.
-  if(e.altKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)){ const s=(window._sessions||[])[+e.key-1]; if(s){ connect(s.name); return false; } }
+  if(e.altKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)){ const s=(window._sessions||[])[+e.key-1]; if(s){ userConnect(s.name); return false; } }
   // Ctrl/Cmd+C copies the selection (like every terminal) instead of only sending ^C; Ctrl/Cmd+Shift+C
   // always copies — the one binding that never collides with ^C, so it works mid-stream on either platform.
   const _isC = (e.key==='c'||e.key==='C');
