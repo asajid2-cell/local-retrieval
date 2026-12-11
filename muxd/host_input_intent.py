@@ -26,6 +26,8 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
@@ -143,9 +145,21 @@ class PrincipalEndpoint:
     def __init__(self, instance_id="", principals=None):
         self.instance_id = str(instance_id or "")
         self._principals = dict(principals or {})
+        # `_lock` guards the dicts below and is only ever held for in-memory work, because the
+        # event loop's input path calls lookup() on this same object. `registration_lock` is held
+        # across a whole check-write-commit registration (which does disk I/O), so concurrent
+        # registrations - one per relay lane - serialize without ever stalling a reader.
+        self._lock = threading.RLock()
+        self.registration_lock = threading.RLock()
 
     def register(self, principal_id, key_id, public_key, *, session_uuid, roles=("drive",),
                  acl_revision=1, lease_epoch=1, lease_holder="", status="active"):
+        with self._lock:
+            self._register_locked(principal_id, key_id, public_key, session_uuid, roles,
+                                  acl_revision, lease_epoch, lease_holder, status)
+
+    def _register_locked(self, principal_id, key_id, public_key, session_uuid, roles,
+                         acl_revision, lease_epoch, lease_holder, status):
         record = self._principals.setdefault((principal_id, key_id), {
             "publicKey": public_key,
             "status": status,
@@ -160,7 +174,25 @@ class PrincipalEndpoint:
             "leaseHolder": str(lease_holder or ""),
         }
 
+    def snapshot_principals(self):
+        """A private copy of the registry, safe to iterate or serialize while other threads register."""
+        with self._lock:
+            return {
+                ident: {
+                    **record,
+                    "sessions": {
+                        session_uuid: {**grant, "roles": set(grant.get("roles") or ())}
+                        for session_uuid, grant in (record.get("sessions") or {}).items()
+                    },
+                }
+                for ident, record in self._principals.items()
+            }
+
     def lookup(self, principal_id, key_id, session_uuid):
+        with self._lock:
+            return self._lookup_locked(principal_id, key_id, session_uuid)
+
+    def _lookup_locked(self, principal_id, key_id, session_uuid):
         record = self._principals.get((principal_id, key_id))
         if record is None:
             return None
@@ -176,18 +208,21 @@ class PrincipalEndpoint:
         grants on. This is the seam a registration uses to refuse silently replacing a key that
         already authorizes input elsewhere: the key identifies the principal, so swapping it under
         the same ids would transfer that authority to whoever now holds the replacement."""
-        record = self._principals.get((principal_id, key_id))
-        return None if record is None else record.get("publicKey")
+        with self._lock:
+            record = self._principals.get((principal_id, key_id))
+            return None if record is None else record.get("publicKey")
 
     def provisioned(self):
-        return bool(self.instance_id and self._principals)
+        with self._lock:
+            return bool(self.instance_id and self._principals)
 
     def summary(self):
-        return {
-            "instanceId": self.instance_id,
-            "principals": len(self._principals),
-            "provisioned": self.provisioned(),
-        }
+        with self._lock:
+            return {
+                "instanceId": self.instance_id,
+                "principals": len(self._principals),
+                "provisioned": self.provisioned(),
+            }
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -231,7 +266,7 @@ def _public_key_pem(public_key):
 def save_principal_endpoint(endpoint, path=DEFAULT_REGISTRY):
     path = Path(path)
     records = []
-    for (principal_id, key_id), record in endpoint._principals.items():
+    for (principal_id, key_id), record in endpoint.snapshot_principals().items():
         sessions = {}
         for session_uuid, grant in (record.get("sessions") or {}).items():
             sessions[session_uuid] = {
@@ -253,10 +288,29 @@ def save_principal_endpoint(endpoint, path=DEFAULT_REGISTRY):
         "principals": records,
     }, separators=(",", ":"), sort_keys=True).encode("utf-8")
     protected = _dpapi(payload, True)
+    _atomic_write(path, protected)
+
+
+def _atomic_write(path, data):
+    """Write `data` to `path` through a temp file that is unique to THIS write. A shared
+    `<name>.tmp` let two concurrent saves rename each other's file out from under them
+    (PermissionError WinError 32); a unique temp in the same directory keeps os.replace atomic and
+    a failed write leaves neither a partial registry nor a stray temp behind."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_bytes(protected)
-    os.replace(str(temp), str(path))
+    fd, temp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, str(path))
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
 
 
 def load_principal_endpoint(path=DEFAULT_REGISTRY):
@@ -377,15 +431,24 @@ def register_principal_pem(public_key_pem, principal_id, key_id, session_uuid, e
     if not roles:
         raise PrincipalRegistrationError("principal-invalid", "no usable role in the registration")
 
-    existing = endpoint.lookup_key(principal_id, key_id)
-    if existing is not None and _key_fingerprint(existing) != _key_fingerprint(public_key):
-        raise PrincipalRegistrationError(
-            "principal-key-in-use", "that principal and key id already hold a different public key"
-        )
+    # One registration at a time, end to end: the in-use check, the disk write and the commit are a
+    # single step, so two racing registrations cannot both pass the check or write over each other.
+    with endpoint.registration_lock:
+        existing = endpoint.lookup_key(principal_id, key_id)
+        if existing is not None and _key_fingerprint(existing) != _key_fingerprint(public_key):
+            raise PrincipalRegistrationError(
+                "principal-key-in-use", "that principal and key id already hold a different public key"
+            )
 
-    endpoint.register(principal_id, key_id, public_key, session_uuid=session_uuid, roles=roles)
-    save_principal_endpoint(endpoint, path)
-    grant = (endpoint.lookup(principal_id, key_id, session_uuid) or {}).get("grant") or {}
+        # Build, persist, THEN commit: the registry file is written from a candidate copy, and the
+        # live endpoint (which muxd is authorizing input against right now) only changes once the
+        # write has succeeded. A failed write therefore leaves nothing half-granted.
+        candidate = PrincipalEndpoint(instance_id=endpoint.instance_id,
+                                      principals=endpoint.snapshot_principals())
+        candidate.register(principal_id, key_id, public_key, session_uuid=session_uuid, roles=roles)
+        save_principal_endpoint(candidate, path)
+        endpoint.register(principal_id, key_id, public_key, session_uuid=session_uuid, roles=roles)
+        grant = (endpoint.lookup(principal_id, key_id, session_uuid) or {}).get("grant") or {}
     return {
         "principalId": principal_id,
         "keyId": key_id,

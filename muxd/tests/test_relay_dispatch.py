@@ -14,6 +14,7 @@ Two layers:
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -23,8 +24,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import muxd
 
@@ -417,6 +420,101 @@ class RelayDispatcherTests(unittest.TestCase):
         self.assertLess(cancel_after, 2.0)
 
 
+@contextlib.asynccontextmanager
+async def isolated_muxd(prefix, **extra_env):
+    """A private-profile muxd process connected to a fake relay. Yields a namespace with the relay
+    socket (`ws`), the control port, the state dir, the persistence-fault file and a
+    `dormant_mirror(name, key)` helper (a visible owner that closed: a cheap, ConPTY-free session)."""
+    connected = asyncio.get_running_loop().create_future()
+    finished = asyncio.Event()
+
+    async def relay(ws):
+        hello = json.loads(await ws.recv())
+        if not connected.done():
+            connected.set_result((ws, hello))
+        await finished.wait()
+
+    async with websockets.serve(relay, "127.0.0.1", 0) as listener:
+        root = Path(tempfile.mkdtemp(prefix=prefix))
+        profile_root = root / "profile"
+        profile_root.mkdir()
+        state = profile_root / "state"
+        state.mkdir()
+        control_port = _free_port()
+        env_file = profile_root / "profile.env"
+        env_file.write_text("\n".join(f"{k}={v}" for k, v in {
+            "MUXD_STATE_ROOT": state,
+            "MUXD_CONTROL_PORT": control_port,
+            "MUXD_MUTEX_NAME": f"Local\\MuxM10-{control_port}",
+            "MUXD_PRINCIPAL_REGISTRY": profile_root / "principal.dpapi",
+            "MUXD_PRINCIPAL_INSTANCE_ID": f"m10-principal-{control_port}",
+            "MUXD_HOST_IDENTITY": f"m10-host-{control_port}",
+            "MUXD_RELAY_URLS": f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}/host",
+            "MUXD_TOKEN_SOURCE": "env:MUX_HOST_TOKEN",
+            "MUXD_LAUNCH_CLAIM_ROOT": profile_root / "claims",
+            "MUXD_TASK_NAME": f"MuxM10-{control_port}",
+            "MUXD_RESTART_TASK_NAME": f"MuxM10Restart-{control_port}",
+            "MUXD_WATCHDOG_TASK_NAME": f"MuxM10Watchdog-{control_port}",
+            "MUXD_GUARDIAN_DISABLED": "1",
+            "DEFAULT_CWD": root,
+        }.items()), encoding="utf-8")
+        fault_file = root / "persist-fault.json"
+        env = dict(os.environ)
+        env.update(MUXD_PROFILE="m10-it", MUXD_RUNTIME_ROOT=str(profile_root / "runtime"),
+                   MUXD_ENV_FILE=str(env_file), MUX_HOST_TOKEN="test-token", MUXCTL_AUTOSTART="0",
+                   MUX_AUTHZ_MODE="enforce", MUXD_TEST_PERSIST_FAULT_FILE=str(fault_file))
+        env.update(extra_env)
+        proc = subprocess.Popen([sys.executable, str(MUXD_PY), "--profile", "m10-it"], cwd=str(REPO), env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=CREATE_NO_WINDOW)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise AssertionError(f"isolated muxd exited: {proc.returncode}")
+                try:
+                    if (await _request_json(control_port, {"t": "info"}, timeout=1)).get("t") == "info":
+                        break
+                except Exception:
+                    await asyncio.sleep(0.1)
+            else:
+                raise AssertionError("isolated muxd did not start")
+            ws, _hello = await asyncio.wait_for(connected, 20)
+
+            async def dormant_mirror(name, key):
+                owner = await websockets.connect(f"ws://127.0.0.1:{control_port}", ping_interval=None)
+                await owner.send(json.dumps({"t": "owner", "s": name, "cmd": "codex resume " + name,
+                                             "ownerKey": key * 32}))
+                ack = json.loads(await asyncio.wait_for(owner.recv(), 10))
+                if ack.get("t") != "owner-ok":
+                    raise AssertionError(ack)
+                await owner.close()
+                end = time.time() + 15
+                while time.time() < end:
+                    rows = (await _request_json(control_port, {"t": "ls"})).get("list", [])
+                    row = next((r for r in rows if r["name"] == name), None)
+                    if row is not None and not row.get("alive"):
+                        return row
+                    await asyncio.sleep(0.1)
+                raise AssertionError(f"mirror {name} never went dormant")
+
+            async def listing():
+                return [r["name"] for r in (await _request_json(control_port, {"t": "ls"})).get("list", [])]
+
+            yield types.SimpleNamespace(ws=ws, control_port=control_port, state=state, fault_file=fault_file,
+                                        dormant_mirror=dormant_mirror, listing=listing)
+        finally:
+            finished.set()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=6)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 @unittest.skipIf(websockets is None, "websockets package is required")
 @unittest.skipIf(os.name != "nt", "muxd ConPTY integration tests require Windows")
 class RelayLinkIntegration(unittest.TestCase):
@@ -427,135 +525,53 @@ class RelayLinkIntegration(unittest.TestCase):
 
     def test_stalled_kill_on_one_session_does_not_delay_another_sessions_frames(self):
         async def scenario():
-            connected = asyncio.get_running_loop().create_future()
-            finished = asyncio.Event()
+            async with isolated_muxd("muxd-m10-") as mux:
+                ws, fault_file = mux.ws, mux.fault_file
+                await mux.dormant_mirror("m10-a", "a")
+                row_b = await mux.dormant_mirror("m10-b", "b")
 
-            async def relay(ws):
-                hello = json.loads(await ws.recv())
-                if not connected.done():
-                    connected.set_result((ws, hello))
-                await finished.wait()
+                replies = {}
+                sent = {}
 
-            async with websockets.serve(relay, "127.0.0.1", 0) as listener:
-                root = Path(tempfile.mkdtemp(prefix="muxd-m10-"))
-                profile_root = root / "profile"
-                profile_root.mkdir()
-                state = profile_root / "state"
-                state.mkdir()
-                control_port = _free_port()
-                env_file = profile_root / "profile.env"
-                env_file.write_text("\n".join(f"{k}={v}" for k, v in {
-                    "MUXD_STATE_ROOT": state,
-                    "MUXD_CONTROL_PORT": control_port,
-                    "MUXD_MUTEX_NAME": f"Local\\MuxM10-{control_port}",
-                    "MUXD_PRINCIPAL_REGISTRY": profile_root / "principal.dpapi",
-                    "MUXD_PRINCIPAL_INSTANCE_ID": f"m10-principal-{control_port}",
-                    "MUXD_HOST_IDENTITY": f"m10-host-{control_port}",
-                    "MUXD_RELAY_URLS": f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}/host",
-                    "MUXD_TOKEN_SOURCE": "env:MUX_HOST_TOKEN",
-                    "MUXD_LAUNCH_CLAIM_ROOT": profile_root / "claims",
-                    "MUXD_TASK_NAME": f"MuxM10-{control_port}",
-                    "MUXD_RESTART_TASK_NAME": f"MuxM10Restart-{control_port}",
-                    "MUXD_WATCHDOG_TASK_NAME": f"MuxM10Watchdog-{control_port}",
-                    "MUXD_GUARDIAN_DISABLED": "1",
-                    "DEFAULT_CWD": root,
-                }.items()), encoding="utf-8")
-                fault_file = root / "persist-fault.json"
-                env = dict(os.environ)
-                env.update(MUXD_PROFILE="m10-it", MUXD_RUNTIME_ROOT=str(profile_root / "runtime"),
-                           MUXD_ENV_FILE=str(env_file), MUX_HOST_TOKEN="test-token", MUXCTL_AUTOSTART="0",
-                           MUX_AUTHZ_MODE="enforce", MUXD_TEST_PERSIST_FAULT_FILE=str(fault_file))
-                proc = subprocess.Popen([sys.executable, str(MUXD_PY), "--profile", "m10-it"], cwd=str(REPO), env=env,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        creationflags=CREATE_NO_WINDOW)
-                try:
-                    deadline = time.monotonic() + 20
-                    while time.monotonic() < deadline:
-                        if proc.poll() is not None:
-                            self.fail(f"isolated muxd exited: {proc.returncode}")
-                        try:
-                            if (await _request_json(control_port, {"t": "info"}, timeout=1)).get("t") == "info":
-                                break
-                        except Exception:
-                            await asyncio.sleep(0.1)
-                    else:
-                        self.fail("isolated muxd did not start")
-                    ws, _hello = await asyncio.wait_for(connected, 20)
+                async def reader():
+                    try:
+                        async for raw in ws:
+                            m = json.loads(raw)
+                            replies[m.get("channelId") or m.get("rid") or m.get("t")] = (time.perf_counter(), m)
+                    except Exception:
+                        pass
+                read_task = asyncio.create_task(reader())
 
-                    async def dormant_mirror(name, key):
-                        owner = await websockets.connect(f"ws://127.0.0.1:{control_port}", ping_interval=None)
-                        await owner.send(json.dumps({"t": "owner", "s": name, "cmd": "codex resume " + name,
-                                                     "ownerKey": key * 32}))
-                        ack = json.loads(await asyncio.wait_for(owner.recv(), 10))
-                        self.assertEqual("owner-ok", ack.get("t"), ack)
-                        await owner.close()
-                        end = time.time() + 15
-                        while time.time() < end:
-                            rows = (await _request_json(control_port, {"t": "ls"})).get("list", [])
-                            row = next((r for r in rows if r["name"] == name), None)
-                            if row is not None and not row.get("alive"):
-                                return row
-                            await asyncio.sleep(0.1)
-                        self.fail(f"mirror {name} never went dormant")
+                async def probe_roundtrip(tag, timeout=15):
+                    sent[tag] = time.perf_counter()
+                    await ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": tag}))
+                    end = time.perf_counter() + timeout
+                    while tag not in replies:
+                        if time.perf_counter() > end:
+                            self.fail(f"probe {tag} never answered")
+                        await asyncio.sleep(0.001)
+                    return replies[tag][0] - sent[tag]
 
-                    row_a = await dormant_mirror("m10-a", "a")
-                    row_b = await dormant_mirror("m10-b", "b")
+                idle = [await probe_roundtrip(f"idle-{i}") for i in range(10)]
+                self.assertEqual("err", replies["idle-0"][1].get("t"), replies["idle-0"][1])
 
-                    replies = {}
-                    sent = {}
-
-                    async def reader():
-                        try:
-                            async for raw in ws:
-                                m = json.loads(raw)
-                                replies[m.get("channelId") or m.get("rid") or m.get("t")] = (time.perf_counter(), m)
-                        except Exception:
-                            pass
-                    read_task = asyncio.create_task(reader())
-
-                    async def probe(tag):
-                        sent[tag] = time.perf_counter()
-                        await ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": tag}))
-
-                    async def probe_roundtrip(tag, timeout=15):
-                        await probe(tag)
-                        end = time.perf_counter() + timeout
-                        while tag not in replies:
-                            if time.perf_counter() > end:
-                                self.fail(f"probe {tag} never answered")
-                            await asyncio.sleep(0.001)
-                        return replies[tag][0] - sent[tag]
-
-                    idle = [await probe_roundtrip(f"idle-{i}") for i in range(10)]
-                    self.assertEqual("err", replies["idle-0"][1].get("t"), replies["idle-0"][1])
-
-                    fault_file.write_text(json.dumps({"file": "sessions.json", "stage": "before_write",
-                                                      "delayMs": self.STALL_MS, "fail": False}), encoding="utf-8")
-                    kill_sent = time.perf_counter()
-                    await ws.send(json.dumps({"t": "kill", "s": "m10-b", "rid": "stall-kill",
-                                              "sessionId": row_b.get("sessionId", ""),
-                                              "generationId": row_b["generationId"]}))
-                    await asyncio.sleep(0.15)                 # the kill is now inside its stalled persistence
-                    stalled = []
-                    for i in range(20):
-                        stalled.append(await probe_roundtrip(f"stalled-{i}"))
-                        await asyncio.sleep(0.02)
-                    end = time.perf_counter() + 20
-                    while "stall-kill" not in replies and time.perf_counter() < end:
-                        await asyncio.sleep(0.01)
-                    kill_took = replies["stall-kill"][0] - kill_sent if "stall-kill" in replies else None
-                    read_task.cancel()
-                    return idle, stalled, kill_took
-                finally:
-                    finished.set()
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=6)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=6)
-                    shutil.rmtree(root, ignore_errors=True)
+                fault_file.write_text(json.dumps({"file": "sessions.json", "stage": "before_write",
+                                                  "delayMs": self.STALL_MS, "fail": False}), encoding="utf-8")
+                kill_sent = time.perf_counter()
+                await ws.send(json.dumps({"t": "kill", "s": "m10-b", "rid": "stall-kill",
+                                          "sessionId": row_b.get("sessionId", ""),
+                                          "generationId": row_b["generationId"]}))
+                await asyncio.sleep(0.15)                 # the kill is now inside its stalled persistence
+                stalled = []
+                for i in range(20):
+                    stalled.append(await probe_roundtrip(f"stalled-{i}"))
+                    await asyncio.sleep(0.02)
+                end = time.perf_counter() + 20
+                while "stall-kill" not in replies and time.perf_counter() < end:
+                    await asyncio.sleep(0.01)
+                kill_took = replies["stall-kill"][0] - kill_sent if "stall-kill" in replies else None
+                read_task.cancel()
+                return idle, stalled, kill_took
 
         idle, stalled, kill_took = asyncio.run(scenario())
         print(f"\n[M10 live-process] idle probe median={statistics.median(idle) * 1000:.1f} ms max={max(idle) * 1000:.1f} ms; "
@@ -564,6 +580,43 @@ class RelayLinkIntegration(unittest.TestCase):
         self.assertIsNotNone(kill_took)
         self.assertGreater(kill_took, self.STALL_MS / 1000 * 0.8, "the fault must really have stalled B's kill")
         self.assertLess(max(stalled), 0.25, "session A's frames waited behind session B's stalled kill")
+
+    def test_rename_save_cannot_clobber_a_concurrent_kill_or_create(self):
+        """PR #9 review (secondary): rename_session saves a candidate dict while a kill of another
+        session is racing it on a different lane. The manifest on disk and the live list must agree
+        afterwards: rename applied, kill applied, the bystander untouched - no stale snapshot may bring
+        the killed session back or revert the rename."""
+        async def scenario():
+            async with isolated_muxd("muxd-m10-rename-") as mux:
+                ws = mux.ws
+                await mux.dormant_mirror("m10-old", "a")
+                row_victim = await mux.dormant_mirror("m10-victim", "b")
+                await mux.dormant_mirror("m10-bystander", "c")
+                # Hold the rename's manifest write open so the kill is genuinely racing it.
+                mux.fault_file.write_text(json.dumps({"file": "sessions.json", "stage": "before_write",
+                                                      "delayMs": 1200, "fail": False}), encoding="utf-8")
+                rename_sent = time.monotonic()
+                await ws.send(json.dumps({"t": "rename", "s": "m10-old", "to": "m10-new"}))
+                await asyncio.sleep(0.2)
+                await ws.send(json.dumps({"t": "kill", "s": "m10-victim", "rid": "race-kill",
+                                          "sessionId": row_victim.get("sessionId", ""),
+                                          "generationId": row_victim["generationId"]}))
+                end = time.monotonic() + 20
+                names = await mux.listing()
+                while time.monotonic() < end and ("m10-victim" in names or "m10-new" not in names):
+                    await asyncio.sleep(0.1)
+                    names = await mux.listing()
+                settled_after = time.monotonic() - rename_sent
+                await asyncio.sleep(0.5)                    # let the last manifest write land
+                on_disk = json.loads((mux.state / "sessions.json").read_text(encoding="utf-8"))
+                disk_names = sorted((on_disk.get("sessions") or on_disk).keys()) if isinstance(on_disk, dict) else []
+                return sorted(await mux.listing()), disk_names, settled_after
+
+        live, disk, settled_after = asyncio.run(scenario())
+        print(f"\n[M10 rename race] live={live} disk={disk} settled {settled_after:.2f}s after the rename")
+        self.assertGreater(settled_after, 1.0, "the rename's save must really have been held open")
+        self.assertEqual(["m10-bystander", "m10-new"], live)
+        self.assertEqual(live, [n for n in disk if n.startswith("m10-")])
 
 
 def _free_port():
@@ -577,6 +630,180 @@ async def _request_json(port, payload, timeout=8):
                                   ping_interval=None) as ws:
         await ws.send(json.dumps(payload))
         return json.loads(await asyncio.wait_for(ws.recv(), timeout))
+
+
+
+
+@unittest.skipIf(os.name != "nt", "DPAPI registry requires Windows")
+class PrincipalRegistrationConcurrencyTests(unittest.TestCase):
+    """PR #9 review: lanes run `register_principal_pem` in executors concurrently, where the old
+    serial loop ran them one at a time. Every registration shares the endpoint dicts and the registry
+    file, so the registry layer itself must be safe under that concurrency."""
+
+    LANES = 8
+    ROUNDS = 5
+
+    @staticmethod
+    def pem():
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        private = ec.generate_private_key(ec.SECP256R1())
+        return private.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+
+    def fire(self, endpoint, path, serialize=False):
+        """The reviewer's harness: a RelayDispatcher with one lane per session, each frame doing
+        run_in_executor(register_principal_pem). Returns (errors, grants)."""
+        host_input_intent = muxd.host_input_intent
+        pems = {(lane, rnd): self.pem() for lane in range(self.LANES) for rnd in range(self.ROUNDS)}
+
+        async def scenario():
+            errors, grants = [], []
+            gate = asyncio.Lock() if serialize else None
+
+            async def handler(raw):
+                m = json.loads(raw)
+                call = lambda: host_input_intent.register_principal_pem(
+                    pems[(m["lane"], m["rnd"])], "principal-%d" % m["lane"], "key-%d" % m["rnd"],
+                    "session-%d" % m["lane"], endpoint, path)
+                try:
+                    if gate is not None:
+                        async with gate:
+                            grants.append(await asyncio.get_running_loop().run_in_executor(None, call))
+                    else:
+                        grants.append(await asyncio.get_running_loop().run_in_executor(None, call))
+                except Exception as error:
+                    errors.append(error)
+
+            d = muxd.RelayDispatcher(handler, lanes_of)
+            for rnd in range(self.ROUNDS):
+                for lane in range(self.LANES):
+                    d.submit(frame("principal", "lane%d" % lane, op="register", lane=lane, rnd=rnd))
+            await d.close(grace=60)
+            return errors, grants
+
+        return asyncio.run(scenario())
+
+    def test_concurrent_registrations_from_distinct_lanes_all_succeed_with_a_consistent_registry(self):
+        host_input_intent = muxd.host_input_intent
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "principals.dpapi")
+            endpoint = host_input_intent.PrincipalEndpoint(instance_id="mux-concurrent")
+            errors, grants = self.fire(endpoint, path)
+            print(f"\n[M10 principal race] {self.LANES} lanes x {self.ROUNDS} rounds: "
+                  f"{len(errors)} failures / {self.LANES * self.ROUNDS} ({sorted({type(e).__name__ for e in errors})})")
+            self.assertEqual([], [repr(e) for e in errors])
+            self.assertEqual(self.LANES * self.ROUNDS, len(grants))
+            loaded = host_input_intent.load_principal_endpoint(path)
+            self.assertEqual("mux-concurrent", loaded.instance_id)
+            for lane in range(self.LANES):
+                for rnd in range(self.ROUNDS):
+                    ident = ("principal-%d" % lane, "key-%d" % rnd, "session-%d" % lane)
+                    self.assertIsNotNone(loaded.lookup(*ident)["grant"], ident)
+                    self.assertIsNotNone(endpoint.lookup(*ident)["grant"], ident)
+            self.assertEqual([], [n for n in os.listdir(root) if n != "principals.dpapi"],
+                             "no temp file may be left behind")
+
+    def test_concurrent_registrations_of_the_same_principal_key_cannot_swap_the_key(self):
+        """TOCTOU on principal-key-in-use: two lanes race to bind DIFFERENT keys to one (principal,
+        key id); exactly one wins and the other is refused, never both."""
+        host_input_intent = muxd.host_input_intent
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "principals.dpapi")
+            endpoint = host_input_intent.PrincipalEndpoint(instance_id="mux-toctou")
+            pems = [self.pem() for _ in range(8)]
+
+            async def scenario():
+                results = []
+
+                async def handler(raw):
+                    m = json.loads(raw)
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, lambda: host_input_intent.register_principal_pem(
+                                pems[m["n"]], "shared", "kid", "session-%d" % m["n"], endpoint, path))
+                        results.append(("ok", m["n"]))
+                    except host_input_intent.PrincipalRegistrationError as error:
+                        results.append((error.code, m["n"]))
+
+                d = muxd.RelayDispatcher(handler, lanes_of)
+                for n in range(8):
+                    d.submit(frame("principal", "lane%d" % n, op="register", n=n))
+                await d.close(grace=60)
+                return results
+
+            for _round in range(3):
+                endpoint = host_input_intent.PrincipalEndpoint(instance_id="mux-toctou")
+                if os.path.exists(path):
+                    os.remove(path)
+                results = asyncio.run(scenario())
+                self.assertEqual(1, len([r for r in results if r[0] == "ok"]), results)
+                self.assertEqual(7, len([r for r in results if r[0] == "principal-key-in-use"]), results)
+
+    def test_a_failed_registry_write_leaves_the_live_endpoint_unchanged(self):
+        host_input_intent = muxd.host_input_intent
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "principals.dpapi")
+            endpoint = host_input_intent.PrincipalEndpoint(instance_id="mux-rollback")
+            first = self.pem()
+            host_input_intent.register_principal_pem(first, "p", "k1", "s1", endpoint, path)
+            before = {ident: sorted(rec["sessions"]) for ident, rec in endpoint.snapshot_principals().items()}
+            with open(path, "rb") as stream:
+                disk_before = stream.read()
+
+            for failure in ("replace", "dpapi"):
+                target = (mock.patch.object(host_input_intent.os, "replace", side_effect=OSError("disk full"))
+                          if failure == "replace"
+                          else mock.patch.object(host_input_intent, "_dpapi", side_effect=OSError("dpapi down")))
+                with target, self.assertRaises(OSError):
+                    host_input_intent.register_principal_pem(self.pem(), "p2", "k2", "s2", endpoint, path)
+                with target, self.assertRaises(OSError):   # same principal/key, extra session grant
+                    host_input_intent.register_principal_pem(first, "p", "k1", "s-extra", endpoint, path)
+
+                self.assertEqual(before, {ident: sorted(rec["sessions"])
+                                          for ident, rec in endpoint.snapshot_principals().items()}, failure)
+                self.assertIsNone(endpoint.lookup("p2", "k2", "s2"))
+                self.assertIsNone(endpoint.lookup("p", "k1", "s-extra")["grant"])
+                with open(path, "rb") as stream:
+                    self.assertEqual(disk_before, stream.read(), "the registry file is untouched")
+                self.assertEqual(["principals.dpapi"], os.listdir(root), "no temp file left behind")
+
+            # and the endpoint is still usable afterwards
+            host_input_intent.register_principal_pem(self.pem(), "p2", "k2", "s2", endpoint, path)
+            self.assertIsNotNone(endpoint.lookup("p2", "k2", "s2")["grant"])
+
+    def test_readers_see_a_consistent_endpoint_while_registrations_run(self):
+        """lookup()/summary() run on the event loop; they must never trip on a dict that a lane's
+        executor thread is growing ('dictionary changed size during iteration')."""
+        import threading
+        host_input_intent = muxd.host_input_intent
+        endpoint = host_input_intent.PrincipalEndpoint(instance_id="mux-readers")
+        stop = threading.Event()
+        failures = []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    endpoint.summary()
+                    endpoint.snapshot_principals()
+                    endpoint.lookup("p0", "k", "s0")
+                except Exception as error:   # pragma: no cover - the failure being guarded
+                    failures.append(error)
+                    return
+
+        threads = [threading.Thread(target=reader) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            key = self.pem()
+            public = muxd.host_input_intent.serialization.load_pem_public_key(key.encode("ascii"))
+            for n in range(3000):
+                endpoint.register("p%d" % (n % 50), "k", public, session_uuid="s%d" % n, roles=("drive",))
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+        self.assertEqual([], failures)
 
 
 if __name__ == "__main__":

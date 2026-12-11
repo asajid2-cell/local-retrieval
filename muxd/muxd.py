@@ -5337,6 +5337,8 @@ async def main():
     launch_locks = {}
     intent_locks = {}
     create_intent_locks = {}
+    # Relay lanes run principal registrations concurrently; the registry file and endpoint are shared.
+    principal_registration_lock = asyncio.Lock()
     state_lock = AsyncRLock()
     background_tasks = set()
 
@@ -6274,6 +6276,9 @@ async def main():
         session = sessions.get(name)
         if session is None or not target or target in sessions:
             return False, "invalid or conflicting session name"
+        # Same tick as the payload build in manifest_save_async below (no await between them), and under
+        # state_lock, which create/kill/heal/owner-registration also hold for their whole mutation: the
+        # snapshot the save serialises cannot be older than the live dict.
         candidate = dict(sessions)
         candidate.pop(name)
         candidate[target] = session
@@ -6976,15 +6981,19 @@ async def main():
                                         }))
                                     else:
                                         try:
-                                            grant = await asyncio.get_running_loop().run_in_executor(
-                                                None,
-                                                lambda current=principal_session, frame=m: host_input_intent.register_principal_pem(
-                                                    frame.get("publicKeyPem"), frame.get("principalId"),
-                                                    frame.get("keyId"), host_input_intent.session_uuid_of(current),
-                                                    PRINCIPAL_ENDPOINT, _principal_registry_path(),
-                                                    roles=frame.get("roles"),
-                                                ),
-                                            )
+                                            # Lanes make this handler concurrent across sessions; the registry
+                                            # file and endpoint are shared, so one registration at a time.
+                                            # (The ordering with this session's input is the lane's job.)
+                                            async with principal_registration_lock:
+                                                grant = await asyncio.get_running_loop().run_in_executor(
+                                                    None,
+                                                    lambda current=principal_session, frame=m: host_input_intent.register_principal_pem(
+                                                        frame.get("publicKeyPem"), frame.get("principalId"),
+                                                        frame.get("keyId"), host_input_intent.session_uuid_of(current),
+                                                        PRINCIPAL_ENDPOINT, _principal_registry_path(),
+                                                        roles=frame.get("roles"),
+                                                    ),
+                                                )
                                         except Exception as error:
                                             code = getattr(error, "code", "principal-registration-failed")
                                             log(f"[{name}] principal registration refused: {code}: {error}")
