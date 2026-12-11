@@ -6876,9 +6876,10 @@ async def main():
                     if cand != RELAYS[0]:
                         tasks.append(asyncio.create_task(lan_return()))
                     try:
-                        # Correlation id for the NEXT input, carried by the relay in its own small frame
-                        # so the input bytes are never changed. A list avoids a nonlocal in this nested def.
-                        pending_instr = [""]
+                        # Correlation id for the NEXT input on each session, carried by the relay in its
+                        # own small frame. Keyed by session so two lanes can never steal each other's rid;
+                        # the relay stamps `s` so this frame lands on the same lane as its input.
+                        pending_instr = {}
 
                         async def handle_relay_frame(raw):
                             try:
@@ -6903,8 +6904,7 @@ async def main():
                                         # the raw payload and whose proof it does not carry -- authorize_relay_input
                                         # decides, and in enforce mode it refuses.
                                         bm = {"t": "i", "s": bname, "d": base64.b64encode(bpayload).decode(),
-                                              "rid": pending_instr[0]}
-                                        pending_instr[0] = ""
+                                              "rid": pending_instr.pop(bname, "")}
                                         bsession = sessions.get(bname)
                                         if bsession is None:
                                             return
@@ -6930,9 +6930,9 @@ async def main():
                                 t = m.get("t")
                                 name = strict_mux_name(m.get("s", ""))
                                 if t == "instr":
-                                    # Correlation only; applied to the very next input, then cleared.
+                                    # Correlation only; applied to the very next input on this session.
                                     if MUX_INSTRUMENT:
-                                        pending_instr[0] = str(m.get("rid") or "")
+                                        pending_instr[name] = str(m.get("rid") or "")
                                     return
                                 if t == "create":
                                     violation = remote_create_violation(m)
@@ -7072,9 +7072,9 @@ async def main():
                                 elif t == "i" and name in sessions:
                                     # A refusal returns before any write, so a frame without an
                                     # accepted proof performs zero PTY writes.
-                                    if not m.get("rid"):
-                                        m["rid"] = pending_instr[0]
-                                    pending_instr[0] = ""
+                                    rid_pending = pending_instr.pop(name, "")
+                                    if not m.get("rid") and rid_pending:
+                                        m["rid"] = rid_pending
                                     input_session = sessions[name]
                                     # Remote input is proof the owning device is still there: refresh the
                                     # pin TTL so an idle hands-on viewer does not lose the grid.

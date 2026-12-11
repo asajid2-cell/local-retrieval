@@ -500,7 +500,7 @@ function sendHostInput(name, channelId, body, rid = '') {
   // The correlation id rides its own small frame so the input bytes are never touched and BOTH host
   // lanes can carry it (the binary frame has no rid field). An uninstrumented muxd ignores an unknown
   // frame type; an instrumented one applies it to the very next input.
-  if (rid && !sendHost({ t: 'instr', rid })) return false;
+  if (rid && !sendHost({ t: 'instr', s: name, rid })) return false;
   const index = hostBinarySlots ? hostBinarySlots.names.get(name) : undefined;
   if (index !== undefined) {
     const frame = encodeHostBinary('i', index, body);
@@ -5621,7 +5621,9 @@ wss.on('connection', async (ws, req) => {
         const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
         const rid = MUX_INSTRUMENT ? String(client.pendingInstrRid || '') : '';
         if (MUX_INSTRUMENT) client.pendingInstrRid = null;
-        rememberHostInputOrigin(name + ':' + rid, client.id);
+        // The origin key must stay `name + ':'`: a plain-input refusal carries no intentId, so the
+        // reply router looks up exactly that key. The rid is measurement-only and must not key it.
+        rememberHostInputOrigin(name + ':', client.id);
         if (!sendHostInput(name, client.id, Buffer.from(s.slice(1), 'utf8'), rid)) {
           try { ws.close(1013, 'PC mux host offline'); } catch {}
           return;

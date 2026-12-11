@@ -55,6 +55,7 @@ test('the rid rides its own host frame and joins the relay input record', async 
   const instrFrame = await host.waitFor(m => m.t === 'instr', 'instr frame');
   const input = await host.waitFor(m => m.t === 'i', 'plain input');
   assert.equal(instrFrame.rid, 'rid-abc');
+  assert.equal(instrFrame.s, 'work', 'the rid frame must carry the session so it shares the input lane');
   assert.equal(input.d, Buffer.from('x').toString('base64'), 'the input bytes must be untouched');
   const idxInstr = host.messages.findIndex(m => m.t === 'instr');
   const idxInput = host.messages.findIndex(m => m.t === 'i');
@@ -75,6 +76,7 @@ test('the rid reaches the binary input lane too, without touching the payload', 
   const instrFrame = await host.waitFor(m => m.t === 'instr', 'instr frame');
   const binInput = await host.waitFor(m => m.__binary === true && m.kind === 'i', 'binary input');
   assert.equal(instrFrame.rid, 'rid-bin');
+  assert.equal(instrFrame.s, 'work');
   assert.equal(binInput.payload.toString('utf8'), 'x', 'the binary payload must stay exactly the input');
 });
 
@@ -153,4 +155,5 @@ test('a page rid reaches muxd on the host lane when the relay is instrumented', 
     'page instrument sample',
   );
   assert.equal(instrFrame.rid, sample.rid, 'the rid muxd receives must be the page sample rid');
+  assert.equal(instrFrame.s, 'work');
 });
