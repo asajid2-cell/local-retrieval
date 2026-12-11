@@ -609,7 +609,8 @@ public sealed partial class MainPage
                         c.muxName ?? c.sessionName,
                         c.insert,
                         c.intentId,
-                        message => LocalMuxdRequestAsync(message, retryStart: false), c.sessionId, c.generationId);
+                        message => LocalMuxdRequestAsync(message, retryStart: false), c.sessionId, c.generationId,
+                        relayPort: port);
                     if (transfer.Uncertain)
                     {
                         _commandIntents.Release(c.intentId);
