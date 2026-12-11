@@ -161,7 +161,7 @@ public sealed class DiscoveryApi
         var rows = sessions
             .Skip(normalized.Offset)
             .Take(normalized.Limit)
-            .Select(session => ToRow(session, normalized.Sort))
+            .Select(session => ToRow(session, normalized.Sort, useLastSearchHit: normalized.Q.Length == 0))
             .ToList();
 
         return new DiscoveryPage(
@@ -171,7 +171,7 @@ public sealed class DiscoveryApi
             total,
             normalized.Offset + rows.Count < total,
             rows,
-            _archive.LastSearchCoverage);
+            ListCoverage(normalized, sessions.Count));
     }
 
     // The desktop app's Enter-on-search-box engine (ArchiveService.DeepSearchContentAsync): scan the real
@@ -240,7 +240,7 @@ public sealed class DiscoveryApi
             tags,
             phrases,
             projects,
-            _archive.LastSearchCoverage);
+            ListCoverage(normalized, sessions.Count));
     }
 
     public StartDeckProjection StartDecks()
@@ -339,9 +339,14 @@ public sealed class DiscoveryApi
         if (query.Project.Length > 0 && !_archive.Store.Collections.ContainsKey(query.Project))
             return Array.Empty<ArchiveSession>();
 
+        // The text filter is NOT handed to ArchiveService.FilterChats. That path runs the transcript search
+        // (index lookup, a lazily started index build, then DeepSearchLegacy's FUZZY any-term merge): a token
+        // present nowhere still matched every chat whose capped text held its letters in order (HAR-43), and
+        // the whole pass cost ~30 s on the live archive against ~1.1 s unfiltered (HAR-37). A list query
+        // stays on the in-memory projection; the transcript scan is the separate, explicit /search route.
         var filter = new ChatFilter
         {
-            Query = query.Q,
+            Query = "",
             IncludeTags = query.IncludeTags,
             ExcludeTags = query.ExcludeTags,
             MatchAllIncludes = query.MatchAll,
@@ -356,7 +361,67 @@ public sealed class DiscoveryApi
         };
 
         var filtered = _archive.FilterChats(filter);
+        if (query.Q.Length > 0) filtered = MemoryTextFilter(filtered, query);
         return StableOrder(filtered, query);
+    }
+
+    // Every term must appear (case-insensitive) in the chat's in-memory search text: id, title, the capped
+    // transcript text, path, workspace, tags and codename phrases. "[phrase]" is the exact-codename lookup.
+    // Relevance order (title, code, path) is only kept for the default sort; any other sort re-orders later.
+    private static IReadOnlyList<ArchiveSession> MemoryTextFilter(
+        IReadOnlyList<ArchiveSession> sessions, NormalizedQuery query)
+    {
+        var q = query.Q;
+        if (q.Length >= 3 && q[0] == '[' && q[^1] == ']')
+        {
+            var phrase = q[1..^1].Trim();
+            if (phrase.Length > 0)
+                return sessions
+                    .Where(s => s.SpecialPhrases.Any(p => string.Equals(p, phrase, StringComparison.OrdinalIgnoreCase)))
+                    .OrderByDescending(s => s.Pinned)
+                    .ThenByDescending(s => s.UpdatedAt, StringComparer.Ordinal)
+                    .ToList();
+        }
+
+        var terms = q.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var matched = sessions
+            .Where(s => terms.All(term => s.SearchText.Contains(term, StringComparison.OrdinalIgnoreCase)));
+        if (query.Sort != "recent") return matched.ToList();
+        return matched
+            .OrderByDescending(s => RelevanceScore(s, terms))
+            .ThenByDescending(s => s.Pinned)
+            .ThenByDescending(s => s.UpdatedAt, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static int RelevanceScore(ArchiveSession session, string[] terms)
+    {
+        var score = 0;
+        foreach (var term in terms)
+        {
+            if (session.DisplayTitle.Contains(term, StringComparison.OrdinalIgnoreCase)) score += 8;
+            if (session.CodeBlocks.Any(block => block.Code.Contains(term, StringComparison.OrdinalIgnoreCase))) score += 5;
+            if (session.SourcePath.Contains(term, StringComparison.OrdinalIgnoreCase)) score += 3;
+        }
+        return score;
+    }
+
+    // What a list query actually covered. With no text query the archive's last coverage is what it always
+    // was; with one, the list read only the in-memory projection, so it says so instead of echoing whatever
+    // the last deep scan happened to leave behind (which would claim a transcript index that was never read).
+    private SearchCoverage? ListCoverage(NormalizedQuery query, int matched)
+    {
+        if (query.Q.Length == 0) return _archive.LastSearchCoverage;
+        var known = _archive.Store.Sessions.Count;
+        return new SearchCoverage(
+            Complete: false,
+            IndexedFiles: known,
+            TotalFiles: known,
+            IndexedBytes: 0,
+            TotalBytes: 0,
+            ExhaustiveFallbackComplete: false,
+            Message: $"Matched {matched:N0} of {known:N0} chats by title, path, tags and cached chat text. "
+                + "Press Enter to scan full transcripts.");
     }
 
     // The discovery vocabulary predates the lifecycle tiers: an archived=active query means a LIVE chat
@@ -368,9 +433,11 @@ public sealed class DiscoveryApi
         _ => "",
     };
 
-    private DiscoveryChatRow ToRow(ArchiveSession session, string sort)
+    private DiscoveryChatRow ToRow(ArchiveSession session, string sort, bool useLastSearchHit = true)
     {
-        var hit = _archive.LastSearchHit(session.Id);
+        // A query list read no transcript, so there is no hit to quote; the last deep search's hit for this
+        // chat belongs to a different question.
+        var hit = useLastSearchHit ? _archive.LastSearchHit(session.Id) : null;
         // Alias-aware membership: a chat resumed/adopted from elsewhere is filed under its canonical id
         // OR one of its aliases, and the management queue must see that membership to mutate it.
         var collectionIds = _archive.Store.Collections.Values
