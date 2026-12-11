@@ -2860,6 +2860,170 @@ class RelayOutQueue:
 # second sharding layer over an already-sharded queue.
 RelayFanout = RelayOutQueue
 
+# --- relay-link command dispatch ---------------------------------------------------------------
+# The relay host link used to be read by `async for raw in ws` with every frame handled INLINE: one
+# slow command (another session's 800 KB `sb` attach, a stalled tee, a 12 s kill) held the loop and
+# so delayed every other session's input/watch/resize/grid-take, even though terminal output (its own
+# task) kept flowing. RelayDispatcher separates reading from handling: the read loop only calls
+# `submit`, which is synchronous and never awaits a handler.
+#
+# Ordering contract (what the old strictly-serial loop gave for free, now stated):
+#   * Frames are routed to a LANE. Every session has its own lane; frames with no valid session name
+#     share the control lane. Within a lane frames run strictly one at a time, in arrival order -
+#     typed input, resize/owner frames, create-then-input, and kill-then-whatever are therefore all
+#     ordered exactly as before. A kill fences later frames of that session: they run after it and
+#     see the session gone.
+#   * Different lanes run concurrently, so a wedged lane cannot starve another.
+#   * A frame that touches two names (rename name -> to) is enqueued on BOTH lanes in one atomic step
+#     and runs only when it reaches the head of both, alone in each. Submission order is a single
+#     global order, so two such frames can never wait on each other.
+#   * Lanes are created on demand and removed when drained: an idle link holds no extra tasks.
+# Backpressure: a lane holds at most RELAY_DISPATCH_LANE_MAX frames / RELAY_DISPATCH_LANE_BYTES bytes
+# that have not started. Past that `submit` raises RelayDispatchOverflow and the caller drops the LINK
+# (close 1013) - typed input is never silently discarded, and the reconnect resynchronises the relay.
+# The old design reached the same end more slowly: a wedged handler stopped the read loop until the
+# link's ping timeout cut it.
+RELAY_DISPATCH_LANE_MAX = max(8, int(ENV.get("RELAY_DISPATCH_LANE_MAX", "1024")))
+RELAY_DISPATCH_LANE_BYTES = max(65536, int(ENV.get("RELAY_DISPATCH_LANE_BYTES", str(16 * 1024 * 1024))))
+RELAY_DISPATCH_DRAIN_GRACE = max(0.0, float(ENV.get("RELAY_DISPATCH_DRAIN_GRACE", "10")))
+RELAY_CONTROL_LANE = "ctl"
+
+
+class RelayDispatchOverflow(Exception):
+    """A lane's backlog passed its bound; the link must be dropped rather than a frame lost."""
+
+
+def relay_frame_lanes(raw, session_at):
+    """The ordered lanes a relay frame must be serialised on: ("s:<name>",) for a frame about one
+    session, both names for a rename, ("ctl",) otherwise. Never raises - an unreadable frame goes to
+    the control lane and the handler drops it exactly as it always did."""
+    try:
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            decoded = decode_host_binary(raw, len(session_at), session_at)
+            return ("s:" + decoded[1],) if decoded else (RELAY_CONTROL_LANE,)
+        m = json.loads(raw)
+        if not isinstance(m, dict):
+            return (RELAY_CONTROL_LANE,)
+        name = strict_mux_name(m.get("s", ""))
+        if not name:
+            return (RELAY_CONTROL_LANE,)
+        if m.get("t") == "rename":
+            target = strict_mux_name(m.get("to", ""))
+            if target and target != name:
+                return ("s:" + name, "s:" + target)
+        return ("s:" + name,)
+    except Exception:
+        return (RELAY_CONTROL_LANE,)
+
+
+class _RelayJoin:
+    __slots__ = ("need", "arrived", "ready", "done")
+
+    def __init__(self, need):
+        self.need = need
+        self.arrived = 0
+        self.ready = asyncio.Event()
+        self.done = asyncio.Event()
+
+
+class _RelayLane:
+    __slots__ = ("name", "queue", "bytes", "worker")
+
+    def __init__(self, name):
+        self.name = name
+        self.queue = collections.deque()
+        self.bytes = 0
+        self.worker = None
+
+
+class RelayDispatcher:
+    def __init__(self, handler, lanes_of, *, lane_max=None, lane_bytes=None, on_start=None):
+        self._handler = handler
+        self._lanes_of = lanes_of
+        self._lane_max = RELAY_DISPATCH_LANE_MAX if lane_max is None else lane_max
+        self._lane_bytes = RELAY_DISPATCH_LANE_BYTES if lane_bytes is None else lane_bytes
+        self._on_start = on_start
+        self._lanes = {}
+        self._closed = False
+
+    def lane_depths(self):
+        return {name: len(lane.queue) for name, lane in self._lanes.items()}
+
+    def submit(self, raw):
+        """Enqueue one frame. Synchronous, so the read loop never waits on a handler."""
+        if self._closed:
+            raise RuntimeError("relay dispatcher is closed")
+        size = len(raw)
+        names = tuple(dict.fromkeys(self._lanes_of(raw)))
+        lanes = []
+        for name in names:
+            lane = self._lanes.get(name)
+            if lane is None:
+                lane = self._lanes[name] = _RelayLane(name)
+            lanes.append(lane)
+        for lane in lanes:
+            if len(lane.queue) >= self._lane_max or lane.bytes + size > self._lane_bytes:
+                for stale in lanes:   # a lane created only for this frame must not linger
+                    if not stale.queue and stale.worker is None:
+                        self._lanes.pop(stale.name, None)
+                raise RelayDispatchOverflow(lane.name)
+        join = _RelayJoin(len(lanes)) if len(lanes) > 1 else None
+        entry = (raw, size, time.perf_counter(), join, lanes[0])
+        for lane in lanes:
+            lane.queue.append(entry)
+            lane.bytes += size
+            if lane.worker is None:
+                lane.worker = asyncio.get_running_loop().create_task(self._run(lane))
+
+    async def _run(self, lane):
+        try:
+            while lane.queue:
+                raw, size, received_at, join, primary = lane.queue.popleft()
+                lane.bytes -= size
+                if join is not None:
+                    join.arrived += 1
+                    if join.arrived == join.need:
+                        join.ready.set()
+                    if primary is not lane:
+                        await join.done.wait()
+                        continue
+                try:
+                    if join is not None:
+                        await join.ready.wait()
+                    started_at = time.perf_counter()
+                    if self._on_start is not None:
+                        self._on_start(lane.name, started_at - received_at)
+                    await self._handler(raw)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    # The handler contains its own failures; this only keeps the lane alive if that
+                    # containment itself was bypassed.
+                    log(f"[relay] dispatch lane {lane.name} handler raised: {error!r}")
+                finally:
+                    if join is not None:
+                        join.done.set()
+        finally:
+            lane.worker = None
+            if not lane.queue and self._lanes.get(lane.name) is lane:
+                del self._lanes[lane.name]
+
+    async def close(self, grace=None):
+        """Stop accepting frames, let queued and in-flight handlers finish (a half-run kill or create
+        is worse than a late one), and cancel only what is still running after `grace` seconds."""
+        self._closed = True
+        grace = RELAY_DISPATCH_DRAIN_GRACE if grace is None else grace
+        workers = [lane.worker for lane in list(self._lanes.values()) if lane.worker is not None]
+        if not workers:
+            return
+        _done, pending = await asyncio.wait(workers, timeout=grace)
+        if pending:
+            log(f"[relay] dispatch drain timed out after {grace}s; cancelling {len(pending)} lane(s)")
+            for worker in pending:
+                worker.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 LOCAL_VIEWER_QUEUE_MAX = 64          # ~768ms of link/loop-lag tolerance (was 4 = ~48ms -> spurious detaches)
 LOCAL_VIEWER_SLOW = object()
 
@@ -6699,7 +6863,7 @@ async def main():
                     if cand != RELAYS[0]:
                         tasks.append(asyncio.create_task(lan_return()))
                     try:
-                        async for raw in ws:
+                        async def handle_relay_frame(raw):
                             try:
                                 # One bad command must cost that command and nothing else. This link is
                                 # the ONLY path from this box to the web UI, so an exception escaping
@@ -6712,7 +6876,7 @@ async def main():
                                 if isinstance(raw, (bytes, bytearray, memoryview)):
                                     decoded = decode_host_binary(raw, len(session_at), session_at)
                                     if decoded is None:
-                                        continue
+                                        return
                                     bkind, bname, bpayload = decoded
                                     if bkind == "i":
                                         # muxd is a conduit for input too: a binary `i` may only carry bytes
@@ -6724,7 +6888,7 @@ async def main():
                                         bm = {"t": "i", "s": bname, "d": base64.b64encode(bpayload).decode()}
                                         bsession = sessions.get(bname)
                                         if bsession is None:
-                                            continue
+                                            return
                                         bprincipal, bbody, brefusal = authorize_relay_input(bm, bsession)
                                         if brefusal is not None:
                                             refused = brefusal.frame(bname)
@@ -6733,17 +6897,17 @@ async def main():
                                             boutcome = await execute_input_intent(bm, bsession, bbody, principal=bprincipal)
                                             if boutcome.get("t") == "err":
                                                 await ws.send(json.dumps(relay_input_error_frame(boutcome, bname, bm, bprincipal)))
-                                        continue
+                                        return
                                     if bkind == "r" and bname in sessions:
                                         rsession = sessions[bname]
                                         if isinstance(rsession, OwnerSession):
                                             rsession._send_owner({"t": "redraw"})
                                         else:
                                             await asyncio.get_running_loop().run_in_executor(None, repaint_viewer, rsession)
-                                        continue
-                                    continue
+                                        return
+                                    return
                                 try: m = json.loads(raw)
-                                except Exception: continue
+                                except Exception: return
                                 t = m.get("t")
                                 name = strict_mux_name(m.get("s", ""))
                                 if t == "create":
@@ -6751,7 +6915,7 @@ async def main():
                                     if violation:
                                         log(f"[relay] rejected create protocol frame: {violation}")
                                         await ws.close(code=1008, reason="create frame violated protocol")
-                                        break
+                                        return
                                     request_id = str(m.get("rid", "") or "")
                                     result = await coordinate_create_intent(
                                         m, "relay", True, leave_unarmed_dormant=True
@@ -6788,7 +6952,7 @@ async def main():
                                         # immediate. Sent only on the success branch: a refusal has no new
                                         # list to announce.
                                         await ws.send(json.dumps({"t": "sessions", "list": sess_list()}))
-                                    continue
+                                    return
                                 elif t == "principal":
                                     # Principal registration (§3.4). muxd owns the registry, its ACL
                                     # revision and its lease epoch; the relay only carries the request
@@ -6834,7 +6998,7 @@ async def main():
                                                 "t": "principalResult", "rid": request_id, "s": name,
                                                 "ok": True, **grant,
                                             }))
-                                    continue
+                                    return
                                 elif t == "heal" and name in sessions:
                                     healed, detail = await set_session_heal(name, bool(m.get("on")))
                                     if not healed and detail == "fresh identity is pending":
@@ -6976,7 +7140,7 @@ async def main():
                                                 "list": sess_list(),
                                                 "notice": "session rename durability is unconfirmed",
                                             }))
-                                            continue
+                                            return
                                         await ws.send(json.dumps({"t": "sessions", "list": sess_list()}))
                                 elif t == "tail" and name in sessions:
                                     session = sessions[name]
@@ -6999,7 +7163,7 @@ async def main():
                                             or _safe_identity(generation_id) != generation_id or not m.get("rid")):
                                         await ws.send(json.dumps({**reply, "t": "killResult", "ok": False,
                                                                  "detail": "exact sessionId, generationId and rid required"}))
-                                        continue
+                                        return
                                     ok, detail = await remove_session(name, by_user=True,
                                         expected_session_id=session_id, expected_generation_id=generation_id)
                                     if not ok:
@@ -7020,6 +7184,30 @@ async def main():
                                 raise
                             except Exception as dispatch_error:
                                 log(f"[relay] command dispatch raised, link kept up: {dispatch_error!r}")
+
+                        def relay_dispatch_started(lane, wait):
+                            # t_handler_start - t_ws_recv, local monotonic: how long a frame sat
+                            # between the read loop taking it and its handler beginning.
+                            instr({"path": "dispatch", "lane": lane, "waitMs": wait * 1000})
+
+                        dispatcher = RelayDispatcher(
+                            handle_relay_frame,
+                            lambda raw: relay_frame_lanes(raw, session_at),
+                            on_start=relay_dispatch_started if MUX_INSTRUMENT else None,
+                        )
+                        try:
+                            # The read loop only enqueues; see RelayDispatcher for the ordering contract.
+                            async for raw in ws:
+                                try:
+                                    dispatcher.submit(raw)
+                                except RelayDispatchOverflow as overflow:
+                                    log(f"[relay] dispatch lane {overflow} is backed up; dropping the link "
+                                        f"so the relay resynchronises instead of losing a frame")
+                                    await ws.close(code=1013, reason="relay dispatch lane overflow")
+                                    break
+                        finally:
+                            # In-flight handlers finish (bounded) before the link state they use is torn down.
+                            await dispatcher.close()
                     finally:
                         for tk in tasks: tk.cancel()
                         clear_remote_size_ownership()
