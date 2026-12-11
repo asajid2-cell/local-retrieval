@@ -84,6 +84,46 @@ function commitBytes(file, bytes, options = {}) {
   }
 }
 
+
+async function fsyncDirectoryAsync(directory) {
+  if (process.platform === 'win32') return;
+  const handle = await fs.promises.open(directory, fs.constants.O_RDONLY);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function commitBytesAsync(file, bytes, options = {}) {
+  const directory = path.dirname(file);
+  await fs.promises.mkdir(directory, { recursive: true });
+  const tmp = `${file}.${process.pid}.${++tempSequence}.${Date.now()}.tmp`;
+  let handle = null;
+  let replaced = false;
+  try {
+    checkpoint(options, 'beforeWrite', file);
+    handle = await fs.promises.open(tmp, 'wx', 0o600);
+    await handle.writeFile(bytes);
+    checkpoint(options, 'beforeFileFsync', file);
+    await handle.sync();
+    await handle.close(); handle = null;
+    checkpoint(options, 'beforeReplace', file);
+    await fs.promises.rename(tmp, file); replaced = true;
+    checkpoint(options, 'beforeDirectoryFsync', file);
+    await fsyncDirectoryAsync(directory);
+    checkpoint(options, 'beforeReadback', file);
+    const committed = await fs.promises.readFile(file);
+    if (!committed.equals(bytes)) throw new Error(`committed state did not read back identically: ${file}`);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+async function durableJsonWriteAsync(file, value, options = {}) {
+  const bytes = Buffer.from(JSON.stringify(value), 'utf8');
+  const backup = file + '.bak';
+  if (fs.existsSync(file)) await commitBytesAsync(backup, await fs.promises.readFile(file), options.backup || {});
+  await commitBytesAsync(file, bytes, options);
+}
+
 function compareBytes(file, expected) {
   try {
     return fs.readFileSync(file).equals(expected) ? 'match' : 'mismatch';
@@ -239,6 +279,7 @@ function durableJsonLoad(file, fallback, validate = null) {
 module.exports = {
   durableJsonLoad,
   durableJsonWrite,
+  durableJsonWriteAsync,
   durableWrite,
   fsyncDirectory,
   recoveryWriteFailureReport,

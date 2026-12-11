@@ -5360,6 +5360,33 @@ async def main():
             intent_records.clear()
             intent_records.update(payload["intents"])
 
+    owner_manifest_task = None
+    owner_manifest_pending = None
+    owner_manifest_lock = asyncio.Lock()
+
+    async def owner_manifest_flush():
+        nonlocal owner_manifest_task, owner_manifest_pending
+        async with owner_manifest_lock:
+            task = owner_manifest_task
+            owner_manifest_task = None
+            owner_manifest_pending = None
+        if task is not None:
+            await task
+
+    async def owner_manifest_save(source=None):
+        nonlocal owner_manifest_task, owner_manifest_pending
+        async with owner_manifest_lock:
+            owner_manifest_pending = source
+            if owner_manifest_task is None or owner_manifest_task.done():
+                async def delayed_flush():
+                    await asyncio.sleep(0.1)
+                    async with owner_manifest_lock:
+                        pending = owner_manifest_pending
+                        owner_manifest_pending = None
+                        owner_manifest_task = None
+                    await manifest_save_async(pending)
+                owner_manifest_task = asyncio.create_task(delayed_flush())
+
     def launch_lock(name):
         lock = launch_locks.get(name)
         if lock is None:
@@ -6660,8 +6687,9 @@ async def main():
                     await ws.send(json.dumps({"t": "killed", "s": name})); return
                 if first.get("t") == "owner":
                     await serve_owner_connection(
-                        ws, first, sessions, outq, manifest_save_async, coordinate_owner_registration
+                        ws, first, sessions, outq, owner_manifest_save, coordinate_owner_registration
                     )
+                    await owner_manifest_flush()
                     return
                 if first.get("t") == "bind":
                     s, detail = await bind_session_identity(first)
