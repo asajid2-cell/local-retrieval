@@ -66,6 +66,8 @@ public sealed class RemoteBridge
     // At-most-once fence for intent-fenced polled commands — see MainPage.Remote.cs for the GUI twin.
     private readonly RemoteCommandProtocol.IntentLedger _commandIntents = new();
 
+    // Owner-only header-file guard shared by every command-bridge ssh call (exit 77 = unusable credential file).
+    internal const string CommandBridgeHeaderGuard = "h=\"$HOME/.config/mux/command-bridge.header\"; [ -f \"$h\" ] && [ ! -L \"$h\" ] && [ -s \"$h\" ] && [ -r \"$h\" ] && [ $(stat -c %u -- \"$h\") -eq $(id -u) ] || exit 77; p=$(stat -c %A -- \"$h\") || exit 77; case $p in ?r??------) ;; *) exit 77;; esac; ";
     private const string SshHardenOpts = "-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
     private static readonly TimeSpan SshHardTimeout = TimeSpan.FromSeconds(30);
     // How long the relay may hold an empty lease poll open (its cap is 25s; ServerAlive keepalives
@@ -437,7 +439,7 @@ public sealed class RemoteBridge
                         c.insert,
                         c.intentId,
                         _isolationFixture ? _fixtureMuxRequest! : LocalMuxdRequestAsync,
-                        c.sessionId, c.generationId, _fixtureDownload, _fixtureUploadRoot, _fixtureSshConfigPath);
+                        c.sessionId, c.generationId, _fixtureDownload, _fixtureUploadRoot, _fixtureSshConfigPath, s.Port);
                     if (transfer.Uncertain)
                     {
                         _commandIntents.Release(c.intentId);
@@ -905,12 +907,11 @@ public sealed class RemoteBridge
     // lease); everything else keeps the tight default.
     private async Task<(int code, string outText)> RunSshAsync(string target, int port, BridgeOperation operation, string? stdin = null, TimeSpan? timeout = null, string? commandId = null)
     {
-        const string commandBridgeHeader = "h=\"$HOME/.config/mux/command-bridge.header\"; [ -f \"$h\" ] && [ ! -L \"$h\" ] && [ -s \"$h\" ] && [ -r \"$h\" ] && [ $(stat -c %u -- \"$h\") -eq $(id -u) ] || exit 77; p=$(stat -c %A -- \"$h\") || exit 77; case $p in ?r??------) ;; *) exit 77;; esac; ";
         var remoteCmd = operation switch
         {
             BridgeOperation.Running => $"curl -s -X POST http://127.0.0.1:{port}/api/running -H 'Content-Type: application/json' --data-binary @-",
-            BridgeOperation.Lease => $"{commandBridgeHeader}curl --fail --silent --show-error -X POST http://127.0.0.1:{port}/api/app-commands/lease -H 'Content-Type: application/json' --header \"@$h\" --data-binary @-",
-            BridgeOperation.Ack => $"{commandBridgeHeader}curl --fail --silent --show-error -X POST http://127.0.0.1:{port}/api/app-commands/{commandId}/ack -H 'Content-Type: application/json' --header \"@$h\" --data-binary @-",
+            BridgeOperation.Lease => $"{CommandBridgeHeaderGuard}curl --fail --silent --show-error -X POST http://127.0.0.1:{port}/api/app-commands/lease -H 'Content-Type: application/json' --header \"@$h\" --data-binary @-",
+            BridgeOperation.Ack => $"{CommandBridgeHeaderGuard}curl --fail --silent --show-error -X POST http://127.0.0.1:{port}/api/app-commands/{commandId}/ack -H 'Content-Type: application/json' --header \"@$h\" --data-binary @-",
             _ => throw new ArgumentOutOfRangeException(nameof(operation))
         };
         return await RunSshCommandAsync(target, remoteCmd, stdin, timeout);
