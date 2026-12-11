@@ -9,6 +9,7 @@ import importlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -96,6 +97,7 @@ class AgentTruthTests(unittest.TestCase):
         payload = muxd.session_payload("truth", TruthSession(child_pid=0))
         self.assertEqual(payload["agentStateSource"], "heuristic")
         self.assertEqual(payload["agentTruth"]["procAlive"], False)
+        self.assertEqual(payload["agentTruth"]["agentPid"], 0)
         self.assertEqual(payload["agentTruth"]["checkedUtc"], "")
         self.assertIn("agentState", payload)
 
@@ -118,6 +120,10 @@ class AgentTruthTests(unittest.TestCase):
         self.assertTrue(truth["procAlive"], truth)
         self.assertTrue(truth["checkedUtc"].endswith("Z"), truth)
         self.assertIn("python", truth["exe"].lower(), truth)
+        # With no descendants, the deepest non-conhost process is the root itself. A consumer that wants
+        # "an agent UNDER this shell" compares agentPid with the session's own childPid and finds them
+        # equal here, which is the bare-process case, not proof of a nested agent.
+        self.assertEqual(truth["agentPid"], child.pid, truth)
         self.assertIsInstance(truth["cpuActiveRecent"], bool)
         # Truth is additive - the heuristic ladder still answers.
         self.assertIn(payload["agentState"], ("working", "attention", "stopped", "neutral", "dormant"))
@@ -130,6 +136,50 @@ class AgentTruthTests(unittest.TestCase):
         self.assertFalse(payload["agentTruth"]["procAlive"],
                          "process truth still claims a killed process is alive")
         self.assertLessEqual(time.monotonic() - killed_at, muxd.AGENT_TRUTH_TTL + 15)
+        self.assertTrue(drain_inflight())
+
+    def test_agent_pid_names_a_descendant_below_the_shell(self):
+        # The case a teed tab is stuck in: the tab's child is a plain shell and the agent was typed in
+        # afterwards, so the agent is a DESCENDANT of the reported pid, not the pid itself. Process truth
+        # must name that descendant, or a consumer cannot tell "agent running" from "prompt sitting".
+        pidfile = os.path.join(tempfile.mkdtemp(), "grandchild.pid")
+        code = (
+            "import subprocess,sys,time;"
+            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+            "open(sys.argv[1],'w').write(str(c.pid));"
+            "time.sleep(60)"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", code, pidfile],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: subprocess.run(
+            ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False))
+        grandchild_pid = 0
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if os.path.getsize(pidfile):
+                    with open(pidfile) as handle:
+                        grandchild_pid = int(handle.read().strip() or 0)
+                    if grandchild_pid:
+                        break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertGreater(grandchild_pid, 0, "the launcher never reported its child pid")
+
+        sess = TruthSession(child_pid=child.pid,
+                            child_start_token=muxd._process_start_token(child.pid))
+        self.assertTrue(sess.child_start_token, "could not fence the child pid by creation time")
+        payload = poll_payload(sess, lambda p: p["agentStateSource"] == "process", timeout=20)
+        truth = payload["agentTruth"]
+        self.assertEqual(payload["agentStateSource"], "process", truth)
+        self.assertTrue(truth["procAlive"], truth)
+        self.assertEqual(truth["agentPid"], grandchild_pid,
+                         "truth must name the descendant agent, not the shell that launched it")
+        self.assertNotEqual(truth["agentPid"], child.pid)
         self.assertTrue(drain_inflight())
 
     def test_results_are_cached_so_repeated_payloads_do_not_reprobe(self):

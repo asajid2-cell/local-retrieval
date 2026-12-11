@@ -8,6 +8,8 @@ current hello, and a kind that is not one of the three this protocol defines.
 import sys
 from pathlib import Path
 
+import asyncio
+import json
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -51,6 +53,24 @@ def test_redraw_is_an_empty_payload_on_the_same_header():
     frame = muxd.encode_host_binary("r", 1, 0, b"")
     assert frame == bytes((muxd.HOST_BIN_VERSION, muxd.HOST_BIN_KIND["r"], 0, 0))
     assert muxd.decode_host_binary(frame, 1, ["s"]) == ("r", "s", b"")
+
+
+class FakeOwner:
+    async def write_confirmed(self, payload):
+        self.payload = payload
+        return True, ""
+
+
+def test_owner_binary_input_emits_only_when_instrument_enabled(monkeypatch, capsys):
+    owner = FakeOwner()
+    monkeypatch.setattr(muxd, "MUX_INSTRUMENT", False)
+    asyncio.run(muxd.handle_owner_binary(owner, bytes((muxd.OWNER_FRAME_INPUT,)) + b"x"))
+    assert capsys.readouterr().out == ""
+    monkeypatch.setattr(muxd, "MUX_INSTRUMENT", True)
+    asyncio.run(muxd.handle_owner_binary(owner, bytes((muxd.OWNER_FRAME_INPUT,)) + b"y"))
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("INSTR ")
+    assert json.loads(line[6:])["muxdWriteMs"] >= 0
 
 
 if __name__ == "__main__":

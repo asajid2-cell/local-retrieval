@@ -133,10 +133,16 @@ public sealed class SshConsoleWindowTests
             StringAssert.Contains(text, "curl --fail --silent --show-error", source);
             StringAssert.Contains(text, "--header \\\"@$h\\\"", source);
             if (source.EndsWith("MainPage.Remote.cs", StringComparison.Ordinal))
-                StringAssert.Contains(text, "if (lease.code != 0) return;", source);
+            {
+                StringAssert.Contains(text, "if (_lastLeaseFailure != 0) { _lastLeaseFailure = 0;", source);
+                StringAssert.Contains(text, "return;", source);
+            }
             else
             {
-                StringAssert.Contains(text, "if (lease.code != 0) return false;", source);
+                // Lease failure is no longer silent: it logs the exit code (77 = credential file missing/bad
+                // mode, 22 = curl --fail HTTP error) once per change, THEN returns.
+                StringAssert.Contains(text, "_log($\"Remote command lease unavailable (exit {lease.code})", source);
+                StringAssert.Contains(text, "return false;", source);
                 StringAssert.Contains(text, "RunSshAsync(settings.Target, settings.Port", source);
                 Assert.DoesNotContain("_settings()?.Port", text, source + " must use the settings snapshot captured by RunTransportAsync");
             }

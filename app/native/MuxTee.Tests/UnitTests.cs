@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using MuxTee;
 
 namespace MuxTee.Tests;
@@ -162,6 +163,46 @@ public class UnitTests
         Assert.AreEqual("pwsh -NoLogo -Command \"echo hi\"", ChildProcess.BuildCommandLine(spec));
     }
 
+    // The tab title is the name the local terminal shows; the phone must read the same one. OSC 0/1/2 set
+    // it, BEL and ST both terminate, and a title can be split across arbitrary output chunks.
+    [TestMethod]
+    public void TitleTracker_ReadsOscZeroOneAndTwo_BelAndSt()
+    {
+        var t = new TitleTracker();
+        Assert.AreEqual("snap", t.Feed(Encoding.ASCII.GetBytes("\x1b]0;snap\x07")));
+        Assert.AreEqual("snap", t.Title);
+        Assert.AreEqual("htv", t.Feed(Encoding.ASCII.GetBytes("\x1b]2;htv\x1b\\")));
+        Assert.AreEqual("htv", t.Title);
+        // OSC 1 is the icon name; a terminal still shows it as the tab label.
+        Assert.AreEqual("icon", t.Feed(Encoding.ASCII.GetBytes("\x1b]1;icon\x07")));
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]2;icon\x07")), "an unchanged title is not a change");
+    }
+
+    [TestMethod]
+    public void TitleTracker_IgnoresOtherOscAndSplitChunks()
+    {
+        var t = new TitleTracker();
+        // OSC 8 hyperlink, OSC 52 clipboard and OSC 133 prompt marks are not titles.
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]8;;https://x\x07")));
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]52;c;QUJD\x07")));
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]133;A\x07")));
+        Assert.AreEqual("", t.Title);
+        // Split mid-sequence: the tracker is stateful across chunks, as T1's 64 KiB reads are arbitrary.
+        Assert.IsNull(t.Feed(Encoding.ASCII.GetBytes("\x1b]2;my ta")));
+        Assert.AreEqual("my tab", t.Feed(Encoding.ASCII.GetBytes("b\x07")));
+    }
+
+    [TestMethod]
+    public void TitleTracker_CleansControlCharactersAndCapsLength()
+    {
+        var t = new TitleTracker();
+        Assert.AreEqual("safe title", t.Feed(Encoding.ASCII.GetBytes("\x1b]2;  safe\t title \x01 \x07")));
+        var longTitle = new string('x', 300);
+        var got = t.Feed(Encoding.ASCII.GetBytes("\x1b]2;" + longTitle + "\x07"));
+        Assert.IsNotNull(got);
+        Assert.AreEqual(120, got!.Length);
+    }
+
     [TestMethod]
     public void Parse_NoArgs_UsesDefaultShell()
     {
@@ -276,6 +317,37 @@ public class UnitTests
     [TestMethod]
     public void KeyTranslator_ShiftTabIsBackTab()
         => Assert.AreEqual("\x1b[Z", KeyTranslator.ForKeyDown(0x09, '\t', KeyTranslator.SHIFT_PRESSED));
+
+    // Escape is mapped from the KEY, so it survives every shape the console can deliver it in. Each of
+    // these records used to be dropped: no character (some hosts), ALT set on the ESC record itself, and
+    // the ordinary case where the character is the ESC byte.
+    [TestMethod]
+    public void KeyTranslator_EscapeIsOneEscByteInEveryRecordShape()
+    {
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\x1b', 0), "ordinary ESC carries the character");
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\0', 0), "a host that reports only the key still gets ESC");
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\x1b', KeyTranslator.LEFT_ALT_PRESSED), "ALT on the ESC record is not Alt+Esc text");
+        Assert.AreEqual("\x1b", KeyTranslator.ForKeyDown(0x1B, '\0', KeyTranslator.LEFT_CTRL_PRESSED), "Ctrl+Esc is still Escape to the child");
+    }
+
+    [TestMethod]
+    public void KeyTranslator_BareControlKeyContributesNothing()
+    {
+        Assert.AreEqual(string.Empty, KeyTranslator.ForKeyDown(0x11, '\0', KeyTranslator.LEFT_CTRL_PRESSED));
+        Assert.AreEqual(string.Empty, KeyTranslator.ForKeyDown(0xA2, '\0', KeyTranslator.LEFT_CTRL_PRESSED));
+        Assert.AreEqual(string.Empty, KeyTranslator.ForKeyDown(0xA3, '\0', KeyTranslator.RIGHT_CTRL_PRESSED));
+    }
+
+    // A standalone Escape is written on its own, so ConPTY cannot read it as the Alt prefix of the next
+    // key. An Alt+letter key is one record carrying an ESC-prefixed character and must NOT be split.
+    [TestMethod]
+    public void KeyTranslator_OnlyAStandaloneEscapeIsItsOwnWrite()
+    {
+        Assert.IsTrue(KeyTranslator.IsStandaloneWrite(0x1B, 1), "one Escape press is its own write");
+        Assert.IsFalse(KeyTranslator.IsStandaloneWrite(0x1B, 2), "a held Escape repeat stays batched");
+        Assert.IsFalse(KeyTranslator.IsStandaloneWrite(0x41, 1), "an ordinary key is batched");
+        Assert.IsFalse(KeyTranslator.IsStandaloneWrite(0x26, 1), "an arrow is batched");
+    }
 
     [TestMethod]
     public void KeyTranslator_AltPrintableGetsEscapePrefix()
@@ -401,5 +473,22 @@ public class UnitTests
             $"KILL_ON_JOB_CLOSE must remain set (invariant 6); got 0x{flags:X8}");
         Assert.IsTrue((flags & BreakawayOk) != 0,
             $"BREAKAWAY_OK must be set or a breakaway gateway leaf is refused/trapped; got 0x{flags:X8}");
+    }
+
+    // The owner hello is how muxd learns the tab's child. A stream owner that omits childPid leaves muxd
+    // unable to answer "is an agent running in this tab" from the process tree, because a teed tab has no
+    // launch command to fall back on. The tee MUST report the pid it spawned.
+    [TestMethod]
+    public void HelloPayload_CarriesTheTabsChildPid()
+    {
+        using var link = new MuxLink("verify-tab", new string('k', 32), 120, 30,
+            "ws://127.0.0.1:1", new InputQueue(_ => { }), _ => { }, 4321);
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            System.Text.Json.JsonSerializer.Serialize(link.HelloPayload()));
+        var root = doc.RootElement;
+        Assert.AreEqual("owner", root.GetProperty("t").GetString());
+        Assert.AreEqual(4321, root.GetProperty("childPid").GetInt32());
+        Assert.IsTrue(root.GetProperty("stream").GetBoolean());
+        Assert.AreEqual("", root.GetProperty("cmd").GetString());
     }
 }

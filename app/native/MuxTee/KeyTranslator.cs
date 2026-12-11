@@ -27,6 +27,16 @@ internal static class KeyTranslator
 
     private const ushort VK_BACK = 0x08;
     private const ushort VK_TAB = 0x09;
+    // Escape must be mapped from the KEY, not from its character. A console KEY_EVENT for Escape usually
+    // carries UnicodeChar 0x1B - but not always: some hosts report the key with no character, and the
+    // console sets the ALT state bits on the ESC record itself, which used to send it down the "no
+    // character, no VT mapping" path where it was dropped. That was the reported symptom: Escape and
+    // Esc-to-cancel did nothing in a teed tab while the same key worked on a local attach. Ctrl (0x11,
+    // and the sided forms) is a pure modifier and contributes nothing on its own.
+    private const ushort VK_ESCAPE = 0x1B;
+    private const ushort VK_CONTROL = 0x11;
+    private const ushort VK_LCONTROL = 0xA2;
+    private const ushort VK_RCONTROL = 0xA3;
 
     // Alt. Alt+numpad composition delivers its character on this key's key-UP record, not on key-down.
     public const ushort VK_MENU = 0x12;
@@ -74,6 +84,11 @@ internal static class KeyTranslator
         // as "delete word"). Ctrl+Shift+Backspace stays DEL, matching WT.
         if (vk == VK_BACK) return (ctrl && !shift) ? "\x08" : "\x7f";
 
+        // The key, not its character (see VK_ESCAPE above): one ESC byte, whatever the modifier bits say.
+        if (vk == VK_ESCAPE) return "\x1b";
+        // A bare Control key-down is only a modifier for the next key.
+        if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return string.Empty;
+
         if (ch != '\0')
         {
             if (vk == VK_TAB && shift) return "\x1b[Z";   // Shift+Tab = back-tab
@@ -94,4 +109,14 @@ internal static class KeyTranslator
     // release and contributes nothing.
     public static string ForAltNumpadKeyUp(ushort vk, char ch)
         => (vk == VK_MENU && ch != '\0') ? ch.ToString() : string.Empty;
+
+    // True when this key-down must be written to the child as a write of its own, never batched with the
+    // keys around it. Escape is the one such key: ConPTY reads a bare ESC followed by another byte INSIDE
+    // ONE WRITE as the Alt prefix of that byte ("\x1b" + "a" reaches the child as ALT+a - measured on this
+    // box). T2 batches every record from one console read into a single write, so Escape pressed and then
+    // a key would have had its ESC swallowed as a modifier, which is the "Escape does nothing / Ctrl+O and
+    // Escape collide" report. Splitting on the EVENT keeps an intentional Alt+letter (one record whose
+    // character already carries ESC) untouched.
+    public static bool IsStandaloneWrite(ushort vk, ushort repeatCount)
+        => vk == VK_ESCAPE && repeatCount <= 1;
 }

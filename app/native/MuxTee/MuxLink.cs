@@ -48,6 +48,10 @@ internal sealed class MuxLink : IDisposable
     // resized while the link was down comes back at the right dimensions. (B2 wires the resize path that
     // calls SetSize; today nothing changes it, so the reconnect hello equals the construction size.)
     private int _cols, _rows;
+    // The pid of the child this tee spawned for the tab (see Program.RunTee). The hello reports it so
+    // muxd can answer "is an agent running in this tab" from the process tree instead of from the launch
+    // command a teed tab never has. 0 means unknown and is sent as absent-equivalent.
+    private readonly int _childPid;
     private readonly string _uri;
     private readonly InputQueue _input;
     private readonly Action<string> _log;
@@ -88,9 +92,10 @@ internal sealed class MuxLink : IDisposable
     // ours the instant a viewer attaches, which is what the attach's `sb` request then reads back.
     public event Action? WatchChanged;
 
-    public MuxLink(string name, string ownerKey, int cols, int rows, string uri, InputQueue input, Action<string> log)
+    public MuxLink(string name, string ownerKey, int cols, int rows, string uri, InputQueue input, Action<string> log, int childPid = 0)
     {
         _name = name;
+        _childPid = childPid;
         _ownerKey = ownerKey;
         _cols = cols;
         _rows = rows;
@@ -102,6 +107,41 @@ internal sealed class MuxLink : IDisposable
         // "visible terminal input failed" - a failure that never happened, while the host link sat
         // blocked the whole time.
         _input.Written += OnRemoteInputWritten;
+    }
+
+    // The owner hello. Built from current state, so a reconnect announces the tab's CURRENT size, not the
+    // construction-time one. Split out of the connect path so a test can assert the fields the tee is
+    // responsible for - notably the child pid - without standing up a socket.
+    //
+    // A stream owner reports itself as a plain shell with no resolvable command identity (spec 6.3): it
+    // may not claim a writer slot. childPid is not a command identity; it is the tab's own child, which
+    // muxd already accepts on an owner hello and uses to answer "is an agent running in this tab" from
+    // the process tree. watchAck is per session: this tee answers every `watch` with a `watchAck` saying
+    // whether that watch produced a fresh ring snapshot, so a relay waits on it only where it is set.
+    internal object HelloPayload()
+    {
+        return new
+        {
+            t = "owner",
+            s = _name,
+            ownerKey = _ownerKey,
+            cmd = "",
+            cols = _cols,
+            rows = _rows,
+            childPid = _childPid,
+            stream = true,
+            watchAck = true,
+        };
+    }
+
+    // The child app set a new tab title (OSC 0/1/2). It rides the text queue so it can never reorder
+    // against an input ack, and it is dropped by the same bounded queue as every other control frame.
+    public void SendTitle(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return;
+        var frame = "{\"t\":\"title\",\"title\":" + JsonSerializer.Serialize(title) + "}";
+        _outText.Enqueue(frame);
+        try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
     private void OnRemoteInputWritten(string rid, bool ok)
@@ -130,6 +170,104 @@ internal sealed class MuxLink : IDisposable
         var ws = _ws;
         if (ws is null || ws.State != WebSocketState.Open) return;
         _outText.Enqueue("{\"t\":\"size\",\"cols\":" + cols + ",\"rows\":" + rows + "}");
+        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    // Grid ownership (GRID-OWNERSHIP-CONTRACT.md). The engine owns the pty, so the link asks it to apply
+    // a remote resize and echoes exactly what landed. The tuple is (ok, applied cols, applied rows,
+    // pane cols, pane rows); a null delegate (no pty, or a unit test) answers ok:false.
+    public Func<int, int, long, (bool Ok, int Cols, int Rows, int PaneCols, int PaneRows)>? ApplyResize;
+
+    // muxd -> tee: a release ("owner":"local", no geometry). Only the tee can read the pane, so it
+    // restores it and reports the size it landed on; this is the same path as the first-local-key
+    // reclaim (contract section 5a).
+    public Func<long, (bool Ok, int Cols, int Rows, int PaneCols, int PaneRows)>? RestorePane;
+
+    internal static string ResizeOwner(JsonElement root)
+        => root.TryGetProperty("owner", out var o) && o.ValueKind == JsonValueKind.String
+            ? (o.GetString() ?? "")
+            : "";
+
+    // A release is owner:"local" (contract section 4) or a frame with no geometry at all. A frame that
+    // names geometry without an owner applies, so an older sender cannot be mistaken for a release.
+    internal static bool IsRelease(string owner, int cols, int rows)
+        => owner == "local" || (owner.Length == 0 && (cols <= 0 || rows <= 0));
+
+    // The local pane's geometry, read live. Sent with every size frame and ack so muxd can publish a
+    // committed geometry on a release even if the tee is momentarily silent.
+    public Func<(int Cols, int Rows)>? PaneSize;
+
+    // muxd -> tee: the owning device asked for a geometry. The engine applies it, then this answers
+    // sizeAck and clears the ring (kind 0x03, empty) - pre-resize bytes are at another width and
+    // cannot be honestly replayed. Never blocks T1: this runs on the receive half.
+    private void HandleResize(JsonElement root)
+    {
+        int cols = root.TryGetProperty("cols", out var c) && c.TryGetInt32(out var ci) ? ci : 0;
+        int rows = root.TryGetProperty("rows", out var r) && r.TryGetInt32(out var ri) ? ri : 0;
+        long epoch = root.TryGetProperty("epoch", out var e) && e.TryGetInt64(out var el) ? el : 0;
+        var pane = PaneSize?.Invoke() ?? (0, 0);
+        (bool Ok, int Cols, int Rows, int PaneCols, int PaneRows) result =
+            (false, cols, rows, pane.Item1, pane.Item2);
+        if (IsRelease(ResizeOwner(root), cols, rows))
+        {
+            // Release: restore the pane. The echoed geometry is the pane, not a requested size.
+            if (RestorePane is not null)
+            {
+                try { result = RestorePane(epoch); }
+                catch (Exception ex) { _log("mux link restore failed: " + ex.Message); }
+            }
+        }
+        else if (cols > 0 && rows > 0 && ApplyResize is not null)
+        {
+            try { result = ApplyResize(cols, rows, epoch); }
+            catch (Exception ex) { _log("mux link resize failed: " + ex.Message); }
+        }
+        var ack = SizeAckFrame(epoch, result.Ok, result.Cols, result.Rows, result.PaneCols, result.PaneRows);
+        _outText.Enqueue(ack);
+        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    // The wire shapes are the contract; split out so a unit test can pin them without a socket.
+    internal static string SizeFrame(int cols, int rows)
+        => "{\"t\":\"size\",\"cols\":" + cols + ",\"rows\":" + rows + "}";
+
+    internal static string ActivityFrame() => "{\"t\":\"activity\"}";
+
+    internal static string SizeAckFrame(long epoch, bool ok, int cols, int rows, int paneCols, int paneRows)
+        => "{\"t\":\"sizeAck\",\"epoch\":" + epoch +
+           ",\"cols\":" + cols + ",\"rows\":" + rows +
+           ",\"ok\":" + (ok ? "true" : "false") +
+           ",\"paneCols\":" + paneCols + ",\"paneRows\":" + paneRows + "}";
+
+    // The local pane is authoritative again (or has just changed): announce it even when the size is
+    // unchanged relative to the last hello, because a remote resize never moved _cols/_rows.
+    public void SendSize(int cols, int rows)
+    {
+        if (cols <= 0 || rows <= 0) return;
+        _cols = cols;
+        _rows = rows;
+        var ws = _ws;
+        if (ws is null || ws.State != WebSocketState.Open) return;
+        _outText.Enqueue(SizeFrame(cols, rows));
+        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    // A local key or mouse event was seen. Text, so it cannot be dropped behind the binary ingest queue.
+    public void SendActivity()
+    {
+        var ws = _ws;
+        if (ws is null || ws.State != WebSocketState.Open) return;
+        _outText.Enqueue(ActivityFrame());
+        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    // A protocol reply that carries no pty bytes (today: the watch ack). Text, and queued ahead of the
+    // binary ingest backlog, so a reply about the feed is never stuck behind the feed itself.
+    private void SendText(string frame)
+    {
+        var ws = _ws;
+        if (ws is null || ws.State != WebSocketState.Open) return;
+        _outText.Enqueue(frame);
         try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
@@ -239,17 +377,7 @@ internal sealed class MuxLink : IDisposable
             // 6.3): muxtee relays a terminal that muxd may not relaunch, so it must not claim a writer
             // slot. cols/rows are read NOW, so a reconnect announces the tab's current size, not the
             // construction-time one.
-            var hello = new
-            {
-                t = "owner",
-                s = _name,
-                ownerKey = _ownerKey,
-                cmd = "",
-                cols = _cols,
-                rows = _rows,
-                stream = true,
-            };
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(hello);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(HelloPayload());
             await ws.SendAsync(bytes, WebSocketMessageType.Text, true, attempt.Token);
         }
         catch
@@ -346,10 +474,22 @@ internal sealed class MuxLink : IDisposable
                     // muxd has a relay viewer attached (spec section 6.5); start feeding the frame queue.
                     // The ring went stale while we were skipping, so hand back a fresh snapshot for muxd to
                     // serve the attach's `sb` from.
+                    //
+                    // The SNAPSHOT ONLY HAPPENS ON A REAL FLIP. muxd also re-states its interest when its
+                    // own state was reset (a relay restart, a re-watch after a link replacement) while THIS
+                    // tee never stopped watching - and answering that with another full ring snapshot
+                    // would replace a ring that is already correct. So the ack says whether a snapshot was
+                    // actually sent, and the relay decides from that instead of assuming one is coming.
                     if (!_watched)
                     {
                         _watched = true;
-                        try { WatchChanged?.Invoke(); } catch (Exception ex) { _log("watch hook: " + ex.Message); }
+                        bool sent = false;
+                        try { WatchChanged?.Invoke(); sent = true; } catch (Exception ex) { _log("watch hook: " + ex.Message); }
+                        SendText("{\"t\":\"watchAck\",\"snapshot\":" + (sent ? "true" : "false") + "}");
+                    }
+                    else
+                    {
+                        SendText("{\"t\":\"watchAck\",\"snapshot\":false}");
                     }
                     break;
                 case "unwatch":
@@ -361,6 +501,11 @@ internal sealed class MuxLink : IDisposable
                 case "redraw":
                     // muxd saw the screen and its ring disagree; the caller re-sends history.
                     try { WatchChanged?.Invoke(); } catch (Exception ex) { _log("redraw hook: " + ex.Message); }
+                    break;
+                case "resize":
+                    // The device that owns the grid changed size (or reclaimed it). Only muxd issues
+                    // this; the engine applies it and the ack echoes the epoch it satisfies.
+                    HandleResize(root);
                     break;
                 case "kill":
                     // Remote kill of a local tab is not wired in P2; the local terminal owns its lifetime.

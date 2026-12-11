@@ -59,6 +59,10 @@ public sealed class RemoteBridge
 
     public enum BridgeOperation { Running, Lease, Ack }
     private readonly string _commandLeaseOwner = RemoteCommandProtocol.LeaseOwner("headless");
+    // The LAST non-zero lease exit, so a repeating failure logs once (and a recovery logs once). Without it a
+    // missing command-bridge credential made every lease die silently: the loop logged "bridge loop started"
+    // and read healthy while the whole command channel was shut - exactly "you can't tell if it's connected".
+    private int _lastLeaseFailure = int.MinValue;
     // At-most-once fence for intent-fenced polled commands — see MainPage.Remote.cs for the GUI twin.
     private readonly RemoteCommandProtocol.IntentLedger _commandIntents = new();
 
@@ -340,7 +344,28 @@ public sealed class RemoteBridge
             BridgeOperation.Lease,
             leaseJson,
             LeaseHoldWait + SshHardTimeout);
-        if (lease.code != 0) return false;
+        if (lease.code != 0)
+        {
+            // SAY WHY, ONCE PER CHANGE. This used to be a silent `return false`, so an absent/bad-mode
+            // command-bridge credential (exit 77), an unconfigured relay (503) or a mismatch (403) looked
+            // identical to an idle queue, and the command channel could be shut with every log line reading
+            // healthy. The exit code names which side is wrong; a recovery is logged once back to code 0.
+            if (lease.code != _lastLeaseFailure)
+            {
+                _lastLeaseFailure = lease.code;
+                _log($"Remote command lease unavailable (exit {lease.code}): "
+                    + (lease.code == 77 ? "the command-bridge credential file ~/.config/mux/command-bridge.header is missing, empty, unreadable or not 0400/0600"
+                       : lease.code == 22 ? "curl --fail got an HTTP error - 503 the relay has no command-bridge token configured, 403 the token does not match"
+                       : lease.code == -2 ? "the lease ssh call timed out"
+                       : "see the ssh/curl result") + ".");
+            }
+            return false;
+        }
+        if (_lastLeaseFailure != 0)
+        {
+            _lastLeaseFailure = 0;
+            _log("Remote command lease recovered.");
+        }
         var outText = lease.outText;
         if (string.IsNullOrWhiteSpace(outText)) return false;
         List<Cmd>? cmds;

@@ -168,6 +168,38 @@ public sealed class RemoteUploadTransferTests
     }
 
     [TestMethod]
+    public async Task InsertDownloadedPathAsync_AcceptsATeedTabWithItsEmptySessionIdAndEpoch()
+    {
+        // A teed local tab has no chat session id; its epoch is the whole identity. muxd re-checks the
+        // pair against the live session, so the PC must pass the empty id through rather than refuse.
+        string? requestJson = null;
+        var result = await RemoteUploadTransfer.InsertDownloadedPathAsync(
+            @"C:\Users\Ahmed\AppData\Local\secret\input.png", "input.png", "tab-one", "path", "fetch-intent-3",
+            frame =>
+            {
+                var json = JsonSerializer.Serialize(frame);
+                if (json.Contains("\"info\"", StringComparison.Ordinal))
+                    return Task.FromResult("""{"t":"info","caps":["inputFence","inputDurable"]}""");
+                requestJson = json;
+                return Task.FromResult("""{"t":"input-ok","s":"tab-one"}""");
+            }, "", "generation-tab");
+
+        Assert.IsTrue(result.Ok);
+        using var request = JsonDocument.Parse(requestJson!);
+        Assert.AreEqual("", request.RootElement.GetProperty("sessionId").GetString());
+        Assert.AreEqual("generation-tab", request.RootElement.GetProperty("generationId").GetString());
+    }
+
+    [TestMethod]
+    public async Task InsertDownloadedPathAsync_RefusesAnEmptyEpochEvenWithASessionId()
+    {
+        var result = await RemoteUploadTransfer.InsertDownloadedPathAsync("fixture.txt", "fixture.txt", "tab-one", "path", "intent",
+            _ => throw new AssertFailedException("an insert without an epoch must not dispatch"), "chat-one", "");
+        Assert.IsFalse(result.Ok);
+        Assert.IsTrue(result.OnPc);
+    }
+
+    [TestMethod]
     public async Task InsertDownloadedPathAsync_RefusesOldDaemonWithoutSendingInput()
     {
         var calls = 0;

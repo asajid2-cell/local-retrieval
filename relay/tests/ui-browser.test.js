@@ -470,11 +470,15 @@ test('the first keybar tap sends a key and keeps the terminal focused', async t 
   if (skipWithoutChromium(t)) return;
 
   await withSessionPage({ localViewers: 1 }, async ({ host, page }) => {
+    // T9: the Keys nav item opens the ONE keyboard sheet's Keys section; the core keys are there.
     await page.locator('[data-mobile-view="keys"]').click();
-    const enterButton = page.locator('#keybar button.core').nth(3);
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    await page.locator('[data-sheet="keys"]').click();
+    await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'keys');
+    const enterButton = page.locator('#actionsheet .shpanel.active .key.core', { hasText: /⏎/ }).first();
     await waitFor(
       () => enterButton.isVisible(),
-      'visible terminal keybar',
+      'visible terminal key sheet',
       TEST_TIMEOUT_MS,
     );
 

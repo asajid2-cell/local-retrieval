@@ -299,6 +299,10 @@ public sealed partial class MainPage
     // relay that ignores waitMs it degrades to exactly the pre-long-poll cadence.
     private readonly RemotePollBackoff _cmdBackoff = new();
     private readonly string _commandLeaseOwner = RemoteCommandProtocol.LeaseOwner("gui");
+    // Last non-zero lease exit, logged once per change. A missing/bad command-bridge credential (exit 77),
+    // an unconfigured relay (503) and a token mismatch (403) all used to look exactly like an idle queue;
+    // this makes the reason visible in SyncStatus instead of a silent `return`.
+    private int _lastLeaseFailure = int.MinValue;
     // At-most-once fence for intent-fenced polled commands (fetchfile/startmux): a redelivered intent
     // replays its recorded ack instead of downloading/starting a second time.
     private readonly RemoteCommandProtocol.IntentLedger _commandIntents = new();
@@ -477,7 +481,25 @@ public sealed partial class MainPage
                 $"h=\"$HOME/.config/mux/command-bridge.header\"; [ -f \"$h\" ] && [ ! -L \"$h\" ] && [ -s \"$h\" ] && [ -r \"$h\" ] && [ $(stat -c %u -- \"$h\") -eq $(id -u) ] || exit 77; p=$(stat -c %A -- \"$h\") || exit 77; case $p in ?r??------) ;; *) exit 77;; esac; curl --fail --silent --show-error -X POST http://127.0.0.1:{port}/api/app-commands/lease -H 'Content-Type: application/json' --header \"@$h\" --data-binary @-",
                 leaseJson,
                 timeout: RemoteBridge.LeaseHoldWait + SshHardTimeout);
-            if (lease.code != 0) return;
+            if (lease.code != 0)
+            {
+                // Say which side is wrong, once per change (see _lastLeaseFailure). Silent before: the PC bridge
+                // could be shut for days with the UI reading "connected".
+                if (lease.code != _lastLeaseFailure)
+                {
+                    _lastLeaseFailure = lease.code;
+                    try
+                    {
+                        SyncStatus.Text = "PC command bridge unavailable (exit " + lease.code + "): "
+                            + (lease.code == 77 ? "credential file ~/.config/mux/command-bridge.header missing or bad mode"
+                               : lease.code == 22 ? "relay refused - 503 no command-bridge token configured, or 403 token mismatch"
+                               : "see the ssh result");
+                    }
+                    catch { }
+                }
+                return;
+            }
+            if (_lastLeaseFailure != 0) { _lastLeaseFailure = 0; try { SyncStatus.Text = "PC command bridge recovered."; } catch { } }
             var outText = lease.outText;
             if (string.IsNullOrWhiteSpace(outText)) return;
             List<AppCommand>? cmds;

@@ -159,9 +159,16 @@ test('the terminal surface stays reachable across every transition', async t => 
     const view = name => page.getByRole('button', { name, exact: true }).click();
 
     await settle('after attach');
-    for (const name of ['Sessions', 'Terminal', 'Fleet', 'Terminal', 'Keys', 'Terminal']) {
+    for (const name of ['Sessions', 'Terminal', 'Fleet', 'Terminal']) {
       await settle(`view: ${name}`, () => view(name));
     }
+    // T9: the Keys destination opens the ONE keyboard sheet (its Keys section) over the terminal - the
+    // bottom nav goes away with it, which is the "reachable" property this matrix checks: the sheet's own ✕
+    // and the pinned top-bar button both bring the surface back.
+    await settle('keyboard sheet: Keys section', () => view('Keys'));
+    assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('sheet-open')), true,
+      'the Keys destination opens the keyboard sheet');
+    await settle('keyboard sheet closed', () => jsClick('#sheetclose'));
     await settle('copy overlay open', () => jsClick('#copybtn'));
     await settle('copy overlay closed', () => jsClick('#copyclose'));
     await settle('zen on', () => jsClick('#zen'));
@@ -357,12 +364,17 @@ test('the integrity watch notices a bottom bar a pointer can no longer reach', a
       'a reachable bottom bar must not be healed');
     assert.ok(await page.evaluate(() => {
       const nav = document.querySelector('#mobileNav');
+      const box = nav.getBoundingClientRect();
       return [...nav.querySelectorAll('button,a')].every(b => {
         const r = b.getBoundingClientRect();
+        // The bar is a horizontally SCROLLING row by design, so a control panned past its right edge is
+        // reachable by panning, not broken. Only the ones inside the bar must answer the pointer - which is
+        // what the fault above (an overlay covering the whole visible bar) still trips.
+        if (r.left < box.left - 1 || r.right > box.right + 1) return true;
         const h = document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2));
         return h && (h === b || b.contains(h));
       });
-    }), 'every nav control must be the pointer target at its own centre');
+    }), 'every nav control inside the bar must be the pointer target at its own centre');
   });
 });
 

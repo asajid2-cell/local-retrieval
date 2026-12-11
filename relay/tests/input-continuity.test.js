@@ -305,8 +305,16 @@ test('non-input frames are never buffered', async () => {
 });
 
 test('index.html only ever buffers the input frame type', () => {
-  const send = indexSource.slice(indexSource.indexOf('const send = (t,d) =>'));
-  const body = send.slice(0, send.indexOf('};') + 2);
+  // Brace-count the real send body. (The old cut at the first '};' clipped the function at the inner one-line
+  // instrumentation branch and asserted against half a function.)
+  const start = indexSource.indexOf('const send = (t,d) =>');
+  assert.notEqual(start, -1, 'missing send');
+  let depth = 0, end = -1;
+  for (let i = indexSource.indexOf('{', start); i < indexSource.length; i++) {
+    if (indexSource[i] === '{') depth++;
+    else if (indexSource[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+  }
+  const body = indexSource.slice(start, end);
   assert.match(body, /t==='i'\s*&&\s*inputQueue/, 'the queue must be gated on the input frame type');
   assert.match(body, /r='dropped'/, 'every other frame type falls through to a drop');
   assert.equal((body.match(/inputQueue\.capture/g) || []).length, 1, 'exactly one buffered frame type');
@@ -478,15 +486,20 @@ test('relay-side code holds no reconnect buffer', () => {
 // The compose body is driven for real. term.paste routes the text back through send exactly as xterm's
 // onData does, and send reports the REAL disposition — including a promise from the buffer, which decides
 // asynchronously whether it can hold the bytes.
-function composeHarness() {
-  const start = indexSource.indexOf('async function submitCompose(');
-  assert.notEqual(start, -1, 'missing submitCompose');
+function functionBody(name) {
+  const start = indexSource.indexOf('async function ' + name + '(');
+  assert.notEqual(start, -1, 'missing ' + name);
   let depth = 0, end = -1;
   for (let i = indexSource.indexOf('{', start); i < indexSource.length; i++) {
     if (indexSource[i] === '{') depth++;
     else if (indexSource[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
   }
-  const body = indexSource.slice(start, end);
+  return indexSource.slice(start, end);
+}
+function composeHarness() {
+  // submitCompose shares the observed-paste path with the sheet's Type section (pasteTextThen), so both
+  // bodies are driven for real - the dialogs and the sheet send through exactly one function.
+  const body = functionBody('pasteTextThen') + '\n' + functionBody('submitCompose');
 
   return function make(over = {}) {
     const ctx = {
@@ -563,9 +576,10 @@ test('Send + Enter fires the Enter only when the text actually went out', async 
 });
 
 test('compose observes the send disposition instead of predicting it', () => {
-  const body = indexSource.slice(indexSource.indexOf('async function submitCompose('));
-  assert.match(body, /inputSendProbe\.sink=seen/, 'compose must collect the real dispositions');
-  assert.doesNotMatch(body, /readyState===1\) ?\? ?'sent'/, 'compose must not predict from socket state');
+  // Both senders route through pasteTextThen now, so the observed-paste body lives there; both are read.
+  const body = functionBody('pasteTextThen') + functionBody('submitCompose');
+  assert.match(body, /inputSendProbe\.sink=seen/, 'the senders must collect the real dispositions');
+  assert.doesNotMatch(body, /readyState===1\) ?\? ?'sent'/, 'the senders must not predict from socket state');
 });
 
 test('index.html scopes buffered input to the session it was typed into', () => {

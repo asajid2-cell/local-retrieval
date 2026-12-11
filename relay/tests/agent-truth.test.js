@@ -323,3 +323,64 @@ test('a path-shaped or command-shaped exe is dropped, not stored', async t => {
     assert.doesNotMatch(JSON.stringify(row), /System32|whoami/);
   });
 });
+
+// ---- is an agent running UNDER a teed shell? ---------------------------------------------------
+// A teed local tab is shellOnly=true because it was launched as a plain shell; the agent was typed in
+// afterwards, so it is a DESCENDANT of the tab's child. Process truth names the deepest descendant, so
+// agentPid differing from the row's own childPid is the proof. The page needs a boolean, not pids, so the
+// row carries a derived field and a reader that ignores it sees today's record exactly.
+
+function shellTab(name, extra = {}) {
+  return liveSession(name, {
+    hasCommand: false, shellOnly: true, kind: 'local-tab', childPid: 500, tail: '',
+    ...extra,
+  });
+}
+
+test('a shell with a live descendant agent reports agentUnderShell', async t => {
+  await withRelay(t, async h => {
+    await h.connectHost(TRUTH_CAPS, [shellTab('teeded', truth(true, { agentPid: 8123 }))]);
+    const row = await h.row('teeded');
+    assert.equal(row.shellOnly, true, JSON.stringify(row));
+    assert.equal(row.hasCommand, false);
+    assert.equal(row.agentUnderShell, true, `descendant agent not proven: ${JSON.stringify(row)}`);
+  });
+});
+
+test('a bare shell whose own child is the deepest process does not report agentUnderShell', async t => {
+  await withRelay(t, async h => {
+    // agentPid == childPid is what muxd reports when the child has no descendants: the shell itself.
+    await h.connectHost(TRUTH_CAPS, [shellTab('bareshell', truth(true, { agentPid: 500 }))]);
+    const row = await h.row('bareshell');
+    assert.equal(row.shellOnly, true);
+    assert.equal(row.agentUnderShell, false, `bare shell read as an agent: ${JSON.stringify(row)}`);
+  });
+});
+
+test('stale process truth does not report agentUnderShell', async t => {
+  await withRelay(t, async h => {
+    await h.connectHost(TRUTH_CAPS, [shellTab('staletruth', truth(true, {
+      agentPid: 8123, checkedUtc: new Date(Date.now() - 60000).toISOString(),
+    }))]);
+    const row = await h.row('staletruth');
+    assert.equal(row.agentUnderShell, false, 'a probe a minute old proved an agent is running now');
+  });
+});
+
+test('a host without the agentTruth capability never reports agentUnderShell', async t => {
+  await withRelay(t, async h => {
+    // An old muxd: the cap is absent, so its agentTruth is ignored entirely (see the earlier test).
+    await h.connectHost(BASE_CAPS, [shellTab('oldhost', truth(true, { agentPid: 8123 }))]);
+    const row = await h.row('oldhost');
+    assert.equal(row.agentUnderShell, false, JSON.stringify(row));
+  });
+});
+
+test('a malformed agentPid cannot prove a descendant agent', async t => {
+  await withRelay(t, async h => {
+    await h.connectHost(TRUTH_CAPS, [shellTab('badpid', truth(true, { agentPid: '8123; cmd' }))]);
+    const row = await h.row('badpid');
+    assert.equal(row.agentUnderShell, false);
+    assert.doesNotMatch(JSON.stringify(row), /cmd/);
+  });
+});
