@@ -103,6 +103,76 @@ test('a rounded-corner panel is furniture, however it is filled', () => {
   assert.deepEqual(plain(msgs.map(m => m.text)), ['⏺ Real.']);
 });
 
+// HAR-39 review: the panel rule must be bounded and must never swallow content. A panel is dropped only
+// when it is a FRAMED box (top border, bottom border inside 60 rows, every row between starting with a side).
+const texts = (T, lines) => plain(T.segment(toRows(lines)).map(m => m.text));
+
+test('an unclosed ╭ costs nothing: the real message and the user turn after it both survive', () => {
+  const T = load();
+  const out = texts(T, ['╭────────╮', '│ header', '⏺ Real message after unclosed panel', '❯ Real user turn']);
+  assert.ok(out.some(t => t.includes('Real message after unclosed panel')), JSON.stringify(out));
+  assert.ok(out.some(t => t.includes('Real user turn')), JSON.stringify(out));
+  assert.ok(out.some(t => t.includes('│ header')), 'the unframed rows are flushed back, unchanged');
+});
+
+test('a framed welcome box is dropped and the message after it is kept', () => {
+  const T = load();
+  const out = texts(T, [
+    '╭─── Welcome ────────╮',
+    '│ ✻ hello            │',
+    '│                    │',
+    '│   /help            │',
+    '╰────────────────────╯',
+    '⏺ Real.',
+  ]);
+  assert.deepEqual(out, ['⏺ Real.']);
+});
+
+test('a box inside a real assistant message: the surrounding text survives, only a framed box is dropped', () => {
+  const T = load();
+  const framed = texts(T, [
+    '⏺ Here is the layout:',
+    '  ╭──────╮',
+    '  │ box  │',
+    '  ╰──────╯',
+    '  and the text after it.',
+  ]);
+  assert.equal(framed.length, 1, JSON.stringify(framed));
+  assert.match(framed[0], /Here is the layout:/);
+  assert.match(framed[0], /and the text after it\./);
+  assert.doesNotMatch(framed[0], /box/);
+  // the same box with an unframed (text) row in it is a diagram: everything is kept
+  const diagram = texts(T, [
+    '⏺ Here is the layout:',
+    '  ╭──────╮',
+    '  │ box  │',
+    '  loose text inside',
+    '  ╰──────╯',
+    '  and the text after it.',
+  ]);
+  assert.equal(diagram.length, 1, JSON.stringify(diagram));
+  assert.match(diagram[0], /│ box  │/);
+  assert.match(diagram[0], /loose text inside/);
+  assert.match(diagram[0], /and the text after it\./);
+});
+
+test('a stray ╭ tree-art line does not hide what follows it', () => {
+  const T = load();
+  const out = texts(T, ['⏺ Tree:', '╭─ src', '├─ a.js', '╰─ b.js', '❯ next question', '⏺ Answer.']);
+  assert.ok(out.some(t => t.includes('╭─ src') && t.includes('b.js')), JSON.stringify(out));
+  assert.ok(out.some(t => t.includes('next question')), JSON.stringify(out));
+  assert.ok(out.some(t => t.includes('Answer.')), JSON.stringify(out));
+});
+
+test('a box longer than the bound is not dropped and nothing after it is lost', () => {
+  const T = load();
+  const interior = Array.from({ length: 70 }, (_, i) => '│ row ' + i + ' │');
+  const out = texts(T, ['╭────────╮', ...interior, '╰────────╯', '⏺ After the long box.', '❯ And a user turn']);
+  assert.ok(out.some(t => t.includes('After the long box.')), JSON.stringify(out));
+  assert.ok(out.some(t => t.includes('And a user turn')), JSON.stringify(out));
+  assert.ok(out.some(t => t.includes('│ row 69 │')), 'box rows are kept, not swallowed');
+});
+
 test('the relay store shares the parser: footer repaints leave the stored feed at one message', () => {
   const { createThreadStore } = require('../thread-store');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'har39-'));

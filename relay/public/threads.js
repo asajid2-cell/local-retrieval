@@ -444,8 +444,35 @@
     for (var i = 0; i < FURNITURE.length; i++) if (FURNITURE[i].test(t)) return true;
     return false;
   }
-  var PANEL_OPEN = /^\s*╭/;
-  var PANEL_CLOSE = /^\s*╰/;
+  // A FRAMED PANEL is a real box: a top border "╭…╮", a bottom border "╰…╯" within PANEL_MAX_ROWS rows, and
+  // every row between them starting with a box side (│ ╎ ┃). Only that exact shape is furniture. Anything
+  // else that merely starts with ╭ - tree art, a diagram, an unclosed box, a box that never closes in range -
+  // is content and goes through normal segmentation untouched, so a stray ╭ costs nothing.
+  var PANEL_MAX_ROWS = 60;
+  var PANEL_OPEN = /^\s*╭.*╮\s*$/;
+  var PANEL_CLOSE = /^\s*╰.*╯\s*$/;
+  var PANEL_SIDE = /^\s*[│╎┃]/;
+
+  // Remove framed panels from the joined rows. Candidate rows are only DROPPED once the close is found; any
+  // blank row, row without a side, real turn marker (⏺, ❯, > with text - none starts with a side), or a
+  // bound overrun abandons the candidate and every row stays exactly where it was.
+  function dropFramedPanels(joined) {
+    var out = [];
+    for (var j = 0; j < joined.length; j++) {
+      if (PANEL_OPEN.test(joined[j].text)) {
+        var close = -1;
+        var limit = Math.min(joined.length - 1, j + PANEL_MAX_ROWS);
+        for (var k = j + 1; k <= limit; k++) {
+          var t = joined[k].text;
+          if (PANEL_CLOSE.test(t)) { close = k; break; }
+          if (!PANEL_SIDE.test(t)) break;
+        }
+        if (close >= 0) { j = close; continue; }
+      }
+      out.push(joined[j]);
+    }
+    return out;
+  }
 
   function segmentRows(rows) {
     var joined = [];
@@ -458,21 +485,12 @@
         joined.push({ text: String(r.text || ''), dim: !!r.dim, italic: !!r.italic });
       }
     }
+    joined = dropFramedPanels(joined);
     var out = [];
     var cur = null;
-    var inPanel = false;
     for (var j = 0; j < joined.length; j++) {
       var item = joined[j];
       var text = item.text;
-      if (inPanel) {
-        if (PANEL_CLOSE.test(text)) inPanel = false;
-        continue;
-      }
-      if (PANEL_OPEN.test(text)) {
-        if (cur) { out.push(cur); cur = null; }
-        inPanel = !PANEL_CLOSE.test(text);
-        continue;
-      }
       if (isFurniture(text)) { if (cur) { out.push(cur); cur = null; } continue; }
       var c = classify(text, item);
       if (c.kind === 'rule') { if (cur) { out.push(cur); cur = null; } continue; }
