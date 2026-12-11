@@ -233,7 +233,7 @@ class RelayHarness {
           const text = Buffer.concat(chunks).toString('utf8');
           let parsed = text;
           try { parsed = text ? JSON.parse(text) : null; } catch {}
-          resolve({ status: res.statusCode, body: parsed, text });
+          resolve({ status: res.statusCode, body: parsed, text, headers: res.headers });
         });
       });
       req.on('error', reject);

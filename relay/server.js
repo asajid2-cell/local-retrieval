@@ -211,6 +211,10 @@ function isCommandBridgeRoute(req) {
   return req.method === 'POST'
     && /^\/api\/app-commands\/(?:lease|[^/]+\/ack)\/?$/i.test(String(req.path || ''));
 }
+// The PC pulls an upload's bytes over the same capability that leases commands (HAR-47).
+function isUploadPullRoute(req) {
+  return req.method === 'GET' && /^\/api\/app-commands\/uploads\/[^/]+\/[^/]+\/?$/i.test(String(req.path || ''));
+}
 function refuseUnlessCommandBridge(req, res) {
   if (!COMMAND_BRIDGE_TOKEN) return res.status(503).json({ error: 'command bridge credential not configured' });
   if (!isTrustedLocal(req) || !commandBridgeTokenOk(req.headers[COMMAND_BRIDGE_HEADER]))
@@ -282,7 +286,7 @@ function isTranscriptBridgePush(req) {
 }
 app.use(async (req, res, next) => {
   // This gate must precede every owner/local/test exemption, including terminal ACK retries.
-  if (isCommandBridgeRoute(req)) {
+  if (isCommandBridgeRoute(req) || isUploadPullRoute(req)) {
     const refusal = refuseUnlessCommandBridge(req, res);
     if (refusal) return refusal;
     return next();
@@ -2742,13 +2746,23 @@ function createdContainerId(type, status, value) {
   if (status !== 'done' || !['deckcreate', 'collectioncreate'].includes(type)) return '';
   return typeof value === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value) ? value : '';
 }
-function commandOutcomeDetail(type, status, onPc = false, uncertain = false) {
+// The PC's own failure text, bounded and control-free, so a phone can say WHY a fetch failed (HAR-47).
+function pcFailureDetail(detail, exitCode) {
+  const text = String(detail == null ? '' : detail).replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 300);
+  const code = Number.isInteger(Number(exitCode)) && exitCode !== null && exitCode !== '' && exitCode !== undefined ? Number(exitCode) : null;
+  return [text, code === null ? '' : `(exit code ${code})`].filter(Boolean).join(' ');
+}
+function commandOutcomeDetail(type, status, onPc = false, uncertain = false, pcDetail = '', pcExitCode = null) {
   if (status === 'pending' || status === 'leased') return '';
   if (uncertain)
     return `${type} outcome is uncertain; automatic replay is fenced and authoritative reconciliation is required`;
   if (type === 'fetchfile') {
     if (status === 'done') return 'downloaded to PC';
-    return onPc ? 'downloaded to PC but prompt insertion failed' : 'file download failed';
+    const base = onPc ? 'downloaded to PC but prompt insertion failed' : 'file download failed';
+    const why = pcFailureDetail(pcDetail, pcExitCode);
+    if (!why) return base;
+    // The PC app already prefixes its own text with the base; say it once.
+    return why.toLowerCase().startsWith(base.toLowerCase()) ? why : `${base}: ${why}`;
   }
   const labels = {
     startmux: ['mux session started', 'PC bridge could not start mux session'],
@@ -3303,7 +3317,8 @@ app.post('/api/app-commands/:id/ack', (req, res) => {   // authenticated local c
       : (retryable
         ? (prior.type === 'startchat' && req.body.detail === 'startchat launch confirmed; authoritative filing is pending'
           ? 'Chat launched; waiting for its first transcript to finish archive filing. Open the terminal to complete any CLI onboarding.' : '')
-        : commandOutcomeDetail(prior.type, status, !!(req.body && req.body.onPc))),
+        : commandOutcomeDetail(prior.type, status, !!(req.body && req.body.onPc), false,
+          req.body && req.body.detail, req.body && (req.body.exitCode !== undefined ? req.body.exitCode : req.body.code))),
     ...(createdContainerId(prior.type, status, req.body && req.body.resultId) ? { resultId: createdContainerId(prior.type, status, req.body.resultId) } : {}),
     doneAt: retryable ? 0 : Date.now(),
     uncertain,
@@ -3729,6 +3744,25 @@ app.get('/api/uploads/:id/raw', (req, res) => {
   if (!u) return res.status(404).end();
   res.sendFile(uploadDir(u.id) + '/' + u.name, {}, e => { if (e && !res.headersSent) res.status(404).end(); });
 });
+// Gated raw pull for the PC: same credential as POST /api/app-commands/lease (enforced by the gate above
+// AND re-checked here). The bytes come from the relay's own upload store, never a caller-named path.
+app.get('/api/app-commands/uploads/:id/:name', (req, res) => {
+  const refusal = refuseUnlessCommandBridge(req, res);
+  if (refusal) return refusal;
+  const id = String(req.params.id || '');
+  const name = String(req.params.name || '');
+  if (!uploadIdPattern.test(id) || !isSafeUploadName(name)) return res.status(400).json({ error: 'invalid upload reference' });
+  const root = path.resolve(UPLOADS_DIR);
+  const file = path.resolve(uploadDir(id), name);
+  if (path.dirname(path.dirname(file)) !== root || path.basename(path.dirname(file)) !== id) return res.status(400).json({ error: 'invalid upload reference' });
+  let stat;
+  try { stat = fs.statSync(file); } catch { return res.status(404).json({ error: 'upload not found' }); }
+  if (!stat.isFile()) return res.status(404).json({ error: 'upload not found' });
+  res.set({ 'Content-Type': 'application/octet-stream', 'Content-Length': String(stat.size) });
+  const stream = fs.createReadStream(file);
+  stream.on('error', () => { if (!res.headersSent) res.status(404).end(); else res.destroy(); });
+  stream.pipe(res);
+});
 app.patch('/api/uploads/:id', withMutationIntent('upload.keep', req => ({
   id: String(req.params.id),
   keep: req.body && typeof req.body.keep === 'boolean' ? req.body.keep : null,
@@ -4091,6 +4125,7 @@ wssHost.on('connection', (ws, req) => {
         const epoch = Math.max(hostEpoch, (host && host.gridEpoch) | 0) + 1;
         const retry = { ...req, epoch, retried: true };
         st.gridReq = retry;
+        armGridAckTimeout(n, st, retry);
         if (retry.owner === 'local') sendHost({ t: 'resize', s: n, epoch, owner: 'local' });
         else sendHost({ t: 'resize', s: n, cols: retry.cols, rows: retry.rows, epoch, owner: retry.owner, label: retry.label });
       } else if (m.ok === false) {
@@ -4102,6 +4137,7 @@ wssHost.on('connection', (ws, req) => {
           const candidate = new Map(pins);
           candidate.delete(n);
           commitBestEffortPinCleanup(candidate, 'grid request refused');
+          st.gridFail = { text: 'The PC refused the grid - it was not taken', at: Date.now() };
         }
         recompute(n);
       }
@@ -5237,6 +5273,13 @@ function recompute(name) {
     // pin record (muxd publishes a label, not a device id), while the geometry above is always the
     // committed one from muxd - a request that has not been acked paints nothing.
     let gridOwner = 'local', gridEpoch = 0, gridOwnerLabel = '';
+    if (!grid && pinned && hostedNow) {
+      // A hosted session muxd resizes directly (no tee) has no committed-grid record, so the relay's own
+      // pin is the only ownership fact there is. Without it the pinning device never saw 'mine' and its
+      // take spinner could not resolve (HAR-48).
+      gridOwner = mine ? 'mine' : 'other';
+      gridOwnerLabel = pinLabel;
+    }
     if (grid) {
       gridEpoch = grid.gridEpoch | 0;
       if (grid.gridOwner === 'pin') {
@@ -5246,7 +5289,8 @@ function recompute(name) {
         gridOwnerLabel = grid.gridOwnerLabel || (rec && rec.label) || '';
       }
     }
-    sendViewer(name, st, c, 'd' + JSON.stringify({ cols, rows, mode, local: !!sz.hostedSize, tabOwned, attachedLocal, pinLabel, mine, modeLabel, me: c.id, clients, gridOwner, gridEpoch, gridOwnerLabel }));
+    const gridFail = st.gridFail && Date.now() - st.gridFail.at < 15000 ? st.gridFail.text : undefined;
+    sendViewer(name, st, c, 'd' + JSON.stringify({ cols, rows, mode, local: !!sz.hostedSize, tabOwned, attachedLocal, pinLabel, mine, modeLabel, me: c.id, clients, gridOwner, gridEpoch, gridOwnerLabel, ...(gridFail ? { gridFail } : {}) }));
   }
 }
 // A teed tab's grid is not the relay's to paint: a pin is a REQUEST to muxd, which asks the tee and
@@ -5266,10 +5310,41 @@ function requestTabGrid(name, st, client, on) {
   // marker that gates this session's viewport re-pins until a commit that is never coming. The record is
   // also dropped at every host boundary (see the reconnect hello), which is the same rule for a request
   // that was sent and then stranded by the link.
-  if (!sendHost(frame)) return true;
+  if (!sendHost(frame)) {
+    // Nothing went out, so nothing will ever ack: say so now instead of leaving the take spinning.
+    // The pin record is KEPT (take-host-down contract): the device is still pinned, so its re-pin works
+    // when the link returns.
+    if (on) failGridTake(name, st, 'The PC link is down - the grid was not taken', false);
+    return true;
+  }
+  st.gridFail = null;
   st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false,
     ...(MUX_INSTRUMENT ? { instrSentAt: performance.now() } : {}) };
+  // Bounded wait: a tee that predates the handover (or a lost frame) never acks. The request must fail
+  // visibly rather than leave the page on "taking the grid" (HAR-48).
+  armGridAckTimeout(name, st, st.gridReq);
   return true;
+}
+const GRID_ACK_MS = Math.max(50, Number(process.env.MUX_GRID_ACK_MS) || 6000);
+// Armed for the first request AND the one permitted retry, so no request can leave a take spinning.
+function armGridAckTimeout(name, st, sent) {
+  const timer = setTimeout(() => {
+    if (st.gridReq !== sent) return;
+    st.gridReq = null;
+    if (sent.owner !== 'local') failGridTake(name, st, 'The PC did not confirm the grid - it was not taken');
+    else recompute(name);
+  }, GRID_ACK_MS);
+  if (timer.unref) timer.unref();
+}
+// A take that cannot complete: drop the pin the tee never applied and tell every viewer why.
+function failGridTake(name, st, text, dropPin = true) {
+  if (dropPin) {
+    const candidate = new Map(pins);
+    candidate.delete(name);
+    commitBestEffortPinCleanup(candidate, 'grid request unacked');
+  }
+  st.gridFail = { text, at: Date.now() };
+  recompute(name);
 }
 function pinToDevice(name, client, on) {
   const candidate = new Map(pins);
@@ -5294,6 +5369,10 @@ function pinToDevice(name, client, on) {
       // The committed geometry comes back through the session list; nothing repaints on the request.
       requestTabGrid(name, st, client, on);
     } else {
+      // An explicit take is its own request to muxd even when the relay already believes that size is
+      // current: st.cur is a belief, and the pin must not depend on it (HAR-48).
+      if (on) st.cur = null;
+      st.gridFail = null;
       st.unpinnedLocalSize = !on && previous
         ? { cols: previous.cols | 0, rows: previous.rows | 0, until: Date.now() + PIN_HOST_SYNC_GRACE_MS }
         : null;
