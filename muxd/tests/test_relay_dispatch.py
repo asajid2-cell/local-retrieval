@@ -358,6 +358,36 @@ class RelayDispatcherTests(unittest.TestCase):
         self.assertEqual(11, len([r for r in ran if r[0] == "stuck"]), "accepted frames are never dropped")
         self.assertNotIn(("stuck", 99), ran)
 
+    def test_instr_correlation_rides_the_input_lane_and_cannot_leak_across_sessions(self):
+        """HAR-40: the relay sends `{t:'instr', s:<name>, rid}` so it shares the session's lane with
+        that session's input (strict order), and a slow correlation frame for one session never holds
+        another session's input. Keying it by name is what keeps two concurrent sessions from stealing
+        each other's rid."""
+        self.assertEqual(("s:alpha",), lanes_of(frame("instr", "alpha", rid="r1")))
+
+        async def scenario():
+            seen = []
+
+            async def handler(raw):
+                m = json.loads(raw)
+                if m["t"] == "instr":
+                    await asyncio.sleep(0.05)          # a slow correlation frame
+                seen.append((m["t"], m["s"], m.get("rid")))
+
+            d = muxd.RelayDispatcher(handler, lanes_of)
+            d.submit(frame("instr", "a", rid="ra"))
+            d.submit(frame("i", "a", rid="ra"))
+            d.submit(frame("i", "b", rid="rb"))
+            await d.close(grace=5)
+            return seen
+
+        seen = self.run_async(scenario())
+        self.assertIn(("instr", "a", "ra"), seen)
+        self.assertLess(seen.index(("instr", "a", "ra")), seen.index(("i", "a", "ra")),
+                        "the rid frame must run before that session's input")
+        self.assertLess(seen.index(("i", "b", "rb")), seen.index(("i", "a", "ra")),
+                        "session b must not wait on session a's correlation frame")
+
     def test_byte_bound_applies_to_a_lane(self):
         async def scenario():
             gate = asyncio.Event()

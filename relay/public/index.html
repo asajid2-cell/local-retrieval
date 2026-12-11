@@ -3167,9 +3167,19 @@ function muxInstrPaint(){
   const ring=window.__muxInstr||(window.__muxInstr=[]); ring.push(entry); if(ring.length>200) ring.shift();
   console.log('INSTR', entry);
 }
+function muxInstrPending(){
+  const rid='i'+Math.random().toString(36).slice(2,12);
+  _muxInstrPending={path:'input', rid, sendAt:performance.now()};
+  return rid;
+}
 const send = (t,d) => {
   let r;
-  if (ws && ws.readyState===1) { if(_muxInstrOn && t==='i') _muxInstrPending={path:'input',sendAt:performance.now()}; ws.send(t+d); r='sent'; }
+  if (ws && ws.readyState===1) {
+    // The rid travels out of band so the input bytes are never altered and the signed path is untouched.
+    // An uninstrumented relay consumes and drops this frame; an uninstrumented page never sends it.
+    if(_muxInstrOn && t==='i'){ try{ ws.send('x'+muxInstrPending()); }catch(e){} }
+    ws.send(t+d); r='sent';
+  }
   else if (t==='i' && inputQueue) r=inputQueue.capture(d, { kind:'input', scope:current });
   else r='dropped';
   if (inputSendProbe.sink) inputSendProbe.sink.push(r);

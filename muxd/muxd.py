@@ -5633,6 +5633,8 @@ async def main():
 
     async def execute_input_intent(first, session, data, scope="local", principal=None):
         received_at = time.perf_counter() if MUX_INSTRUMENT else 0
+        instrument_rid = (str(first.get("rid") or (first.get("auth") or {}).get("intentId") or "")
+                          if MUX_INSTRUMENT else "")
         # A verified principal replaces the caller-declared scope outright. `scope="relay"` said
         # "the relay asked for this", which is not an identity; `principal:<id>` names who
         # authorized it, so two principals can never collide on one intent id.
@@ -5657,9 +5659,8 @@ async def main():
             if MUX_INSTRUMENT:
                 confirmed_at = time.perf_counter()
                 # muxd durations share this monotonic clock; relay/client absolute times are other clocks.
-                instr({"path": "input", "rid": str(first.get("rid") or (first.get("auth") or {}).get("intentId") or ""),
-                       "muxdReceivedMs": received_at * 1000, "ptyConfirmedMs": confirmed_at * 1000,
-                       "muxdWriteMs": (confirmed_at - received_at) * 1000, "ok": bool(ok)})
+                instr({"path": "input", "rid": instrument_rid,
+                       "muxdDispatchToPtyWriteMs": (confirmed_at - received_at) * 1000, "ok": bool(ok)})
             return {"t": "input-ok", "s": session.name} if ok else {"t": "err", "m": detail}
 
         return await execute_durable_input_intent(
@@ -5674,6 +5675,9 @@ async def main():
     @state_mutation
     async def execute_durable_input_intent(first, session, data, scope, request_id, principal=None):
         key = intent_key(scope, "input", request_id)
+        received_at = time.perf_counter() if MUX_INSTRUMENT else 0
+        instrument_rid = (str(first.get("rid") or (first.get("auth") or {}).get("intentId") or "")
+                          if MUX_INSTRUMENT else "")
         # For a signed intent the replay identity is the authorized tuple
         # (principalId, keyId, sessionUuid, intentId, bodySha256) — not the frame shape. A
         # reconnect re-signs with a fresh issuedAtMs, and that is the same operation; different
@@ -5713,6 +5717,10 @@ async def main():
                 ok, detail = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: session.write_confirmed(data)
                 )
+            if MUX_INSTRUMENT:
+                confirmed_at = time.perf_counter()
+                instr({"path": "input", "rid": instrument_rid,
+                       "muxdDispatchToPtyWriteMs": (confirmed_at - received_at) * 1000, "ok": bool(ok)})
             result = {"t": "input-ok", "s": session.name} if ok else {"t": "err", "m": detail}
             terminal = {
                 **record,
@@ -6926,6 +6934,11 @@ async def main():
                     if cand != RELAYS[0]:
                         tasks.append(asyncio.create_task(lan_return()))
                     try:
+                        # Correlation id for the NEXT input on each session, carried by the relay in its
+                        # own small frame. Keyed by session so two lanes can never steal each other's rid;
+                        # the relay stamps `s` so this frame lands on the same lane as its input.
+                        pending_instr = {}
+
                         async def handle_relay_frame(raw):
                             try:
                                 # One bad command must cost that command and nothing else. This link is
@@ -6948,7 +6961,8 @@ async def main():
                                         # a binary frame here is treated exactly as a JSON `i` whose body is
                                         # the raw payload and whose proof it does not carry -- authorize_relay_input
                                         # decides, and in enforce mode it refuses.
-                                        bm = {"t": "i", "s": bname, "d": base64.b64encode(bpayload).decode()}
+                                        bm = {"t": "i", "s": bname, "d": base64.b64encode(bpayload).decode(),
+                                              "rid": pending_instr.pop(bname, "")}
                                         bsession = sessions.get(bname)
                                         if bsession is None:
                                             return
@@ -6973,6 +6987,11 @@ async def main():
                                 except Exception: return
                                 t = m.get("t")
                                 name = strict_mux_name(m.get("s", ""))
+                                if t == "instr":
+                                    # Correlation only; applied to the very next input on this session.
+                                    if MUX_INSTRUMENT:
+                                        pending_instr[name] = str(m.get("rid") or "")
+                                    return
                                 if t == "create":
                                     violation = remote_create_violation(m)
                                     if violation:
@@ -7111,6 +7130,9 @@ async def main():
                                 elif t == "i" and name in sessions:
                                     # A refusal returns before any write, so a frame without an
                                     # accepted proof performs zero PTY writes.
+                                    rid_pending = pending_instr.pop(name, "")
+                                    if not m.get("rid") and rid_pending:
+                                        m["rid"] = rid_pending
                                     input_session = sessions[name]
                                     # Remote input is proof the owning device is still there: refresh the
                                     # pin TTL so an idle hands-on viewer does not lose the grid.

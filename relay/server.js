@@ -510,8 +510,12 @@ function sendHost(obj) { if (hostUp()) { try { hostWs.send(JSON.stringify(obj));
 // this session has a slot, the bytes go as one binary frame with no base64 in either direction. A session
 // with no slot (created since the last hello) falls back to the JSON frame, which is also the only format
 // an old muxd understands — so the capability gate and the slot check are the whole compatibility story.
-function sendHostInput(name, channelId, body) {
+function sendHostInput(name, channelId, body, rid = '') {
   if (!hostUp()) return false;
+  // The correlation id rides its own small frame so the input bytes are never touched and BOTH host
+  // lanes can carry it (the binary frame has no rid field). An uninstrumented muxd ignores an unknown
+  // frame type; an instrumented one applies it to the very next input.
+  if (rid && !sendHost({ t: 'instr', s: name, rid })) return false;
   const index = hostBinarySlots ? hostBinarySlots.names.get(name) : undefined;
   if (index !== undefined) {
     const frame = encodeHostBinary('i', index, body);
@@ -4896,8 +4900,7 @@ function sendViewer(name, st, client, data, replayBurst = false) {
   if (MUX_INSTRUMENT && client.instrInput) {
     const now = performance.now(), sample = client.instrInput;
     client.instrInput = null;
-    instr({ path: 'input-echo', relayForwardedMs: sample.forwardedAt, relayFirstEchoMs: now,
-      relaySendToFirstEchoMs: now - sample.forwardedAt });
+    instr({ path: 'input-echo', rid: sample.rid, relayDispatchToFirstOutputMs: now - sample.forwardedAt });
   }
   if (MUX_INSTRUMENT && client.instrAttach) {
     const now = performance.now(), sample = client.instrAttach;
@@ -5623,20 +5626,28 @@ wss.on('connection', async (ws, req) => {
     }
     ws.on('message', m => {
       const s = m.toString();
+      if (s[0] === 'x') {
+        // Instrument correlation only: consumed here, never forwarded, so the input data plane is untouched.
+        // Harmless when this relay is not instrumented; it simply drops the frame.
+        if (MUX_INSTRUMENT) client.pendingInstrRid = s.slice(1);
+        return;
+      }
       if (s[0] === 'i') {
         const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
-        // Plain legacy input has no request id on its established wire shape. Signed input below
-        // carries auth.intentId and is the end-to-end keyed path; do not mutate this frame to invent one.
+        const rid = MUX_INSTRUMENT ? String(client.pendingInstrRid || '') : '';
+        if (MUX_INSTRUMENT) client.pendingInstrRid = null;
+        // The origin key must stay `name + ':'`: a plain-input refusal carries no intentId, so the
+        // reply router looks up exactly that key. The rid is measurement-only and must not key it.
         rememberHostInputOrigin(name + ':', client.id);
-        if (!sendHostInput(name, client.id, Buffer.from(s.slice(1), 'utf8'))) {
+        if (!sendHostInput(name, client.id, Buffer.from(s.slice(1), 'utf8'), rid)) {
           try { ws.close(1013, 'PC mux host offline'); } catch {}
           return;
         }
         if (MUX_INSTRUMENT) {
           const forwardedAt = performance.now();
           // Same relay clock. A plain deployed `i` has no join key, so transport stays byte-identical.
-          client.instrInput = { receivedAt, forwardedAt };
-          instr({ path: 'input', relayReceivedMs: receivedAt, relayForwardedMs: forwardedAt, relayForwardMs: forwardedAt - receivedAt });
+          client.instrInput = { rid, receivedAt, forwardedAt };
+          instr({ path: 'input', rid, relayReceiveToDispatchMs: forwardedAt - receivedAt });
         }
         client.lastActive = Date.now(); return;
       }
@@ -5663,8 +5674,8 @@ wss.on('connection', async (ws, req) => {
         if (!sendHost(out)) { try { ws.close(1013, 'PC mux host offline'); } catch {} return; }
         if (MUX_INSTRUMENT && out.t === 'i') {
           const forwardedAt = performance.now();
-          // These relay timestamps share one monotonic clock; client and muxd absolute timestamps do not.
-          instr({ path: 'input', rid: instrumentRid, relayReceivedMs: receivedAt, relayForwardedMs: forwardedAt, relayForwardMs: forwardedAt - receivedAt });
+          // Per-process monotonic duration only; never subtract another host's clock.
+          instr({ path: 'input', rid: instrumentRid, relayReceiveToDispatchMs: forwardedAt - receivedAt });
         }
         client.lastActive = Date.now(); return;
       }
