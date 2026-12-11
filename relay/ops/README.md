@@ -1,5 +1,7 @@
 # Multiplex production operations
 
+Vocabulary (mux = PC side, multiplex = web side) and the PC/web boundary contract: [docs/vocabulary.md](../../docs/vocabulary.md).
+
 Production code lives in immutable directories under `/opt/multiplex-releases`. The
 `/opt/multiplex-app` symlink selects one release. Durable state stays outside the
 release under `/var/lib/multiplex`, owned by `svc-multiplex`.
