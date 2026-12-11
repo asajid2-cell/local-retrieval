@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execSync, execFile } = require('child_process');
-const { durableJsonLoad, durableJsonWrite, durableWrite, fsyncDirectory, recoveryWriteFailureReport } = require('./durable-state');
+const { durableJsonLoad, durableJsonWrite, durableJsonWriteAsync, durableWrite, fsyncDirectory, recoveryWriteFailureReport } = require('./durable-state');
 const { createHealthAlerts, startHealthAlerts, degradedReasons } = require("./health-alerts");
 const { createNotifier, createJournalNotifier } = require("./notify");
 const { createRetention, pruneTranscripts: pruneTranscriptRetention } = require('./retention');
@@ -77,6 +77,21 @@ let persistenceFailure = '';
 let persistenceBlocked = '';
 function requirePersistenceWritable() {
   if (persistenceBlocked) throw new Error('persistence is blocked pending operator recovery: ' + persistenceBlocked);
+}
+// Async state writes to the SAME file must not overlap: each one reads the current file for the .bak,
+// then renames and reads back, so two concurrent requests could interleave the backup, the rename and
+// the in-memory `_projects` update. Chain them per path; a failed write does not break the chain.
+const jsonStateWriteChains = new Map();
+function serializeJsonStateWrite(file, run) {
+  const previous = jsonStateWriteChains.get(file) || Promise.resolve();
+  const next = previous.then(run);
+  jsonStateWriteChains.set(file, next.then(() => {}, () => {}));
+  return next;
+}
+async function writeJsonStateAsync(file, value) {
+  requirePersistenceWritable();
+  await serializeJsonStateWrite(file, () => durableJsonWriteAsync(file, value));
+  persistenceFailure = "";
 }
 function writeJsonState(file, value) {
   requirePersistenceWritable();
@@ -2105,7 +2120,7 @@ function normalizedAllChatsForCurrentRunning() {
     running: chatIds(chat).some(id => runningIds.has(id.toLowerCase())),
   }));
 }
-app.post('/api/projects', (req, res) => {
+app.post('/api/projects', async (req, res) => {
   const b = req.body || {};
   if (Number(b.schemaVersion) !== PROJECTION_SCHEMA_VERSION)
     return res.status(409).json({ error: 'projection schema mismatch', expected: PROJECTION_SCHEMA_VERSION });
@@ -2129,7 +2144,7 @@ app.post('/api/projects', (req, res) => {
     return res.json({ ok: true, syncedAt: candidate.syncedAt, persisted: false });
   }
   try {
-    writeJsonState(PROJECTS_FILE, candidate);
+    await writeJsonStateAsync(PROJECTS_FILE, candidate);
   } catch (error) {
     if (error.committed) _projects = candidate;
     return failPersistence(res, error);
@@ -2279,7 +2294,7 @@ app.get('/api/archive-index', async (req, res) => {
 // LIGHT partial update: the always-on headless server keeps the running list + `live` fresh when the
 // heavy desktop app is closed, WITHOUT clobbering the collections projection the app last pushed. Loopback
 // only (the server reaches in over its own SSH, same as the app's /api/projects push).
-app.post('/api/running', (req, res) => {
+app.post('/api/running', async (req, res) => {
   if (!isTrustedLocal(req)) return res.status(403).json({ error: 'forbidden' });
   const b = req.body || {};
   if (Number(b.schemaVersion) !== PROJECTION_SCHEMA_VERSION)
@@ -2309,7 +2324,7 @@ app.post('/api/running', (req, res) => {
     return res.json({ ok: true, runningSyncedAt: candidate.runningSyncedAt, persisted: false });
   }
   try {
-    writeJsonState(PROJECTS_FILE, candidate);
+    await writeJsonStateAsync(PROJECTS_FILE, candidate);
   } catch (error) {
     if (error.committed) _projects = candidate;
     return failPersistence(res, error);

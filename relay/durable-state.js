@@ -84,6 +84,125 @@ function commitBytes(file, bytes, options = {}) {
   }
 }
 
+
+async function fsyncDirectoryAsync(directory) {
+  if (process.platform === 'win32') return;
+  const handle = await fs.promises.open(directory, fs.constants.O_RDONLY);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function commitBytesAsync(file, bytes, options = {}) {
+  const directory = path.dirname(file);
+  await fs.promises.mkdir(directory, { recursive: true });
+  const tmp = `${file}.${process.pid}.${++tempSequence}.${Date.now()}.tmp`;
+  let handle = null;
+  let replaced = false;
+  try {
+    checkpoint(options, 'beforeWrite', file);
+    handle = await fs.promises.open(tmp, 'wx', 0o600);
+    await handle.writeFile(bytes);
+    checkpoint(options, 'beforeFileFsync', file);
+    await handle.sync();
+    await handle.close(); handle = null;
+    checkpoint(options, 'beforeReplace', file);
+    await fs.promises.rename(tmp, file); replaced = true;
+    checkpoint(options, 'beforeDirectoryFsync', file);
+    await fsyncDirectoryAsync(directory);
+    checkpoint(options, 'beforeReadback', file);
+    const committed = await fs.promises.readFile(file);
+    if (!committed.equals(bytes)) throw new Error(`committed state did not read back identically: ${file}`);
+  } catch (error) {
+    // Same classification contract as the sync path: callers (and recordPersistenceFailure) must be
+    // able to tell "not committed" from "committed", from "mismatched", from "unknown".
+    error.target = file;
+    error.replaced = replaced;
+    error.committed = false;
+    error.mismatch = false;
+    error.unknown = false;
+    if (replaced) {
+      try {
+        const actual = await fs.promises.readFile(file);
+        error.committed = actual.equals(bytes);
+        error.mismatch = !error.committed;
+      } catch (verificationError) {
+        error.unknown = true;
+        error.verificationError = verificationError;
+      }
+    }
+    throw error;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+async function compareBytesAsync(file, expected) {
+  try {
+    return (await fs.promises.readFile(file)).equals(expected) ? 'match' : 'mismatch';
+  } catch {
+    return 'unknown';
+  }
+}
+
+// The async twin of durableWrite: same retry, verification and .bak recovery, without blocking the loop.
+async function durableWriteAsync(file, data, options = {}) {
+  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  const backup = file + '.bak';
+  if (fs.existsSync(file)) {
+    try {
+      await commitBytesAsync(backup, await fs.promises.readFile(file), options.backup || {});
+    } catch (error) {
+      error.primaryCommitted = false;
+      error.committed = false;
+      throw error;
+    }
+  }
+  try {
+    await commitBytesAsync(file, bytes, options);
+  } catch (error) {
+    if (error.committed) {
+      try {
+        await commitBytesAsync(file, bytes, options.retry || {});
+        return;
+      } catch (retryError) {
+        retryError.firstError = error;
+        const comparison = await compareBytesAsync(file, bytes);
+        retryError.committed = comparison === 'match';
+        retryError.mismatch = comparison === 'mismatch';
+        retryError.unknown = comparison === 'unknown';
+        error = retryError;
+      }
+    }
+    if (error.unknown) {
+      try {
+        const actual = await fs.promises.readFile(file);
+        if (actual.equals(bytes)) {
+          await commitBytesAsync(file, bytes);
+          return;
+        }
+        error.unknown = false;
+        error.mismatch = true;
+      } catch (verificationError) {
+        error.verificationError = verificationError;
+      }
+    }
+    if (error.replaced && error.mismatch && fs.existsSync(backup)) {
+      try {
+        await commitBytesAsync(file, await fs.promises.readFile(backup));
+        error.recovered = true;
+        error.committed = false;
+      } catch (recoveryError) {
+        error.recoveryError = recoveryError;
+      }
+    }
+    throw error;
+  }
+}
+
+async function durableJsonWriteAsync(file, value, options = {}) {
+  await durableWriteAsync(file, Buffer.from(JSON.stringify(value), 'utf8'), options);
+}
+
 function compareBytes(file, expected) {
   try {
     return fs.readFileSync(file).equals(expected) ? 'match' : 'mismatch';
@@ -239,6 +358,7 @@ function durableJsonLoad(file, fallback, validate = null) {
 module.exports = {
   durableJsonLoad,
   durableJsonWrite,
+  durableJsonWriteAsync,
   durableWrite,
   fsyncDirectory,
   recoveryWriteFailureReport,

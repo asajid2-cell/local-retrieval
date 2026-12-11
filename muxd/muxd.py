@@ -64,6 +64,58 @@ def instr(record):
         print("INSTR " + json.dumps(record, separators=(",", ":")), flush=True)
 
 
+class OwnerManifestDebouncer:
+    """Keep owner-manifest durable writes OFF the read loop.
+
+    schedule() only records the latest source and makes sure a drain task exists; it never awaits
+    disk. The drain task coalesces a burst into one save per interval. flush() waits for the task to
+    exit, so the final write always lands on disconnect (including a raised exit); a save scheduled
+    while one is in flight is picked up by the next loop, never dropped. A failed background save is
+    logged and the loop continues.
+    """
+
+    def __init__(self, save, interval=0.1, logger=None):
+        self._save = save
+        self._interval = interval
+        self._logger = logger or log
+        self._pending = None
+        self._has_pending = False
+        self._task = None
+        self._lock = asyncio.Lock()
+
+    async def schedule(self, source=None):
+        async with self._lock:
+            self._pending = source
+            self._has_pending = True
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        while True:
+            await asyncio.sleep(self._interval)
+            async with self._lock:
+                if not self._has_pending:
+                    self._task = None
+                    return
+                pending = self._pending
+                self._has_pending = False
+            try:
+                await self._save(pending)
+            except Exception as error:
+                self._logger(f"[manifest] background save failed: {error!r}")
+
+    async def flush(self):
+        while True:
+            async with self._lock:
+                task = self._task
+            if task is None:
+                return
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                return
+
+
 
 def deployment_fenced():
     return os.path.exists(DEPLOY_FENCE)
@@ -5360,6 +5412,8 @@ async def main():
             intent_records.clear()
             intent_records.update(payload["intents"])
 
+    owner_manifest = OwnerManifestDebouncer(manifest_save_async)
+
     def launch_lock(name):
         lock = launch_locks.get(name)
         if lock is None:
@@ -6659,9 +6713,13 @@ async def main():
                         await ws.send(json.dumps({"t": "err", "m": detail})); return
                     await ws.send(json.dumps({"t": "killed", "s": name})); return
                 if first.get("t") == "owner":
-                    await serve_owner_connection(
-                        ws, first, sessions, outq, manifest_save_async, coordinate_owner_registration
-                    )
+                    try:
+                        await serve_owner_connection(
+                            ws, first, sessions, outq, owner_manifest.schedule, coordinate_owner_registration
+                        )
+                    finally:
+                        # Flush on every exit, including a raised one: pending manifest state must land.
+                        await owner_manifest.flush()
                     return
                 if first.get("t") == "bind":
                     s, detail = await bind_session_identity(first)
