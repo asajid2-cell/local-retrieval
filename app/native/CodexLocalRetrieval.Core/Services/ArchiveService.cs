@@ -6157,7 +6157,8 @@ public sealed partial class ArchiveService
         string? cwd = null,
         string? exeOverride = null,
         string? extraArgsOverride = null,
-        string? launchModeOverride = null)
+        string? launchModeOverride = null,
+        string? gatewayCliScriptOverride = null)
     {
         var launch = BuildStartLaunch(
             tool,
@@ -6166,7 +6167,8 @@ public sealed partial class ArchiveService
                 : cwd,
             exeOverride,
             extraArgsOverride,
-            launchModeOverride);
+            launchModeOverride,
+            gatewayCliScriptOverride);
         if (string.IsNullOrWhiteSpace(launch.Exe)) return "";
         return BuildMultiplexCommand(launch);
     }
@@ -6336,7 +6338,8 @@ public sealed partial class ArchiveService
         out string detail,
         Func<ArchiveSession, string>? multiplexCommandFactory = null,
         string? launchMode = null,
-        Func<string, string, string>? multiplexStartCommandFactory = null)
+        Func<string, string, string>? multiplexStartCommandFactory = null,
+        string? gatewayCliScriptOverride = null)
     {
         launch = null;
         var requestedId = (sessionId ?? "").Trim();
@@ -6349,8 +6352,21 @@ public sealed partial class ArchiveService
                 detail = "remote mux start refused: tool must be claude or codex";
                 return false;
             }
+            // A blank claude start with no stated launch mode goes through the trusted Gateway launcher
+            // (cc.cmd), which supplies the model and credentials; the bare native claude would inherit
+            // ~/.claude/settings.json (an unrecognized model) and no login (HAR-46). An explicit mode,
+            // including "native", stays authoritative; a missing launcher falls back to native.
+            if (string.IsNullOrWhiteSpace(launchMode)
+                && requestedTool == "claude"
+                && File.Exists(string.IsNullOrWhiteSpace(gatewayCliScriptOverride)
+                    ? ResolveGatewayCliScript()
+                    : gatewayCliScriptOverride!))
+                requestedLaunchMode = GatewayLaunchMode;
             var startCommand = multiplexStartCommandFactory is null
-                ? BuildMultiplexStartCommand(requestedTool, launchModeOverride: requestedLaunchMode)
+                ? BuildMultiplexStartCommand(
+                    requestedTool,
+                    launchModeOverride: requestedLaunchMode,
+                    gatewayCliScriptOverride: gatewayCliScriptOverride)
                 : multiplexStartCommandFactory(requestedTool, requestedLaunchMode);
             if (string.IsNullOrWhiteSpace(startCommand))
             {
