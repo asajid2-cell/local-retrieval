@@ -1,0 +1,19 @@
+{
+  "note": "A gateway/agent screen with NO composer sandwich: welcome panel at the top, one real assistant message, then the persistent bottom band (bare prompt + status footer + permissions footer). Measured shapes from a live gateway session (HAR-39): 348 segments, 74 of the cd/session footer, 74 of the bypass-permissions footer.",
+  "rows": [
+    "╭──────────────────────────────────────────────╮",
+    "│ ✻ Welcome to the Gateway coding assistant!   │",
+    "│                                              │",
+    "│   /help for help, /status for your setup     │",
+    "│   cwd: C:/Users/Ahmed/mux-track               │",
+    "╰──────────────────────────────────────────────╯",
+    "",
+    "⏺ The build is green and the branch is pushed.",
+    "",
+    "  Three files changed; nothing else moved.",
+    "",
+    ">",
+    "cd: C:/Users/Ahmed/mux-track · session: 8ae9cab7 ◌ Led ✎ Rename",
+    "⏵⏵ bypass permissions on (shift+tab to cycle)                    Weekly usage 41%"
+  ]
+}
