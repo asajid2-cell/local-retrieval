@@ -424,6 +424,29 @@
     return best;
   }
 
+  // THE TERMINAL'S OWN FURNITURE. Rows the app paints for itself and repaints on every frame are not
+  // conversation, and the feed used to record one "message" per distinct repaint (HAR-39: 348 segments on a
+  // gateway session, 74 of them the cd/session status line and 74 the permissions footer):
+  //   - the status footer      "cd: <dir> · session: <id> ◌ Led ✎ Rename"
+  //   - the permissions footer "⏵⏵ bypass permissions on (shift+tab to cycle) ... Weekly usage 41%"
+  //                            (two glyphs; the single ⏵ is still the user's prompt lead)
+  //   - an empty prompt line   ">", "❯", "›" with nothing typed after it
+  //   - a rounded-corner panel "╭──╮ ... ╰──╯" (the welcome box); square-corner ┌ └ tables stay content
+  // These are matched by SHAPE, never by position, so a real message that happens to sit low on the screen
+  // survives and a footer that scrolled up is still recognised.
+  var FURNITURE = [
+    /^\s*cd:\s.*·\s*session:\s/,
+    /^\s*(?:⏵⏵|⏸⏸?)\s/,
+    /^\s*[>❯›⏵]\s*$/,
+  ];
+  function isFurniture(text) {
+    var t = String(text || '');
+    for (var i = 0; i < FURNITURE.length; i++) if (FURNITURE[i].test(t)) return true;
+    return false;
+  }
+  var PANEL_OPEN = /^\s*╭/;
+  var PANEL_CLOSE = /^\s*╰/;
+
   function segmentRows(rows) {
     var joined = [];
     for (var i = 0; i < rows.length; i++) {
@@ -437,9 +460,20 @@
     }
     var out = [];
     var cur = null;
+    var inPanel = false;
     for (var j = 0; j < joined.length; j++) {
       var item = joined[j];
       var text = item.text;
+      if (inPanel) {
+        if (PANEL_CLOSE.test(text)) inPanel = false;
+        continue;
+      }
+      if (PANEL_OPEN.test(text)) {
+        if (cur) { out.push(cur); cur = null; }
+        inPanel = !PANEL_CLOSE.test(text);
+        continue;
+      }
+      if (isFurniture(text)) { if (cur) { out.push(cur); cur = null; } continue; }
       var c = classify(text, item);
       if (c.kind === 'rule') { if (cur) { out.push(cur); cur = null; } continue; }
       // A footer widget is never body: it would otherwise extend whichever message it lands under.
