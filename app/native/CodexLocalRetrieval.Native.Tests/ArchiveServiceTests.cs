@@ -1366,6 +1366,78 @@ public sealed class ArchiveServiceTests
         }
     }
 
+    // A transcript cwd is not app-controlled. A malformed one (invalid path character) must be rejected
+    // and resolution must still fall through to the recorded workspace, never throw out of the resume path.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_MalformedTranscriptCwdFallsBackToWorkspace()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-badcwd-" + Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(workspace);
+        // The transcript is filed under a folder encoding the WORKSPACE, so the fallback resolves to it.
+        var folder = EncodeClaudeProjectFolderForTest(workspace);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-badcwd-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // A NUL embedded in the recorded cwd is unusable as a path; it must be skipped, not thrown on.
+        File.WriteAllLines(source, new[]
+        {
+            "{\"cwd\":" + JsonSerializer.Serialize(workspace + "\0invalid") + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(workspace, launch.WorkingDirectory,
+                "a malformed transcript cwd must fall back to the recorded workspace, not throw or abort");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // An oversized leading record must be discarded in bounded chunks (BoundedTextLineReader), not
+    // allocated whole, and the scan must continue to a valid cwd on a later line.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_SkipsOversizedTranscriptRecordThenFindsOrigin()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-oversize-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(origin);
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-oversize-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // > 512000 chars (MaxLineChars) on line 1, then the real cwd on line 2.
+        File.WriteAllLines(source, new[]
+        {
+            new string('x', 600_000),
+            "{\"cwd\":" + JsonSerializer.Serialize(origin) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(origin, launch.WorkingDirectory,
+                "an oversized leading record must be skipped and the origin found on a later line");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     // Gateway resume: `cmd.exe /c "C:\Users\<user>\.local\bin\cc.cmd" --resume <id>`.
     [TestMethod]
     public void BuildResumeLaunch_GatewayClaude_InvokesCcWrapperAndIgnoresNativeArgs()

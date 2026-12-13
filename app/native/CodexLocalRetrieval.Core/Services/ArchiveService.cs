@@ -6942,10 +6942,20 @@ public sealed partial class ArchiveService
             var dir = string.IsNullOrWhiteSpace(start) ? null : start;
             for (var guard = 0; guard < 64 && !string.IsNullOrWhiteSpace(dir); guard++)
             {
-                if (string.Equals(EncodeClaudeProjectFolder(dir!), projectFolder, StringComparison.OrdinalIgnoreCase)
-                    && Directory.Exists(dir!))
-                    return dir!;
-                dir = Path.GetDirectoryName(dir!.TrimEnd('\\', '/'));
+                try
+                {
+                    if (string.Equals(EncodeClaudeProjectFolder(dir!), projectFolder, StringComparison.OrdinalIgnoreCase)
+                        && Directory.Exists(dir!))
+                        return dir!;
+                    dir = Path.GetDirectoryName(dir!.TrimEnd('\\', '/'));
+                }
+                catch (Exception)
+                {
+                    // A malformed candidate (e.g. a transcript cwd with invalid path characters) must not
+                    // abort resolution: skip this start and let the next candidate (Workspace, fallback)
+                    // still be tried. These candidates used to be app-controlled; the transcript cwd is not.
+                    break;
+                }
             }
         }
         return fallback;
@@ -6956,18 +6966,26 @@ public sealed partial class ArchiveService
     // object that carries one. This is the origin the harness recorded; the live tool cwd can drift to
     // a subdir (or a worktree) afterwards, which is why the caller climbs from here rather than trusting
     // any single recorded cwd verbatim. Best-effort: any read/parse failure returns null.
+    //
+    // Reads through BoundedTextLineReader so a single oversized record is discarded in bounded chunks
+    // instead of being fully allocated by StreamReader.ReadLine(); the line budget is a hard I/O bound,
+    // not just a post-allocation length test. Only an absolute, NUL-free cwd is accepted, so a malformed
+    // transcript value can never become a candidate the traversal would have to survive.
     private static string? TranscriptOriginCwd(string sourcePath)
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath)) return null;
         try
         {
             using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            using var text = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var reader = new BoundedTextLineReader(text, MaxLineChars, discardOversizedLine: true);
             for (var scanned = 0; scanned < 32; scanned++)
             {
-                var line = reader.ReadLine();
+                string? line;
+                try { line = reader.ReadLine(); }
+                catch (InvalidDataException) { continue; }   // oversized record discarded; keep scanning
                 if (line is null) break;
-                if (line.Length == 0 || line.Length > MaxLineChars) continue;
+                if (line.Length == 0) continue;
                 try
                 {
                     using var doc = JsonDocument.Parse(line);
@@ -6976,7 +6994,8 @@ public sealed partial class ArchiveService
                         && cwdElement.ValueKind == JsonValueKind.String)
                     {
                         var cwd = cwdElement.GetString();
-                        if (!string.IsNullOrWhiteSpace(cwd)) return cwd;
+                        if (!string.IsNullOrWhiteSpace(cwd) && cwd.IndexOf('\0') < 0 && Path.IsPathRooted(cwd))
+                            return cwd;
                     }
                 }
                 catch (JsonException) { }
