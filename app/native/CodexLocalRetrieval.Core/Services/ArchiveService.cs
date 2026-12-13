@@ -6926,26 +6926,102 @@ public sealed partial class ArchiveService
     // only finds the session when run from THAT directory. The cwd recorded inside the transcript can
     // be a SUBDIR of the launch dir (e.g. launched in …\301, cwd later moved to …\301\graphics), so
     // resuming from the recorded workspace fails with "No conversation found with session ID". Recover
-    // the real launch dir by climbing from the workspace until a directory's encoding matches the
-    // transcript's project-folder name. Falls back to the recorded workspace if nothing matches.
+    // the real launch dir by climbing from the transcript's own origin cwd until a directory's encoding
+    // matches the transcript's project-folder name. The recorded Workspace is NOT the launch dir: it is
+    // a project/worktree field, and it can be on an entirely different drive (e.g. a Z:\ worktree for a
+    // session launched from C:\Users\Ahmed), so climbing only the workspace can never reach the origin.
+    // Falls back to the recorded workspace if nothing matches.
     private static string ResolveClaudeResumeDirectory(ArchiveSession session)
     {
         var fallback = ResolveWorkingDirectory(session);
         var projectFolder = Path.GetFileName(Path.GetDirectoryName(session.SourcePath) ?? "");
         if (string.IsNullOrWhiteSpace(projectFolder)) return fallback;
 
-        foreach (var start in new[] { session.Workspace, fallback })
+        foreach (var start in new[] { TranscriptOriginCwd(session.SourcePath), session.Workspace, fallback })
         {
             var dir = string.IsNullOrWhiteSpace(start) ? null : start;
             for (var guard = 0; guard < 64 && !string.IsNullOrWhiteSpace(dir); guard++)
             {
-                if (string.Equals(EncodeClaudeProjectFolder(dir!), projectFolder, StringComparison.OrdinalIgnoreCase)
-                    && Directory.Exists(dir!))
-                    return dir!;
-                dir = Path.GetDirectoryName(dir!.TrimEnd('\\', '/'));
+                try
+                {
+                    if (string.Equals(EncodeClaudeProjectFolder(dir!), projectFolder, StringComparison.OrdinalIgnoreCase)
+                        && Directory.Exists(dir!))
+                        return dir!;
+                    dir = Path.GetDirectoryName(dir!.TrimEnd('\\', '/'));
+                }
+                catch (Exception)
+                {
+                    // A malformed candidate (e.g. a transcript cwd with invalid path characters) must not
+                    // abort resolution: skip this start and let the next candidate (Workspace, fallback)
+                    // still be tried. These candidates used to be app-controlled; the transcript cwd is not.
+                    break;
+                }
             }
         }
         return fallback;
+    }
+
+    // The directory the session was launched from, as recorded in the transcript itself. The first
+    // JSONL entry is sometimes a summary without a cwd, so scan the first few lines for the first
+    // object that carries one. This is the origin the harness recorded; the live tool cwd can drift to
+    // a subdir (or a worktree) afterwards, which is why the caller climbs from here rather than trusting
+    // any single recorded cwd verbatim. Best-effort: any read/parse failure returns null.
+    //
+    // Bounds: at most OriginScanByteBudget bytes are read from disk at all (a hard I/O/allocation
+    // budget, independent of line count), and within that prefix BoundedTextLineReader discards any
+    // single record over MaxLineChars in bounded chunks instead of allocating it. Only a fully-qualified
+    // (Path.IsPathFullyQualified), NUL-free cwd is accepted: on Windows Path.IsPathRooted also admits
+    // drive-relative ("C:Users\...") and current-drive-relative ("\Users\...") paths, which do not
+    // identify the launch directory. The per-candidate climb is also guarded above, so a malformed
+    // transcript value can never prevent Workspace/fallback from being tried.
+    private const int OriginScanByteBudget = 1 << 20;   // 1 MiB prefix
+
+    private static string? TranscriptOriginCwd(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath)) return null;
+        try
+        {
+            using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var budget = (int)Math.Min(OriginScanByteBudget, Math.Min(stream.Length, int.MaxValue));
+            var bytes = new byte[budget];
+            var filled = 0;
+            while (filled < budget)
+            {
+                var read = stream.Read(bytes, filled, budget - filled);
+                if (read <= 0) break;
+                filled += read;
+            }
+            if (filled == 0) return null;
+            using var text = new StreamReader(new MemoryStream(bytes, 0, filled), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var reader = new BoundedTextLineReader(text, MaxLineChars, discardOversizedLine: true);
+            for (var scanned = 0; scanned < 32; scanned++)
+            {
+                string? line;
+                try { line = reader.ReadLine(); }
+                catch (InvalidDataException) { continue; }   // oversized record discarded; keep scanning
+                if (line is null) break;
+                if (line.Length == 0) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object
+                        && doc.RootElement.TryGetProperty("cwd", out var cwdElement)
+                        && cwdElement.ValueKind == JsonValueKind.String)
+                    {
+                        var cwd = cwdElement.GetString();
+                        if (!string.IsNullOrWhiteSpace(cwd) && cwd.IndexOf('\0') < 0 && Path.IsPathFullyQualified(cwd))
+                            return cwd;
+                    }
+                }
+                catch (JsonException) { }
+            }
+        }
+        catch (Exception)
+        {
+            // A transcript that is locked, deleted mid-read, or malformed must never block a resume;
+            // the workspace/folder-name fallbacks below still apply.
+        }
+        return null;
     }
 
     // Mirror Claude Code's project-folder encoding: every path separator, drive colon, dot, or

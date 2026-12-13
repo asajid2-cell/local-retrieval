@@ -1281,6 +1281,236 @@ public sealed class ArchiveServiceTests
         Assert.AreEqual(cwd, launch.WorkingDirectory);
     }
 
+    // Mirror Claude Code's project-folder encoding the same way ArchiveService does, so the fixture can
+    // plant a transcript under the folder name claude would have used for a given launch dir.
+    private static string EncodeClaudeProjectFolderForTest(string path) =>
+        System.Text.RegularExpressions.Regex.Replace(path.TrimEnd('\\', '/'), @"[\\/:.\s]", "-");
+
+    // The recorded Workspace is a project/worktree field, NOT the dir the session was launched from.
+    // A launch dir on a different drive than the workspace (C:\Users\Ahmed vs a Z:\ worktree) can never
+    // be reached by climbing the workspace ancestry, so the resume command must take the origin from the
+    // transcript's own cwd instead of falling back to the worktree - otherwise `--resume` searches the
+    // wrong project namespace and cannot find the session.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_UsesTranscriptOriginWhenItIsOutsideWorkspace()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-origin-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin dir");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(origin);
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-origin-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // Line 1 has no cwd (a summary line); the origin is on line 2, exactly like a real transcript.
+        File.WriteAllLines(source, new[]
+        {
+            "{\"type\":\"summary\",\"summary\":\"work on the mux\"}",
+            "{\"cwd\":" + JsonSerializer.Serialize(origin) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(origin, launch.WorkingDirectory,
+                "resume must cd to the transcript origin, not the recorded workspace");
+            StringAssert.Contains(
+                service.BuildMultiplexCommand(session, exeOverride: "C:\\claude.exe"),
+                origin.Replace('\\', '/'),
+                "mux resume command must cd to the transcript origin");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // The transcript cwd can drift into a subdir after launch (the harness records the origin, the tool
+    // cwd moves). Resuming must climb from the transcript cwd to the dir claude filed the transcript under.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_ClimbsFromTranscriptCwdToTheEncodedOrigin()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-drift-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var drifted = Path.Combine(origin, "sub", "deeper");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(drifted);
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-drift-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        File.WriteAllLines(source, new[]
+        {
+            "{\"cwd\":" + JsonSerializer.Serialize(drifted) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(origin, launch.WorkingDirectory,
+                "resume must climb from the drifted transcript cwd to the encoded origin dir");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // A transcript cwd is not app-controlled. A malformed one (invalid path character) must be rejected
+    // and resolution must still fall through to the recorded workspace, never throw out of the resume path.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_MalformedTranscriptCwdFallsBackToWorkspace()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-badcwd-" + Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(workspace);
+        // The transcript is filed under a folder encoding the WORKSPACE, so the fallback resolves to it.
+        var folder = EncodeClaudeProjectFolderForTest(workspace);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-badcwd-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // A NUL embedded in the recorded cwd is unusable as a path; it must be skipped, not thrown on.
+        File.WriteAllLines(source, new[]
+        {
+            "{\"cwd\":" + JsonSerializer.Serialize(workspace + "\0invalid") + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(workspace, launch.WorkingDirectory,
+                "a malformed transcript cwd must fall back to the recorded workspace, not throw or abort");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // An oversized leading record must be discarded in bounded chunks (BoundedTextLineReader), not
+    // allocated whole, and the scan must continue to a valid cwd on a later line.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_SkipsOversizedTranscriptRecordThenFindsOrigin()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-oversize-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(origin);
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-oversize-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // > 512000 chars (MaxLineChars) on line 1, then the real cwd on line 2.
+        File.WriteAllLines(source, new[]
+        {
+            new string('x', 600_000),
+            "{\"cwd\":" + JsonSerializer.Serialize(origin) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(origin, launch.WorkingDirectory,
+                "an oversized leading record must be skipped and the origin found on a later line");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // On Windows, Path.IsPathRooted also accepts drive-relative ("C:relative") and current-drive-relative
+    // ("\relative") paths. Those do not identify the launch directory, so a transcript recording one must
+    // be rejected and resolution must fall through to the recorded workspace.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_RejectsDriveRelativeTranscriptCwd()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-relcwd-" + Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(workspace);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-relcwd-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // Drive-relative: rooted by the old test, but not fully qualified.
+        File.WriteAllLines(source, new[]
+        {
+            "{\"cwd\":\"C:relative\\\\dir\",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(workspace, launch.WorkingDirectory,
+                "a drive-relative transcript cwd is not a launch dir and must fall back to the workspace");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // A cwd recorded only after the 1 MiB scan prefix must not be read; the resolver falls back to the
+    // workspace instead of scanning an arbitrarily large transcript.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_StopsAtTheOriginScanByteBudget()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-budget-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(origin);
+        Directory.CreateDirectory(workspace);
+        // Folder encodes the ORIGIN, so if the scanner read past the budget it would return origin.
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-budget-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        var filler = new string('y', 500_000);   // three lines = 1.5 MiB > the 1 MiB prefix
+        File.WriteAllLines(source, new[]
+        {
+            filler, filler, filler,
+            "{\"cwd\":" + JsonSerializer.Serialize(origin) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(workspace, launch.WorkingDirectory,
+                "a cwd beyond the 1 MiB scan prefix must not be read; fall back to the workspace");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     // Gateway resume: `cmd.exe /c "C:\Users\<user>\.local\bin\cc.cmd" --resume <id>`.
     [TestMethod]
     public void BuildResumeLaunch_GatewayClaude_InvokesCcWrapperAndIgnoresNativeArgs()
