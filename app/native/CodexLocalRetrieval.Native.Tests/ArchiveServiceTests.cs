@@ -1438,6 +1438,79 @@ public sealed class ArchiveServiceTests
         }
     }
 
+    // On Windows, Path.IsPathRooted also accepts drive-relative ("C:relative") and current-drive-relative
+    // ("\relative") paths. Those do not identify the launch directory, so a transcript recording one must
+    // be rejected and resolution must fall through to the recorded workspace.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_RejectsDriveRelativeTranscriptCwd()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-relcwd-" + Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(workspace);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-relcwd-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // Drive-relative: rooted by the old test, but not fully qualified.
+        File.WriteAllLines(source, new[]
+        {
+            "{\"cwd\":\"C:relative\\\\dir\",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(workspace, launch.WorkingDirectory,
+                "a drive-relative transcript cwd is not a launch dir and must fall back to the workspace");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // A cwd recorded only after the 1 MiB scan prefix must not be read; the resolver falls back to the
+    // workspace instead of scanning an arbitrarily large transcript.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_StopsAtTheOriginScanByteBudget()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-budget-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(origin);
+        Directory.CreateDirectory(workspace);
+        // Folder encodes the ORIGIN, so if the scanner read past the budget it would return origin.
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-budget-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        var filler = new string('y', 500_000);   // three lines = 1.5 MiB > the 1 MiB prefix
+        File.WriteAllLines(source, new[]
+        {
+            filler, filler, filler,
+            "{\"cwd\":" + JsonSerializer.Serialize(origin) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(workspace, launch.WorkingDirectory,
+                "a cwd beyond the 1 MiB scan prefix must not be read; fall back to the workspace");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     // Gateway resume: `cmd.exe /c "C:\Users\<user>\.local\bin\cc.cmd" --resume <id>`.
     [TestMethod]
     public void BuildResumeLaunch_GatewayClaude_InvokesCcWrapperAndIgnoresNativeArgs()

@@ -6967,17 +6967,32 @@ public sealed partial class ArchiveService
     // a subdir (or a worktree) afterwards, which is why the caller climbs from here rather than trusting
     // any single recorded cwd verbatim. Best-effort: any read/parse failure returns null.
     //
-    // Reads through BoundedTextLineReader so a single oversized record is discarded in bounded chunks
-    // instead of being fully allocated by StreamReader.ReadLine(); the line budget is a hard I/O bound,
-    // not just a post-allocation length test. Only an absolute, NUL-free cwd is accepted, so a malformed
-    // transcript value can never become a candidate the traversal would have to survive.
+    // Bounds: at most OriginScanByteBudget bytes are read from disk at all (a hard I/O/allocation
+    // budget, independent of line count), and within that prefix BoundedTextLineReader discards any
+    // single record over MaxLineChars in bounded chunks instead of allocating it. Only a fully-qualified
+    // (Path.IsPathFullyQualified), NUL-free cwd is accepted: on Windows Path.IsPathRooted also admits
+    // drive-relative ("C:Users\...") and current-drive-relative ("\Users\...") paths, which do not
+    // identify the launch directory. The per-candidate climb is also guarded above, so a malformed
+    // transcript value can never prevent Workspace/fallback from being tried.
+    private const int OriginScanByteBudget = 1 << 20;   // 1 MiB prefix
+
     private static string? TranscriptOriginCwd(string sourcePath)
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath)) return null;
         try
         {
             using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var text = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var budget = (int)Math.Min(OriginScanByteBudget, Math.Min(stream.Length, int.MaxValue));
+            var bytes = new byte[budget];
+            var filled = 0;
+            while (filled < budget)
+            {
+                var read = stream.Read(bytes, filled, budget - filled);
+                if (read <= 0) break;
+                filled += read;
+            }
+            if (filled == 0) return null;
+            using var text = new StreamReader(new MemoryStream(bytes, 0, filled), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             var reader = new BoundedTextLineReader(text, MaxLineChars, discardOversizedLine: true);
             for (var scanned = 0; scanned < 32; scanned++)
             {
@@ -6994,7 +7009,7 @@ public sealed partial class ArchiveService
                         && cwdElement.ValueKind == JsonValueKind.String)
                     {
                         var cwd = cwdElement.GetString();
-                        if (!string.IsNullOrWhiteSpace(cwd) && cwd.IndexOf('\0') < 0 && Path.IsPathRooted(cwd))
+                        if (!string.IsNullOrWhiteSpace(cwd) && cwd.IndexOf('\0') < 0 && Path.IsPathFullyQualified(cwd))
                             return cwd;
                     }
                 }
