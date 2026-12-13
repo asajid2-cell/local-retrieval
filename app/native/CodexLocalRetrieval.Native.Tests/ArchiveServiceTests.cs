@@ -1281,6 +1281,91 @@ public sealed class ArchiveServiceTests
         Assert.AreEqual(cwd, launch.WorkingDirectory);
     }
 
+    // Mirror Claude Code's project-folder encoding the same way ArchiveService does, so the fixture can
+    // plant a transcript under the folder name claude would have used for a given launch dir.
+    private static string EncodeClaudeProjectFolderForTest(string path) =>
+        System.Text.RegularExpressions.Regex.Replace(path.TrimEnd('\\', '/'), @"[\\/:.\s]", "-");
+
+    // The recorded Workspace is a project/worktree field, NOT the dir the session was launched from.
+    // A launch dir on a different drive than the workspace (C:\Users\Ahmed vs a Z:\ worktree) can never
+    // be reached by climbing the workspace ancestry, so the resume command must take the origin from the
+    // transcript's own cwd instead of falling back to the worktree - otherwise `--resume` searches the
+    // wrong project namespace and cannot find the session.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_UsesTranscriptOriginWhenItIsOutsideWorkspace()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-origin-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin dir");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(origin);
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-origin-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        // Line 1 has no cwd (a summary line); the origin is on line 2, exactly like a real transcript.
+        File.WriteAllLines(source, new[]
+        {
+            "{\"type\":\"summary\",\"summary\":\"work on the mux\"}",
+            "{\"cwd\":" + JsonSerializer.Serialize(origin) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(origin, launch.WorkingDirectory,
+                "resume must cd to the transcript origin, not the recorded workspace");
+            StringAssert.Contains(
+                service.BuildMultiplexCommand(session, exeOverride: "C:\\claude.exe"),
+                origin.Replace('\\', '/'),
+                "mux resume command must cd to the transcript origin");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    // The transcript cwd can drift into a subdir after launch (the harness records the origin, the tool
+    // cwd moves). Resuming must climb from the transcript cwd to the dir claude filed the transcript under.
+    [TestMethod]
+    public void BuildResumeLaunch_Claude_ClimbsFromTranscriptCwdToTheEncodedOrigin()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clr-resume-drift-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var drifted = Path.Combine(origin, "sub", "deeper");
+        var workspace = Path.Combine(root, "worktree");
+        var projects = Path.Combine(root, "projects");
+        Directory.CreateDirectory(drifted);
+        Directory.CreateDirectory(workspace);
+        var folder = EncodeClaudeProjectFolderForTest(origin);
+        var sourceDir = Path.Combine(projects, folder);
+        Directory.CreateDirectory(sourceDir);
+        var id = "cl-drift-1";
+        var source = Path.Combine(sourceDir, id + ".jsonl");
+        File.WriteAllLines(source, new[]
+        {
+            "{\"cwd\":" + JsonSerializer.Serialize(drifted) + ",\"sessionId\":\"" + id + "\"}"
+        });
+        try
+        {
+            var service = new ArchiveService(useBundledStore: true);
+            var session = new ArchiveSession { Id = id, Tool = "claude", Workspace = workspace, SourcePath = source };
+
+            var launch = service.BuildResumeLaunch(session, exeOverride: "C:\\claude.exe");
+            Assert.AreEqual(origin, launch.WorkingDirectory,
+                "resume must climb from the drifted transcript cwd to the encoded origin dir");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     // Gateway resume: `cmd.exe /c "C:\Users\<user>\.local\bin\cc.cmd" --resume <id>`.
     [TestMethod]
     public void BuildResumeLaunch_GatewayClaude_InvokesCcWrapperAndIgnoresNativeArgs()

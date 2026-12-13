@@ -6926,15 +6926,18 @@ public sealed partial class ArchiveService
     // only finds the session when run from THAT directory. The cwd recorded inside the transcript can
     // be a SUBDIR of the launch dir (e.g. launched in …\301, cwd later moved to …\301\graphics), so
     // resuming from the recorded workspace fails with "No conversation found with session ID". Recover
-    // the real launch dir by climbing from the workspace until a directory's encoding matches the
-    // transcript's project-folder name. Falls back to the recorded workspace if nothing matches.
+    // the real launch dir by climbing from the transcript's own origin cwd until a directory's encoding
+    // matches the transcript's project-folder name. The recorded Workspace is NOT the launch dir: it is
+    // a project/worktree field, and it can be on an entirely different drive (e.g. a Z:\ worktree for a
+    // session launched from C:\Users\Ahmed), so climbing only the workspace can never reach the origin.
+    // Falls back to the recorded workspace if nothing matches.
     private static string ResolveClaudeResumeDirectory(ArchiveSession session)
     {
         var fallback = ResolveWorkingDirectory(session);
         var projectFolder = Path.GetFileName(Path.GetDirectoryName(session.SourcePath) ?? "");
         if (string.IsNullOrWhiteSpace(projectFolder)) return fallback;
 
-        foreach (var start in new[] { session.Workspace, fallback })
+        foreach (var start in new[] { TranscriptOriginCwd(session.SourcePath), session.Workspace, fallback })
         {
             var dir = string.IsNullOrWhiteSpace(start) ? null : start;
             for (var guard = 0; guard < 64 && !string.IsNullOrWhiteSpace(dir); guard++)
@@ -6946,6 +6949,45 @@ public sealed partial class ArchiveService
             }
         }
         return fallback;
+    }
+
+    // The directory the session was launched from, as recorded in the transcript itself. The first
+    // JSONL entry is sometimes a summary without a cwd, so scan the first few lines for the first
+    // object that carries one. This is the origin the harness recorded; the live tool cwd can drift to
+    // a subdir (or a worktree) afterwards, which is why the caller climbs from here rather than trusting
+    // any single recorded cwd verbatim. Best-effort: any read/parse failure returns null.
+    private static string? TranscriptOriginCwd(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath)) return null;
+        try
+        {
+            using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            for (var scanned = 0; scanned < 32; scanned++)
+            {
+                var line = reader.ReadLine();
+                if (line is null) break;
+                if (line.Length == 0 || line.Length > MaxLineChars) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object
+                        && doc.RootElement.TryGetProperty("cwd", out var cwdElement)
+                        && cwdElement.ValueKind == JsonValueKind.String)
+                    {
+                        var cwd = cwdElement.GetString();
+                        if (!string.IsNullOrWhiteSpace(cwd)) return cwd;
+                    }
+                }
+                catch (JsonException) { }
+            }
+        }
+        catch (Exception)
+        {
+            // A transcript that is locked, deleted mid-read, or malformed must never block a resume;
+            // the workspace/folder-name fallbacks below still apply.
+        }
+        return null;
     }
 
     // Mirror Claude Code's project-folder encoding: every path separator, drive colon, dot, or
