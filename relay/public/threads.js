@@ -747,7 +747,7 @@
   // rows, and this file is what reads it; a page from one build with a segmenter from another silently
   // draws the old parse as if it were current - merged chips, taps on the wrong leaf, and no error
   // anywhere. The page refuses leaf chips unless this matches its own stamp, so the two can never drift.
-  var BUILD = '2026-12-06-actionsheet-1';
+  var BUILD = '2026-12-14-prompt-bar-16px';
 
   global.MuxThreads = {
     BUILD: BUILD,
