@@ -410,6 +410,11 @@ test('the mobile helper textarea is 16px, so iOS does not zoom into the terminal
   // The message composer had the same problem at 15px.
   assert.match(source, /#composer textarea\s*\{[^}]*font-size\s*:\s*16px/s,
     'the composer must not be under 16px');
+  // The keyboard sheet's prompt bar shipped with an invalid shorthand (font:500 14px/1.35 inherit), which
+  // the browser dropped, leaving the UA default 13.3px monospace - under the iOS threshold, so tapping it
+  // auto-zoomed the page and the keyboard closed as fast as it opened.
+  assert.match(source, /#sheettext\s*\{[^}]*font-size\s*:\s*16px/s,
+    'the keyboard sheet prompt bar must not be under 16px');
 });
 
 test('the app shell disables double-tap zoom but keeps pinch', () => {

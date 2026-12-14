@@ -10,7 +10,7 @@ TSTORE=/tmp/thread-store.js.new
 SRC=/tmp/index.html.new
 SRCJS=/tmp/threads.js.new
 DSTDIR=/home/harmonizer/multiplex-app
-STAMP='2026-12-06-actionsheet-1'
+STAMP='2026-12-14-prompt-bar-16px'
 [ -s "$SRV" ] || { echo "staged server.js missing"; exit 3; }
 [ -s "$SM" ] || { echo "staged screen-model.js missing"; exit 3; }
 [ -s "$TSTORE" ] || { echo "staged thread-store.js missing"; exit 3; }

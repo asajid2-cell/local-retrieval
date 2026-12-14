@@ -375,3 +375,22 @@ test('keyboard-up frees exactly the key area and never changes the column count'
     assert.equal(restored.cols, before.cols, 'columns still unchanged');
   } finally { /* boot registers teardown */ }
 });
+
+// ---------------------------------------------------------------------------------------------------
+// 5. The Type composer is a real iOS-safe text field. Tapping it on a phone under 16px font-size makes
+// iOS Safari auto-zoom the page; that visualViewport change re-enters applyViewport while the keyboard is
+// presenting, and the keyboard flashes open and closed (live report: "the prompt bar opens the keyboard
+// and instantly closes it"). The helper textarea and the composer already carry this rule; the sheet's
+// composer shipped with an invalid font shorthand that fell back to 13.3px monospace.
+test('the Type prompt bar is at least 16px so iOS does not auto-zoom the page', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await openSheet(page);
+    await go(page, 'type');
+    const size = await page.evaluate(() =>
+      parseFloat(getComputedStyle(document.getElementById('sheettext')).fontSize));
+    assert.ok(size >= 16,
+      `the prompt bar must be at least 16px to avoid iOS auto-zoom, got ${size}`);
+  } finally { /* boot registers teardown */ }
+});

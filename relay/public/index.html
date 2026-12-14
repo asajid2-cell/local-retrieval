@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-06-actionsheet-1';</script>
+<script>window.__muxBuild='2026-12-14-prompt-bar-16px';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -334,7 +334,12 @@
   .shmodes .kmode { flex:1 1 0; min-width:0; height:32px; padding:0 4px; }
   #sheettext {
     width:100%; min-height:44px; max-height:110px; resize:none; padding:9px 10px; border-radius:var(--r-m);
-    border:1px solid var(--line); background:var(--panel); color:var(--txt); font:500 14px/1.35 inherit;
+    border:1px solid var(--line); background:var(--panel); color:var(--txt);
+    /* 16px, not 14, and not in a shorthand: `font:500 14px/1.35 inherit` is invalid (inherit is not a
+       font family), so the declaration was dropped and the field fell back to the UA's 13.3px monospace -
+       under iOS Safari's 16px auto-zoom threshold. Tapping the prompt bar then zoomed the page and the
+       visualViewport churn closed the keyboard as fast as it opened. Same rule as #composer textarea. */
+    font:inherit; font-size:16px; line-height:1.35;
     -webkit-text-size-adjust:100%;
   }
   .shsend { height:40px; padding:0 14px; border-radius:var(--r-m); border:1px solid var(--line); background:var(--panel); color:var(--txt); font:600 13px/1 inherit; cursor:pointer; }
@@ -2803,7 +2808,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-06-actionsheet-1';
+window.__muxBuild = window.__muxBuild || '2026-12-14-prompt-bar-16px';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -6578,7 +6583,10 @@ function sheetSetSection(section){
   // Keyboard policy. Type is an explicit invitation to type; the other sections are commands, so the
   // soft keyboard is put away rather than left covering the keys the user came here to press.
   if(section==='type'){
-    setTimeout(()=>{ try{ const t=$('#sheettext'); if(t && sheetSection==='type') t.focus({preventScroll:true}); }catch(e){} }, 30);
+    // Focus synchronously, inside the tap/click that opened or switched the sheet. iOS Safari only raises
+    // the soft keyboard for a focus() that runs in the gesture; a timer drops the user activation, leaving
+    // the field focused without a keyboard, so the next tap on the prompt bar races the keyboard open/shut.
+    try{ const t=$('#sheettext'); if(t) t.focus({preventScroll:true}); }catch(e){}
   } else {
     const a=document.activeElement;
     if(sheetEditable() && a && a.blur) a.blur();
