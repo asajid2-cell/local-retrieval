@@ -394,3 +394,28 @@ test('the Type prompt bar is at least 16px so iOS does not auto-zoom the page', 
       `the prompt bar must be at least 16px to avoid iOS auto-zoom, got ${size}`);
   } finally { /* boot registers teardown */ }
 });
+
+// iOS Safari only raises the soft keyboard for a focus() that runs INSIDE the user gesture. A timer after
+// the click drops the activation, leaving the field focused without a keyboard - the next tap then races
+// the keyboard open/shut. This asserts the focus is already on #sheettext by the time the click dispatch
+// reaches a listener registered after the sheet's own (i.e. synchronously, before any timer could fire).
+test('switching to Type focuses the prompt bar synchronously inside the click', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await openSheet(page);
+    await go(page, 'keys');
+    await page.evaluate(() => {
+      window.__focusAfterTypeClick = null;
+      const sh = document.getElementById('actionsheet');
+      sh.addEventListener('click', () => {
+        const a = document.activeElement;
+        window.__focusAfterTypeClick = a && a.id || '';
+      }, { once: true });
+    });
+    await page.locator('[data-sheet="type"]').click();
+    await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'type');
+    assert.equal(await page.evaluate(() => window.__focusAfterTypeClick), 'sheettext',
+      'the Type activation must focus #sheettext synchronously in the click (iOS needs the gesture)');
+  } finally { /* boot registers teardown */ }
+});
