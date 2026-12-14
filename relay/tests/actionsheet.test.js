@@ -385,14 +385,12 @@ test('keyboard-up frees exactly the key area and never changes the column count'
 test('the Type prompt bar is at least 16px so iOS does not auto-zoom the page', async t => {
   const ctx = await boot(t); if (!ctx) return;
   const { page } = ctx;
-  try {
-    await openSheet(page);
-    await go(page, 'type');
-    const size = await page.evaluate(() =>
-      parseFloat(getComputedStyle(document.getElementById('sheettext')).fontSize));
-    assert.ok(size >= 16,
-      `the prompt bar must be at least 16px to avoid iOS auto-zoom, got ${size}`);
-  } finally { /* boot registers teardown */ }
+  await openSheet(page);
+  await go(page, 'type');
+  const size = await page.evaluate(() =>
+    parseFloat(getComputedStyle(document.getElementById('sheettext')).fontSize));
+  assert.ok(size >= 16,
+    `the prompt bar must be at least 16px to avoid iOS auto-zoom, got ${size}`);
 });
 
 // iOS Safari only raises the soft keyboard for a focus() that runs INSIDE the user gesture. A timer after
@@ -402,20 +400,38 @@ test('the Type prompt bar is at least 16px so iOS does not auto-zoom the page', 
 test('switching to Type focuses the prompt bar synchronously inside the click', async t => {
   const ctx = await boot(t); if (!ctx) return;
   const { page } = ctx;
-  try {
-    await openSheet(page);
-    await go(page, 'keys');
-    await page.evaluate(() => {
-      window.__focusAfterTypeClick = null;
-      const sh = document.getElementById('actionsheet');
-      sh.addEventListener('click', () => {
-        const a = document.activeElement;
-        window.__focusAfterTypeClick = a && a.id || '';
-      }, { once: true });
-    });
-    await page.locator('[data-sheet="type"]').click();
-    await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'type');
-    assert.equal(await page.evaluate(() => window.__focusAfterTypeClick), 'sheettext',
-      'the Type activation must focus #sheettext synchronously in the click (iOS needs the gesture)');
-  } finally { /* boot registers teardown */ }
+  await openSheet(page);
+  await go(page, 'keys');
+  await page.evaluate(() => {
+    window.__focusAfterTypeClick = null;
+    const sh = document.getElementById('actionsheet');
+    sh.addEventListener('click', () => {
+      const a = document.activeElement;
+      window.__focusAfterTypeClick = a && a.id || '';
+    }, { once: true });
+  });
+  await page.locator('[data-sheet="type"]').click();
+  await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'type');
+  assert.equal(await page.evaluate(() => window.__focusAfterTypeClick), 'sheettext',
+    'the Type activation must focus #sheettext synchronously in the click (iOS needs the gesture)');
+});
+
+// The sheet can also be opened ON Type from closed (the pinned button, with mux_sheet_section saved as
+// type). The same in-gesture guarantee must hold there: a bubble listener on document runs in the click
+// dispatch right after the button's own handler, before any timer could fire.
+test('opening the sheet on Type focuses the prompt bar synchronously inside the click', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await page.evaluate(() => {
+    LS.set('mux_sheet_section', 'type');
+    window.__focusAfterOpen = null;
+    document.addEventListener('click', () => {
+      const a = document.activeElement;
+      window.__focusAfterOpen = a && a.id || '';
+    }, { once: true });
+  });
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  assert.equal(await page.evaluate(() => window.__focusAfterOpen), 'sheettext',
+    'opening the sheet on Type must focus #sheettext synchronously in the click (iOS needs the gesture)');
 });
