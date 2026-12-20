@@ -650,6 +650,41 @@ test('clipped-context suppression preserves the response to an aligned pending p
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'B', 'C', 'E']);
 });
 
+test('floating leading trailing trim preserves the reply to a novel user prompt', () => {
+  const s = harness();
+  const recPrefix = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  const leading = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  const overlap = [msg('user', 'G'), msg('assistant', 'H')];
+  const out = s.MuxThreads.mergeLeadingTurns(recPrefix, leading, m => m, null, overlap)
+    .concat(overlap);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B', 'G', 'H']);
+});
+
+test('reply protection survives intervening activity rows', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), { role: 'activity', text: 'T', lead: '', kind: 'text' },
+    msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'T', 'B', 'F']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

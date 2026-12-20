@@ -780,6 +780,46 @@ test('clipped-context suppression preserves the response to an aligned pending p
   assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'BWORD', 'CWORD', 'EWORD']);
 });
 
+test('floating leading trailing trim preserves the reply to a novel user prompt', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const recPrefix = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+  ];
+  const leading = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+  ];
+  const overlap = [m('user', 'G'), m('assistant', 'H')];
+  const out = sb.MuxThreads.mergeLeadingTurns(recPrefix, leading, x => x, null, overlap)
+    .concat(overlap);
+  assert.deepEqual(Array.from(out, x => x.text), ['A', 'B', 'C', 'D', 'X', 'B', 'G', 'H']);
+});
+
+test('reply protection survives intervening activity rows', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'D')];
+  const live = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'), m('activity', 'T'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'), m('user', 'F'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['X', 'T', 'B', 'F']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

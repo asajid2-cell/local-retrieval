@@ -464,6 +464,8 @@
         for (var k2 = maxK2; k2 >= 2 && !best; k2--) {
           var last2 = leading[pos - 1];
           if (last2 && last2.role === 'user') continue;
+          var pre2 = (pos - k2) > 0 ? leading[pos - k2 - 1] : null;
+          if (pre2 && pre2.role === 'user') continue;
           for (var j2 = 0; j2 + k2 <= recorded.length; j2++) {
             var same2 = true;
             for (var x2 = 0; x2 < k2; x2++) {
@@ -571,14 +573,15 @@
     var expectReply = !!(from > 0 && src[from - 1] && src[from - 1].role === 'user');
     while (pos < limit) {
       if (expectReply) {
-        if (src[pos] && src[pos].role === 'assistant') {
+        var rr = src[pos] && src[pos].role;
+        if (rr === 'assistant') {
           out.push(src[pos]);
           pos++;
           emittedNew = true;
           expectReply = false;
           continue;
         }
-        expectReply = false;
+        if (rr === 'user') expectReply = false;
       }
       var b = blockAt(pos);
       if (b) { pos += b; continue; }
@@ -587,7 +590,9 @@
         if (ce > pos) { pos = ce; continue; }
       }
       out.push(src[pos]);
-      expectReply = !!(src[pos] && src[pos].role === 'user');
+      var er = src[pos] && src[pos].role;
+      if (er === 'user') expectReply = true;
+      else if (er === 'assistant') expectReply = false;
       pos++;
       emittedNew = true;
     }
