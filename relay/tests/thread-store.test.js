@@ -2112,6 +2112,67 @@ test('store.observe orders trailing floating activities and allows mixed shrink/
   store.reset('r40d');
 
   fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r41a', snap, 80), true);
+  const r41Ids = new Map(store.list('r41a').leaves[0].messages.map(x => [x.text, x.id]));
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r41a', snap, 80), true);
+  const r41Rows = store.list('r41a').leaves[0].messages;
+  assert.deepEqual(r41Rows.map(x => x.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(r41Rows[1].id, r41Ids.get('Result\nalpha completed'));
+  assert.equal(r41Rows[5].id, r41Ids.get('D'));
+  assert.notEqual(r41Rows[3].id, r41Ids.get('Result\nalpha completed'));
+  assert.equal(store.observe('r41a', snap, 80), false);
+  assert.deepEqual(store.list('r41a').leaves[0].messages.map(x => x.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  store.reset('r41a');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r41b', snap, 80), true);
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r41b', snap, 80), true);
+  assert.deepEqual(texts('r41b'), ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q4', 'D']);
+  assert.equal(store.observe('r41b', snap, 80), false);
+  assert.deepEqual(texts('r41b'), ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q4', 'D']);
+  store.reset('r41b');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('activity', 'T'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r41c', snap, 80), true);
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('activity', 'T'),
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r41c', snap, 80), true);
+  assert.deepEqual(texts('r41c'), ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'T', 'Q4', 'D']);
+  assert.equal(store.observe('r41c', snap, 80), false);
+  assert.deepEqual(texts('r41c'), ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'T', 'Q4', 'D']);
+  store.reset('r41c');
+
+  fake = [
     m('user', 'X'), m('assistant', 'B'),
     m('user', 'A1'), m('assistant', 'A2'),
     m('activity', 'T'),

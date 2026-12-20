@@ -452,6 +452,11 @@
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
     var anchoredRec = {};
     for (var qr = 0; qr < anchors.length; qr++) anchoredRec[anchors[qr][0]] = true;
+    for (var ux = 0; ux < anchors.length; ux++) {
+      var uai = anchors[ux][0], ubj = anchors[ux][1];
+      if (uai >= prefixLen) break;
+      updateRecorded(uai, leading[ubj], ubj);
+    }
     var liAfterAnchors = 0;
     for (var ax = 0; ax < anchors.length; ax++) {
       if (anchors[ax][0] >= prefixLen) break;
@@ -625,8 +630,7 @@
         emitGap(ri, ai, li, bj);
         ri = ai; li = bj;
       }
-      var r = recorded[ri], lm = leading[li];
-      updateRecorded(ri, lm, li);
+      var r = recorded[ri];
       out.push(r);
       ri++; li++;
     }

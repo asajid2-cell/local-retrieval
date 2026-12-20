@@ -1828,6 +1828,73 @@ test('unobserved later exact replies do not block earlier anchored growth', () =
     ['Q1', 'Result\nalpha completed', 'Q2', 'X', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
 });
 
+test('floating reply reuse across a prompt boundary is rejected with original ids', () => {
+  const s = harness();
+  const initial = s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids = new Map(Array.from(initial, m => [m.text, m.id]));
+  const live = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids.get('Result\nalpha completed'), 'historical reply keeps its original id');
+  assert.equal(out[5].id, ids.get('D'), 'last reply keeps its original id');
+  assert.notEqual(out[3].id, ids.get('Result\nalpha completed'), 'new reply gets a new id');
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids.get('Result\nalpha completed'));
+  assert.notEqual(out[3].id, ids.get('Result\nalpha completed'));
+});
+
+test('trailing duplicate of a just-grown turn stays suppressed', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const live = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q4', 'D']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q4', 'D']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('activity', 'T'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const live2 = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('activity', 'T'),
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'T', 'Q4', 'D']);
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'T', 'Q4', 'D']);
+});
+
 test('activity before a trimmed duplicate trailing block matches across replay', () => {
   const s = harness();
   s.accumulate([
