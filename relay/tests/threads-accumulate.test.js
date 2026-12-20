@@ -840,6 +840,36 @@ test('clipped novel reply before a repeated pending prompt preserves the prompt'
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
+test('novel reply before repeated pending prompt preserves historical repeated prompt pair', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+  ];
+  const live = [
+    msg('assistant', 'D'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['D', 'C', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('prefix-compatible historical reply is treated as novel before a pending prompt', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('assistant', 'G'), msg('user', 'C'),
+  ];
+  const live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['B\nmore', 'C', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

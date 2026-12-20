@@ -552,7 +552,7 @@
           for (var rk = 0; rk < rec.length; rk++) {
             var rm = rec[rk];
             if (rm && rm.role === 'assistant' && messageKey(rm) === messageKey(am)
-              && bodyCompatible(rm.text, am.text)) { known = true; break; }
+              && String(rm.text || '') === String(am.text || '')) { known = true; break; }
           }
           if (!known) novelAssist = true;
         }
@@ -600,6 +600,7 @@
       }
     }
     var expectReply = !!(replyPrev && replyPrev.role === 'user');
+    var afterNovelPendingReply = false;
     var consumedDup = false;
     while (pos < limit) {
       if (expectReply) {
@@ -609,6 +610,7 @@
           pos++;
           emittedNew = true;
           expectReply = false;
+          afterNovelPendingReply = !!(pendingMsg && reserveAt < 0);
           continue;
         }
         if (rr === 'user') expectReply = false;
@@ -618,6 +620,17 @@
           emittedNew = true;
           continue;
         }
+      }
+      if (afterNovelPendingReply) {
+        if (pendingMsg && src[pos] && msgEq(src[pos], pendingMsg)) {
+          out.push(src[pos]);
+          pos++;
+          emittedNew = true;
+          expectReply = true;
+          afterNovelPendingReply = false;
+          continue;
+        }
+        afterNovelPendingReply = false;
       }
       if (consumedDup) {
         var remLen = limit - pos;
