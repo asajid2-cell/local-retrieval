@@ -1075,6 +1075,54 @@ test('recorded non-trailing activity is not re-emitted when a trailing activity 
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, live, 0), m => m.text), []);
 });
 
+test('pending reply before a repeated prompt is not consumed by suffix shortcut', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'U', lead: '', kind: 'text' };
+  const rec = [msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C')];
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'B\nmore'), act, msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['B\nmore', 'U', 'C', 'E']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('existing activity is reconciled through the next conversational boundary', () => {
+  const s = harness();
+  const act = (t) => ({ role: 'activity', text: t, lead: '', kind: 'text' });
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), act('T'), msg('assistant', 'E'), act('U'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+    act('U'), msg('user', 'F'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['F']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('activity LCS reconciliation keeps a novel row preceding a known row', () => {
+  const s = harness();
+  const act = (t) => ({ role: 'activity', text: t, lead: '', kind: 'text' });
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), act('T'), msg('assistant', 'E'), act('U'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+    act('V'), act('U'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['V']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

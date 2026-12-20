@@ -642,7 +642,7 @@
       }
       if (tailSuffix) matchP = mp;
     }
-    if (matchP > 0) {
+    if (matchP > 0 && !(pendingMsg && pendingCovered && tailConv[0] && tailConv[0].role === 'assistant')) {
       var recStartConv = recConv.length - matchP;
       var tailUpdates = [];
       for (var tu0 = 0; tu0 < matchP; tu0++) {
@@ -655,7 +655,7 @@
         tur.kind = tum.kind || tur.kind;
         if (typeof onUpdate === 'function') onUpdate(tur, tum);
       }
-      var matchedEnd = matchP === tailConv.length ? src.length : tailConvSrc[matchP - 1] + 1;
+      var matchedEnd = matchP === tailConv.length ? src.length : tailConvSrc[matchP];
       var liveActs = [];
       for (var lg = from; lg < matchedEnd; lg++) {
         var lgr = src[lg] && src[lg].role;
@@ -668,18 +668,20 @@
         if (rgr === 'user' || rgr === 'assistant') { recConvSeen2++; continue; }
         if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) recActs.push(rec[rg]);
       }
-      var skipActs = 0;
-      var maxA = Math.min(liveActs.length, recActs.length);
-      for (var ak = maxA; ak >= 1 && !skipActs; ak--) {
-        for (var rj = 0; rj + ak <= recActs.length; rj++) {
-          var actSame = true;
-          for (var ax = 0; ax < ak; ax++) {
-            if (!msgEq(liveActs[ax], recActs[rj + ax])) { actSame = false; break; }
+      var recActUsed = [];
+      for (var ru = 0; ru < recActs.length; ru++) recActUsed.push(false);
+      var novelActs = [];
+      for (var na = 0; na < liveActs.length; na++) {
+        var foundAct = false;
+        for (var ra = 0; ra < recActs.length; ra++) {
+          if (!recActUsed[ra] && msgEq(liveActs[na], recActs[ra])) {
+            recActUsed[ra] = true;
+            foundAct = true;
+            break;
           }
-          if (actSame) { skipActs = ak; break; }
         }
+        if (!foundAct) novelActs.push(liveActs[na]);
       }
-      var novelActs = liveActs.slice(skipActs);
       if (matchedEnd >= src.length) return novelActs;
       return novelActs.concat(filterRepaintTail(rec, src, matchedEnd, noPending, onUpdate));
     }

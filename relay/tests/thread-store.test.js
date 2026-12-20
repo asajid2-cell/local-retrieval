@@ -1343,6 +1343,66 @@ test('recorded non-trailing activity is not re-emitted when a trailing activity 
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, live, 0), x => x.text), []);
 });
 
+test('pending reply before a repeated prompt is not consumed by suffix shortcut', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [m('user', 'A'), m('assistant', 'B'), m('user', 'C')];
+  const live = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('assistant', 'B\nmore'), m('activity', 'U'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['B\nmore', 'U', 'C', 'E']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
+test('existing activity is reconciled through the next conversational boundary', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'), m('activity', 'U'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+    m('activity', 'U'), m('user', 'F'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['F']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
+test('activity LCS reconciliation keeps a novel row preceding a known row', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'), m('activity', 'U'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+    m('activity', 'V'), m('activity', 'U'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['V']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
