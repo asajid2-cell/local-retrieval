@@ -1403,6 +1403,167 @@ test('activity LCS reconciliation keeps a novel row preceding a known row', () =
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
 });
 
+test('clipped pending reply with activity preserves historical body and repeated prompt in store helper', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [m('user', 'A'), m('assistant', 'B'), m('user', 'C')];
+  const live = [
+    m('assistant', 'B\nmore'), m('activity', 'U'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['B\nmore', 'U', 'C', 'E']);
+  assert.equal(rec[1].text, 'B', 'historical assistant body is not overwritten');
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
+test('suffix shortcut does not mutate historical body on from > 0 repeated turns in store helper', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [m('user', 'continue'), m('assistant', 'Done')];
+  const live = [
+    m('user', 'continue'), m('assistant', 'Done'),
+    m('user', 'continue'), m('assistant', 'Done\n(2nd body)'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 2);
+  assert.deepEqual(Array.from(out, x => x.text), ['continue', 'Done\n(2nd body)']);
+  assert.equal(rec[1].text, 'Done', 'historical assistant body is not overwritten');
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 2), x => x.text), []);
+
+  const recShort = [m('user', 'continue'), m('assistant', 'Done\nfirst')];
+  const liveShort = [
+    m('user', 'continue'), m('assistant', 'Done\nfirst'),
+    m('user', 'continue'), m('assistant', 'Done'),
+  ];
+  const outShort = sb.MuxThreads.filterRepaintTail(recShort, liveShort, 2);
+  assert.deepEqual(Array.from(outShort, x => x.text), ['continue', 'Done']);
+  assert.equal(recShort[1].text, 'Done\nfirst');
+});
+
+test('recursive suffix reconciliation at from > 0 preserves a new repeated turn in store helper', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('activity', 'T'), m('assistant', 'E'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+    m('user', 'C'), m('assistant', 'E\nmore'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['C', 'E\nmore']);
+  assert.equal(rec[4].text, 'E', 'historical assistant body is not overwritten');
+});
+
+test('pending repeated prompt with extended body is preserved at from > 0 in store helper', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [m('user', 'A'), m('assistant', 'B'), m('user', 'C')];
+  const live = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('user', 'C\nmore'), m('assistant', 'E'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 3);
+  assert.deepEqual(Array.from(out, x => x.text), ['C\nmore', 'E']);
+  assert.equal(rec[2].text, 'C', 'historical pending prompt is not overwritten');
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 3), x => x.text), []);
+});
+
+test('activity reconciliation isolates pre-span and cross-turn activities in store helper', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const recPre = [
+    m('user', 'A'), m('activity', 'T'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'E'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'), m('activity', 'T'),
+  ];
+  const outPre = sb.MuxThreads.filterRepaintTail(recPre, live, 0);
+  assert.deepEqual(Array.from(outPre, x => x.text), ['T']);
+  const recPre2 = recPre.concat(outPre);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(recPre2, live, 0), x => x.text), []);
+
+  const recCross = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'),
+  ];
+  const outCross = sb.MuxThreads.filterRepaintTail(recCross, live, 0);
+  assert.deepEqual(Array.from(outCross, x => x.text), ['T']);
+  const recCross2 = recCross.concat(outCross);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(recCross2, live, 0), x => x.text), []);
+});
+
+test('store.observe preserves clipped pending reply and historical body immutability end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r34-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C')];
+  assert.equal(store.observe('r34-clip', snap, 80), true, 'initial observation changed');
+  fake = [m('assistant', 'B\nmore'), m('activity', 'U'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r34-clip', snap, 80), true, 'clipped observation changed');
+  const texts = () => store.list('r34-clip').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'B\nmore', 'U', 'C', 'E']);
+  assert.equal(store.observe('r34-clip', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'B\nmore', 'U', 'C', 'E']);
+  store.reset('r34-clip');
+});
+
+test('store.observe preserves repeated turn with changed body end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r34b-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'continue'), m('assistant', 'Done')];
+  assert.equal(store.observe('r34-turn', snap, 80), true, 'initial observation changed');
+  fake = [
+    m('user', 'continue'), m('assistant', 'Done'),
+    m('user', 'continue'), m('assistant', 'Done\n(2nd body)'),
+  ];
+  assert.equal(store.observe('r34-turn', snap, 80), true, 'second repeated turn changed');
+  const texts = () => store.list('r34-turn').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['continue', 'Done', 'continue', 'Done\n(2nd body)']);
+  assert.equal(store.observe('r34-turn', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['continue', 'Done', 'continue', 'Done\n(2nd body)']);
+  store.reset('r34-turn');
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

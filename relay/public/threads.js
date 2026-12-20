@@ -642,7 +642,16 @@
       }
       if (tailSuffix) matchP = mp;
     }
-    if (matchP > 0 && !(pendingMsg && pendingCovered && tailConv[0] && tailConv[0].role === 'assistant')) {
+    var protectPendingReply = false;
+    if (pendingMsg && tailConv[0] && tailConv[0].role === 'assistant') {
+      var leadingKnown = false;
+      for (var lkr = 0; lkr < rec.length; lkr++) {
+        var lkrm = rec[lkr];
+        if (lkrm && lkrm.role === 'assistant' && msgEq(lkrm, tailConv[0])) { leadingKnown = true; break; }
+      }
+      if (!leadingKnown) protectPendingReply = true;
+    }
+    if (from === 0 && matchP > 0 && !protectPendingReply) {
       var recStartConv = recConv.length - matchP;
       var tailUpdates = [];
       for (var tu0 = 0; tu0 < matchP; tu0++) {
@@ -656,31 +665,42 @@
         if (typeof onUpdate === 'function') onUpdate(tur, tum);
       }
       var matchedEnd = matchP === tailConv.length ? src.length : tailConvSrc[matchP];
-      var liveActs = [];
-      for (var lg = from; lg < matchedEnd; lg++) {
-        var lgr = src[lg] && src[lg].role;
-        if (lgr !== 'user' && lgr !== 'assistant') liveActs.push(src[lg]);
+      var liveGaps = [], recActsAll = [], recActGaps = [];
+      for (var gp = 0; gp <= matchP; gp++) liveGaps.push([]);
+      for (var lg = 0; lg <= matchP; lg++) {
+        var lgStart = lg === 0 ? from : tailConvSrc[lg - 1] + 1;
+        var lgEnd = lg < matchP ? tailConvSrc[lg] : matchedEnd;
+        for (var lgi = lgStart; lgi < lgEnd; lgi++) {
+          var lgr = src[lgi] && src[lgi].role;
+          if (lgr !== 'user' && lgr !== 'assistant') liveGaps[lg].push(src[lgi]);
+        }
       }
-      var recActs = [];
       var recConvSeen2 = 0;
       for (var rg = 0; rg < rec.length; rg++) {
         var rgr = rec[rg] && rec[rg].role;
         if (rgr === 'user' || rgr === 'assistant') { recConvSeen2++; continue; }
-        if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) recActs.push(rec[rg]);
+        if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) {
+          recActsAll.push(rec[rg]);
+          recActGaps.push(recConvSeen2 - recStartConv);
+        }
       }
       var recActUsed = [];
-      for (var ru = 0; ru < recActs.length; ru++) recActUsed.push(false);
+      for (var ru = 0; ru < recActsAll.length; ru++) recActUsed.push(false);
       var novelActs = [];
-      for (var na = 0; na < liveActs.length; na++) {
-        var foundAct = false;
-        for (var ra = 0; ra < recActs.length; ra++) {
-          if (!recActUsed[ra] && msgEq(liveActs[na], recActs[ra])) {
+      for (var ng = 0; ng <= matchP; ng++) {
+        var gapLive = liveGaps[ng];
+        for (var na = 0; na < gapLive.length; na++) {
+          var foundAct = false;
+          for (var ra = 0; ra < recActsAll.length; ra++) {
+            if (recActUsed[ra] || !msgEq(gapLive[na], recActsAll[ra])) continue;
+            var raGap = recActGaps[ra];
+            if (ng !== 0 && raGap !== ng) continue;
             recActUsed[ra] = true;
             foundAct = true;
             break;
           }
+          if (!foundAct) novelActs.push(gapLive[na]);
         }
-        if (!foundAct) novelActs.push(liveActs[na]);
       }
       if (matchedEnd >= src.length) return novelActs;
       return novelActs.concat(filterRepaintTail(rec, src, matchedEnd, noPending, onUpdate));

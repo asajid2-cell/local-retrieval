@@ -1123,6 +1123,105 @@ test('activity LCS reconciliation keeps a novel row preceding a known row', () =
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
+test('clipped pending reply with activity preserves historical body and repeated prompt', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'U', lead: '', kind: 'text' };
+  const rec = [msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C')];
+  const live = [
+    msg('assistant', 'B\nmore'), act, msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['B\nmore', 'U', 'C', 'E']);
+  assert.equal(rec[1].text, 'B', 'historical assistant body is not overwritten');
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+  s.accumulate(rec);
+  const merged = s.accumulate(live);
+  assert.deepEqual(Array.from(merged, m => m.text), ['A', 'B', 'C', 'B\nmore', 'U', 'C', 'E']);
+});
+
+test('suffix shortcut does not mutate historical body on from > 0 repeated turns', () => {
+  const s = harness();
+  const rec = [msg('user', 'continue'), msg('assistant', 'Done')];
+  const live = [
+    msg('user', 'continue'), msg('assistant', 'Done'),
+    msg('user', 'continue'), msg('assistant', 'Done\n(2nd body)'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 2);
+  assert.deepEqual(Array.from(out, m => m.text), ['continue', 'Done\n(2nd body)']);
+  assert.equal(rec[1].text, 'Done', 'historical assistant body is not overwritten');
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 2), m => m.text), []);
+
+  const recShort = [msg('user', 'continue'), msg('assistant', 'Done\nfirst')];
+  const liveShort = [
+    msg('user', 'continue'), msg('assistant', 'Done\nfirst'),
+    msg('user', 'continue'), msg('assistant', 'Done'),
+  ];
+  const outShort = s.MuxThreads.filterRepaintTail(recShort, liveShort, 2);
+  assert.deepEqual(Array.from(outShort, m => m.text), ['continue', 'Done']);
+  assert.equal(recShort[1].text, 'Done\nfirst');
+});
+
+test('recursive suffix reconciliation at from > 0 preserves a new repeated turn', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), act, msg('assistant', 'E')];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'C'), msg('assistant', 'E\nmore'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['C', 'E\nmore']);
+  assert.equal(rec[4].text, 'E', 'historical assistant body is not overwritten');
+});
+
+test('pending repeated prompt with extended body is preserved at from > 0', () => {
+  const s = harness();
+  const rec = [msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C')];
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('user', 'C\nmore'), msg('assistant', 'E'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 3);
+  assert.deepEqual(Array.from(out, m => m.text), ['C\nmore', 'E']);
+  assert.equal(rec[2].text, 'C', 'historical pending prompt is not overwritten');
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 3), m => m.text), []);
+});
+
+test('activity reconciliation does not bleed pre-span activity to a new trailing row', () => {
+  const s = harness();
+  const act = (t) => ({ role: 'activity', text: t, lead: '', kind: 'text' });
+  const rec = [
+    msg('user', 'A'), act('T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'), act('T'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['T']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('activity reconciliation does not bleed cross-turn activity to a new trailing row', () => {
+  const s = harness();
+  const act = (t) => ({ role: 'activity', text: t, lead: '', kind: 'text' });
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), act('T'), msg('assistant', 'E'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'), act('T'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['T']);
+  const rec2 = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
