@@ -1767,6 +1767,67 @@ test('repeated-body growth updates an earlier anchored occurrence', () => {
     ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'X', 'Q4', 'D']);
 });
 
+test('repeated-body growth still updates when an unrelated later exact reply is unobserved', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q3'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const live = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q3'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+});
+
+test('unobserved later exact replies do not block earlier anchored growth', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const live = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q4', 'D']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q4', 'D']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'X'),
+    msg('user', 'Q3'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const live2 = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'X'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'X', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'X', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+});
+
 test('activity before a trimmed duplicate trailing block matches across replay', () => {
   const s = harness();
   s.accumulate([

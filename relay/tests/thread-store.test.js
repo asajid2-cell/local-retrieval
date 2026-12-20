@@ -2072,6 +2072,46 @@ test('store.observe orders trailing floating activities and allows mixed shrink/
   store.reset('r40a');
 
   fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q3'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r40c', snap, 80), true);
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q3'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r40c', snap, 80), true);
+  assert.deepEqual(texts('r40c'),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+  assert.equal(store.observe('r40c', snap, 80), false);
+  assert.deepEqual(texts('r40c'),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+  store.reset('r40c');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r40d', snap, 80), true);
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q2'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r40d', snap, 80), true);
+  assert.deepEqual(texts('r40d'),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q4', 'D']);
+  assert.equal(store.observe('r40d', snap, 80), false);
+  assert.deepEqual(texts('r40d'),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q4', 'D']);
+  store.reset('r40d');
+
+  fake = [
     m('user', 'X'), m('assistant', 'B'),
     m('user', 'A1'), m('assistant', 'A2'),
     m('activity', 'T'),

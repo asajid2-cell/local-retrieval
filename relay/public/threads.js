@@ -505,17 +505,24 @@
         }
       }
     }
-    function updateRecorded(idx, lm) {
+    function updateRecorded(idx, lm, leadIdx) {
       var r = full[idx];
       if (!r || !lm) return;
+      var hasPrevConv = false;
+      for (var pli = 0; pli < leadIdx; pli++) {
+        var plr = leading[pli] && leading[pli].role;
+        if (plr === 'user' || plr === 'assistant') { hasPrevConv = true; break; }
+      }
       var exactLater = false;
       for (var er = idx + 1; er < full.length; er++) {
         var em = full[er];
-        if (em && em.role === lm.role && messageKey(em) === messageKey(lm)
+        if (!em) continue;
+        if (em.role === lm.role && messageKey(em) === messageKey(lm)
           && String(em.text || '') === String(lm.text || '')) {
-          if (anchoredRec[er]) continue;
-          exactLater = true; break;
+          if (!anchoredRec[er]) exactLater = true;
+          break;
         }
+        if (hasPrevConv && (em.role === 'user' || em.role === 'assistant')) break;
       }
       if (!exactLater && String(lm.text || '').length > String(r.text || '').length) {
         r.text = lm.text; r.kind = lm.kind || r.kind;
@@ -619,14 +626,12 @@
         ri = ai; li = bj;
       }
       var r = recorded[ri], lm = leading[li];
-      updateRecorded(ri, lm);
+      updateRecorded(ri, lm, li);
       out.push(r);
       ri++; li++;
     }
-    var trailingLimit2 = skipFrom;
-    if (trailingLimit2 > li) trailingLimit2 = trimTrailingDup(li, trailingLimit2);
-    if (trailingLimit2 > li) {
-      emitGap(ri, prefixLen, li, trailingLimit2);
+    if (trailingLimit > li) {
+      emitGap(ri, prefixLen, li, trailingLimit);
     } else {
       while (ri < prefixLen) out.push(recorded[ri++]);
     }
