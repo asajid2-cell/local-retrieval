@@ -1078,7 +1078,14 @@
         if (launchMode === 'gateway') {
           // Gateway resume is PC-local: the PC bridge opens/focuses the local Gateway terminal and
           // muxd owns the writer. Do not also open a web console tab for it (that is the double-open).
-          rowStatus(article, 'Resumed on your PC as ' + outcome.muxName + ' (Gateway terminal).', 'ok');
+          var detail = String(outcome.detail || '');
+          var attachFailed = /attach failed|attach with mux|could not open/i.test(detail);
+          rowStatus(
+            article,
+            attachFailed
+              ? 'Resumed on your PC as ' + outcome.muxName + ' (Gateway), but the local terminal did not open: ' + detail
+              : 'Resumed on your PC as ' + outcome.muxName + ' (Gateway terminal).' + (detail && /local terminal/i.test(detail) ? '' : ''),
+            attachFailed ? 'warn' : 'ok');
         } else {
           rowStatus(article, 'Resumed as ' + outcome.muxName + '.', 'ok');
           openSession(outcome.muxName);

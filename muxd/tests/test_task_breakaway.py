@@ -105,16 +105,91 @@ class LaunchScriptContractTests(unittest.TestCase):
         self.assertIn("Win32_Process", source)
         self.assertIn("-MethodName Create", source)
         self.assertIn("-TaskChild", source)
-        self.assertIn("while (Get-Process -Id $detachedPid", source)
+        self.assertIn("WaitForExit()", source)
+        self.assertIn("exit $detached.ExitCode", source)
         self.assertIn("System.Diagnostics.ProcessStartInfo", source)
         self.assertIn("UseShellExecute = $false", source)
         self.assertNotIn("Start-Process -Wait", source)
-        self.assertIn("& $keysafe run mux-host-token", source)
+        self.assertIn("Alias(\"Keysafe\")", source)
+        self.assertIn("$effectiveKeysafe", source)
+        self.assertNotIn("$keysafe = $Keysafe", source)
+        self.assertIn("& $effectiveKeysafe run mux-host-token", source)
+        self.assertIn("-ParentPid", source)
+        self.assertIn("taskkill.exe /PID $targetPid /T /F", source)
+        self.assertIn("Quote-WinArg", source)
 
 
 @unittest.skipUnless(os.name == "nt" and POWERSHELL.exists() and PYTHONW.exists(),
                      "requires Windows PowerShell and C:\\Python311\\pythonw.exe")
 class BreakawayIntegrationTests(unittest.TestCase):
+    def test_stopping_outer_task_kills_detached_wrapper_tree(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-taskstop-"))
+        outer = None
+        leaf_pid = 0
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text(
+                "import json, os, time\n"
+                "from pathlib import Path\n"
+                "Path(__file__).with_name('probe.json').write_text(json.dumps({'pid': os.getpid()}), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            (temp / "fake-keysafe.ps1").write_text(
+                "$index = [Array]::IndexOf($args, '-Command')\n"
+                "if ($index -lt 0 -or $index -ge ($args.Count - 1)) { throw 'missing -Command' }\n"
+                "$env:MUX_HOST_TOKEN = 'test-token'\n"
+                "Invoke-Expression ([string]$args[$index + 1])\n"
+                "if ($null -eq $LASTEXITCODE) { exit 0 }\n"
+                "exit $LASTEXITCODE\n",
+                encoding="utf-8",
+            )
+            args = [
+                str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                "-RuntimeRoot", str(temp), "-Keysafe", str(temp / "fake-keysafe.ps1"),
+            ]
+            outer = subprocess.Popen(
+                args, cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            probe_path = temp / "probe.json"
+            deadline = time.time() + 15
+            while time.time() < deadline and not probe_path.exists():
+                time.sleep(0.1)
+            self.assertTrue(probe_path.exists(), "detached wrapper never started the leaf probe")
+            leaf_pid = int(json.loads(probe_path.read_text(encoding="utf-8"))["pid"])
+            self.assertTrue(ctypes_pid_alive(leaf_pid), "leaf was not alive before stopping the task")
+
+            # Stopping the Task Scheduler task terminates only this outer PowerShell. The detached wrapper
+            # must notice its parent vanished and tear down its own tree (keysafe + pythonw leaf).
+            subprocess.run(
+                ["taskkill.exe", "/PID", str(outer.pid), "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            deadline = time.time() + 8
+            while time.time() < deadline and ctypes_pid_alive(leaf_pid):
+                time.sleep(0.2)
+            self.assertFalse(
+                ctypes_pid_alive(leaf_pid),
+                "stopping the outer task left the detached wrapper/pythonw leaf orphaned",
+            )
+        finally:
+            if outer is not None and outer.poll() is None:
+                try:
+                    outer.kill()
+                except Exception:
+                    pass
+            if leaf_pid and ctypes_pid_alive(leaf_pid):
+                subprocess.run(
+                    ["taskkill.exe", "/PID", str(leaf_pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+            shutil.rmtree(temp, ignore_errors=True)
+
     def test_leaf_launched_by_task_wrapper_is_outside_the_nonbreakaway_job(self):
         temp = Path(tempfile.mkdtemp(prefix="muxd-breakaway-"))
         outer_handle = None
@@ -141,7 +216,7 @@ class BreakawayIntegrationTests(unittest.TestCase):
                 "    breakaway = {'ok': True}\n"
                 "except OSError as error:\n"
                 "    breakaway = {'ok': False, 'winerror': getattr(error, 'winerror', None), 'error': str(error)}\n"
-                "payload = {'pid': os.getpid(), 'inJob': bool(in_job.value), 'ok': bool(ok), 'breakaway': breakaway, 'argv': sys.argv}\n"
+                "payload = {'pid': os.getpid(), 'inJob': bool(in_job.value), 'ok': bool(ok), 'breakaway': breakaway, 'token': os.environ.get('MUX_HOST_TOKEN'), 'argv': sys.argv}\n"
                 "Path(__file__).with_name('probe.json').write_text(json.dumps(payload), encoding='utf-8')\n"
                 "time.sleep(1.2)\n",
                 encoding="utf-8",
@@ -232,6 +307,10 @@ class BreakawayIntegrationTests(unittest.TestCase):
             probe = json.loads(probe_path.read_text(encoding="utf-8"))
             probe_pid = int(probe.get("pid") or 0)
             self.assertTrue(probe.get("ok"), probe)
+            self.assertEqual(
+                probe.get("token"), "test-token",
+                "the wrapper did not run the injected -Keysafe override; it may have executed real keysafe",
+            )
             outer_in_job = wintypes.BOOL(False)
             self.assertTrue(k32.IsProcessInJob(outer_handle, job, ctypes.byref(outer_in_job)))
             self.assertTrue(outer_in_job.value, "test wrapper was not actually inside the non-breakaway job")
@@ -281,6 +360,25 @@ def wait_is_timeout(k32, handle, milliseconds):
 
 def wait_object(k32, handle, milliseconds):
     return k32.WaitForSingleObject(handle, milliseconds) == WAIT_OBJECT_0
+
+
+def ctypes_pid_alive(pid):
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
 
 
 if __name__ == "__main__":

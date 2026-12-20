@@ -105,32 +105,106 @@ function createThreadStore(stateDir) {
   // screen (possibly after leading context/stale rows, possibly repeated; prefer the LAST occurrence).
   // A suffix-only match keeps two turns that merely open the same way distinct, while tolerating a TUI
   // repaint that shows extra context above the tail instead of failing the overlap and duplicating turns.
-  function merge(leaf, live) {
-    const rec = leaf.msgs;
-    let overlap = 0;
-    let liveStart = 0;
+  function alignOverlap(rec, live) {
     const maxK = Math.min(rec.length, live.length);
-    for (let k = maxK; k > 0 && !overlap; k--) {
-      for (let i = live.length - k; i >= 0; i--) {
+    let prefix = null, floating = null;
+    for (let k = maxK; k > 0 && !prefix; k--) {
+      let ok = true;
+      for (let x = 0; x < k; x++) {
+        if (msgKey(rec[rec.length - k + x]) !== msgKey(live[x])) { ok = false; break; }
+      }
+      if (ok) prefix = { overlap: k, liveStart: 0, anchored: true };
+    }
+    // Floating match only with strong evidence: >=2 turns and at least one non-wildcard key.
+    for (let k = maxK; k >= 2 && !floating; k--) {
+      for (let i = live.length - k; i >= 1; i--) {
         let ok = true;
+        let strong = false;
         for (let x = 0; x < k; x++) {
-          if (msgKey(rec[rec.length - k + x]) !== msgKey(live[i + x])) { ok = false; break; }
+          const kr = msgKey(rec[rec.length - k + x]);
+          const kl = msgKey(live[i + x]);
+          if (kr !== kl) { ok = false; break; }
+          if (kr !== 'status|\u0000transient') strong = true;
         }
-        if (ok) { overlap = k; liveStart = i; break; }
+        if (ok && strong) { floating = { overlap: k, liveStart: i, anchored: false }; break; }
       }
     }
+    if (prefix) {
+      const tail = live.slice(prefix.overlap);
+      let duplicateTail = false;
+      if (tail.length && floating) {
+        for (let j = 0; j + tail.length <= rec.length && !duplicateTail; j++) {
+          let same = true;
+          for (let x = 0; x < tail.length; x++) {
+            const r = rec[j + x], m = tail[x];
+            if (!r || msgKey(r) !== msgKey(m) || String(r.text || '') !== String(m.text || '')) { same = false; break; }
+          }
+          if (same) duplicateTail = true;
+        }
+      }
+      if (duplicateTail) return floating;
+      return prefix;
+    }
+    return floating || { overlap: 0, liveStart: 0, anchored: false };
+  }
+
+  function merge(leaf, live) {
+    const transKey = 'status|\u0000transient';
+    const original = leaf.msgs;
+    let rec = original.filter(m => msgKey(m) !== transKey);
+    const liveMain = live.filter(m => msgKey(m) !== transKey);
+    const align = alignOverlap(rec, liveMain);
+    const overlap = align.overlap;
+    const liveStart = align.liveStart;
+    const prefixLen = rec.length - overlap;
+    const overlapRec = rec.slice(prefixLen);
     let changed = false;
     for (let i = 0; i < overlap; i++) {
-      const r = rec[rec.length - overlap + i];
-      const m = live[liveStart + i];
+      const r = overlapRec[i];
+      const m = liveMain[liveStart + i];
+      if (!r || !m) continue;
       if (r.text !== m.text || (m.kind && r.kind !== m.kind)) { r.text = m.text; r.kind = m.kind || r.kind; changed = true; }
     }
-    for (let i = liveStart + overlap; i < live.length; i++) {
-      const m = live[i];
+    let merged = rec;
+    // Preserve distinct newly-seen turns skipped by a floating match instead of dropping them.
+    if (overlap > 0 && !align.anchored) {
+      const known = new Set(rec.map(msgKey));
+      const unmatched = [];
+      for (let i = 0; i < liveStart; i++) {
+        const m = liveMain[i];
+        if (!m || !String(m.text || '').trim()) continue;
+        if (m.role !== 'user' && m.role !== 'assistant') continue;
+        const k = msgKey(m);
+        if (known.has(k)) continue;
+        known.add(k);
+        unmatched.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
+      }
+      if (unmatched.length) {
+        merged = rec.slice(0, prefixLen).concat(unmatched, overlapRec);
+        changed = true;
+      }
+    }
+    for (let i = liveStart + overlap; i < liveMain.length; i++) {
+      const m = liveMain[i];
       if (!m || !String(m.text || '').trim()) continue;
-      rec.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
+      merged.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
       changed = true;
     }
+    if (live.length && msgKey(live[live.length - 1]) === transKey) {
+      const tm = live[live.length - 1];
+      const prior = original.filter(m => msgKey(m) === transKey).slice(-1)[0];
+      if (prior) {
+        if (prior.text !== tm.text || (tm.kind && prior.kind !== tm.kind)) {
+          prior.text = tm.text; prior.kind = tm.kind || prior.kind; changed = true;
+        }
+        merged.push(prior);
+      } else {
+        merged.push({ id: ++leaf.nextId, role: tm.role, lead: tm.lead, text: tm.text, kind: tm.kind || 'text' });
+        changed = true;
+      }
+    }
+    rec = merged;
+    leaf.msgs = rec;
     let total = 0;
     for (const m of rec) total += String(m.text || '').length;
     let cut = 0;

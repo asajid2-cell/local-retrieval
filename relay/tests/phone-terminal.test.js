@@ -176,12 +176,14 @@ test('a reconnect that lost an owned grid retakes once, while an explicit releas
   const onControl = fnSrc('onControl');
   const restore = onControl.indexOf("prevOwner==='mine' && sizeGridOwner==='local'");
   assert.ok(restore > 0, 'onControl must recognise the reconnect ownership-loss edge');
-  const block = onControl.slice(restore, restore + 600);
+  const block = onControl.slice(restore, restore + 1200);
   assert.match(block, /gridReconnectPending===current/, 'only while a reconnect restore is pending');
   assert.match(block, /prevOwner==='mine' && sizeGridOwner==='local' && !sizePinned/, 'only after ownership fell back to local');
-  assert.match(block, /gridUserReleasedSession!==current/, 'an explicit release is never undone');
-  assert.match(block, /setTimeout\(\(\)=>\{[\s\S]{0,160}takeGrid\(\);/, 'and it retakes the grid once');
-  assert.match(fnSrc('releaseGrid'), /gridUserReleasedSession\s*=\s*current/,
+  assert.match(block, /!gridUserReleasedSessions\.has\(current\)/, 'an explicit release is never undone');
+  assert.match(block, /current!==restoreTarget/, 'a session switch cancels the pending restore');
+  assert.match(block, /visibilityState!=='visible'|visibilityState!=='visible'/, 'a hidden tab does not retake the grid');
+  assert.match(block, /setTimeout\(\(\)=>\{[\s\S]{0,500}takeGrid\(\);/, 'and it retakes the grid once');
+  assert.match(fnSrc('releaseGrid'), /gridUserReleasedSessions\.add\(current\)/,
     'releasing records the user intent so reconnect restore stays out of the way');
 });
 

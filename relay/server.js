@@ -4268,8 +4268,17 @@ wssHost.on('connection', (ws, req) => {
         const graceMs = Math.min(Math.max(HOST_SB_WAIT_MS * 4, 1000), 3000);
         for (const c of st.clients.values()) {
           if (!c.hosted || c.ws.readyState !== 1 || !c.sbWait) continue;
+          // One grace per sbWait, bounded by an absolute deadline: a stream of empty replies must not
+          // re-arm the timer forever and postpone the defined banner.
+          if (c.sbGraceUntil > 0) continue;
+          const now = Date.now();
+          const existing = (c.sbWaitAt || now) + HOST_SB_WAIT_MS;
+          c.sbGraceUntil = Math.max(existing, now + graceMs);
           if (c.sbTimer) clearTimeout(c.sbTimer);
-          c.sbTimer = setTimeout(() => { if (c.sbWait) paintStateL(n, st, c); }, graceMs);
+          c.sbTimer = setTimeout(
+            () => { if (c.sbWait) paintStateL(n, st, c); },
+            Math.max(1, c.sbGraceUntil - now)
+          );
         }
         return;
       }
@@ -4586,6 +4595,7 @@ wssHost.on('connection', (ws, req) => {
       for (const c of st.clients.values()) {
         if (!c.hosted || c.ws.readyState !== 1) continue;
         c.sbWait = true; c.wentLive = false; c.stateL = false; c.repairPending = false;
+        c.sbGraceUntil = 0; c.sbWaitAt = Date.now();
         c.q = []; c.qBytes = 0; c.qMark = 0;
         asked = requestSessionScrollback(n, st, c) || asked;
         // Watchdog for the reply above: if the seed or the reply never lands, the viewer still reaches
@@ -4949,6 +4959,7 @@ function paintSnapshot(name, st, client, snap) {
   if (!sendViewer(name, st, client, CLEAR_SCREEN, true)) return false;
   if (!sendViewer(name, st, client, Buffer.from(snap, 'utf8'), true)) return false;
   client.sbWait = false; client.wentLive = true; client.stateL = false; client.repairPending = false;
+  client.sbGraceUntil = 0; client.sbWaitAt = 0;
   if (client.sbTimer) { clearTimeout(client.sbTimer); client.sbTimer = null; }
   st.sbWaiters.delete(client.id);
   client.q = []; client.qBytes = 0; client.qMark = 0;
@@ -4965,6 +4976,7 @@ function paintStateL(name, st, client) {
   // whose screen is genuinely blank gets - that is paintBlankScreen below, precisely so the two causes are
   // never confused in front of the user.
   client.sbWait = false; client.wentLive = true; client.stateL = true; client.repairPending = false;
+  client.sbGraceUntil = 0; client.sbWaitAt = 0;
   st.sbWaiters.delete(client.id);
   const ok = sendViewer(name, st, client, CLEAR_SCREEN, true)
     && sendViewer(name, st, client, STATE_BANNER, true);
@@ -4980,6 +4992,7 @@ function paintStateL(name, st, client) {
 function paintBlankScreen(name, st, client) {
   if (!client || client.removed || client.ws.readyState !== 1) return false;
   client.sbWait = false; client.wentLive = true; client.stateL = false; client.repairPending = false;
+  client.sbGraceUntil = 0; client.sbWaitAt = 0;
   if (client.sbTimer) { clearTimeout(client.sbTimer); client.sbTimer = null; }
   if (client.watchAckTimer) { clearTimeout(client.watchAckTimer); client.watchAckTimer = null; }
   st.sbWaiters.delete(client.id);
@@ -5537,7 +5550,7 @@ wss.on('connection', async (ws, req) => {
     // only on an actual send. Crediting it with the relay's received-bytes offset made a reply that
     // covers [pos,recv) look like a rewind for a viewer that never saw those bytes - exactly the case
     // where `recv` has outrun `pos` inside an open escape sequence - and left it on the banner.
-    const client = { id, ws, term: null, hosted: true, vcols, vrows, sbWait: true, wentLive: false, sbTok: ++_cid, q: [], qBytes: 0, qMark: 0, repairPending: false, painted: 0, dropUntil: null, dropTimer: null, deviceId, label, visible: true, lastActive: Date.now(), connAt: Date.now() };
+    const client = { id, ws, term: null, hosted: true, vcols, vrows, sbWait: true, wentLive: false, sbGraceUntil: 0, sbWaitAt: Date.now(), sbTok: ++_cid, q: [], qBytes: 0, qMark: 0, repairPending: false, painted: 0, dropUntil: null, dropTimer: null, deviceId, label, visible: true, lastActive: Date.now(), connAt: Date.now() };
     st.clients.set(id, client);
     // If THIS attach is what starts the feed for a stream owner, the tee answers the watch by pushing its
     // whole ring as a resync. Asking muxd for scrollback on the same attach sends the same history a

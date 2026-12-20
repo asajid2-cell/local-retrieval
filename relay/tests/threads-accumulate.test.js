@@ -50,6 +50,7 @@ function harness() {
   vm.createContext(sandbox);
   vm.runInContext(
     fnSrc('threadsKey') + '\n'
+    + fnSrc('threadsAlignOverlap') + '\n'
     + fnSrc('threadMessageSame') + '\n'
     + fnSrc('mergeThreadSequences') + '\n'
     + fnSrc('accumulateThreads')
@@ -215,6 +216,80 @@ test('the Threads row scan is bounded and the render hook is debounced', () => {
   assert.match(scan, /for\(let i=start;i<b\.length;i\+\+\)/, 'and only visit the tail');
   assert.match(SRC, /term\.onRender\(\(\)=>\{ if\(threadSafeToRender\(\)\) scheduleThreadsRender\(\); \}\)/,
     'term.onRender must coalesce into the 120ms Threads debounce instead of rebuilding per paint');
+});
+
+test('a repeated turn with a new body is appended, while an exact duplicate repaint is not', () => {
+  const s = harness();
+  s.accumulate([msg('user', 'continue'), msg('assistant', 'Done')]);
+  const repeated = s.accumulate([
+    msg('user', 'continue'), msg('assistant', 'Done'),
+    msg('user', 'continue'), msg('assistant', 'Done (2nd body)'),
+  ]);
+  assert.equal(repeated.filter(m => m.role === 'user' && m.text === 'continue').length, 2);
+  assert.deepEqual(
+    Array.from(repeated.filter(m => m.role === 'assistant'), m => m.text),
+    ['Done', 'Done (2nd body)']);
+
+  const s2 = harness();
+  s2.accumulate([msg('assistant', 'A'), msg('assistant', 'B'), msg('assistant', 'C')]);
+  const exact = s2.accumulate([
+    msg('assistant', 'A'), msg('assistant', 'B'), msg('assistant', 'C'),
+    msg('assistant', 'B'), msg('assistant', 'C'),
+  ]);
+  assert.deepEqual(Array.from(exact, m => m.text), ['A', 'B', 'C'],
+    'an exact duplicated tail is a repaint artifact and must not duplicate turns');
+});
+
+test('a single wildcard status at an offset never swallows unseen user/assistant turns', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'first question'), msg('assistant', 'first answer'),
+    msg('status', '✻ Working… (1s)'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'second question'), msg('assistant', 'second answer'),
+    msg('status', '✻ Working… (2s)'),
+  ]);
+  assert.equal(out.filter(m => m.role === 'user').length, 2, 'the new user turn is preserved');
+  assert.equal(out.filter(m => m.role === 'assistant').length, 2, 'the new assistant turn is preserved');
+  assert.ok(out.some(m => m.text === 'second question'));
+  assert.ok(out.some(m => m.text === 'second answer'));
+});
+
+test('a completed timer summary is durable history, not a collapsing transient', () => {
+  const s = harness();
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Cooked for 46m')), false,
+    'a completed timer summary must stay as history');
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Working… (46m)')), true,
+    'a running elapsed timer still collapses');
+  const collapsed = s.MuxThreads.collapseTransient([
+    msg('assistant', 'finished work'),
+    msg('status', '✻ Cooked for 46m'),
+    msg('status', '✻ Working… (3s)'),
+  ]);
+  assert.ok(collapsed.some(m => /Cooked for 46m/.test(m.text)), 'completed summary survives');
+  assert.ok(collapsed.some(m => /Working… \(3s\)/.test(m.text)), 'new running timer appears');
+});
+
+test('floating alignment preserves distinct unseen user/assistant turns', () => {
+  const s = harness();
+  s.accumulate([msg('user', 'old one'), msg('assistant', 'old reply')]);
+  const out = s.accumulate([
+    msg('user', 'new turn'), msg('assistant', 'new reply'),
+    msg('user', 'old one'), msg('assistant', 'old reply'),
+  ]);
+  assert.ok(out.some(m => m.text === 'new turn'), 'unseen user turn is not dropped');
+  assert.ok(out.some(m => m.text === 'new reply'), 'unseen assistant turn is not dropped');
+  assert.equal(out.filter(m => m.text === 'old one').length, 1, 'old turn is not duplicated');
+});
+
+test('history SCS merge keeps the longer text of a matched turn', () => {
+  const s = harness();
+  const earlier = [{ ...msg('assistant', 'Working on it\n\nHalf'), id: 's1' }];
+  const later = [{ ...msg('assistant', 'Working on it\n\nHalf done'), id: '1' }];
+  const merged = s.mergeSeq(earlier, later);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].text, 'Working on it\n\nHalf done');
 });
 
 test('the record is per session, and a switch starts a new one', () => {

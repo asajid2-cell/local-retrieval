@@ -523,9 +523,6 @@
   /* Dragging a bubble on iOS started a text selection and popped the Proofread/Rewrite menu instead of
      scrolling the conversation. The list is a scroll surface; taps still go to the composer/controls. */
   .th-msg { display:flex; flex-direction:column; margin:0 0 var(--sp3); max-width:100%; }
-  .th-msg, .th-msg .th-body, .th-msg .th-who {
-    -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
-  }
   .th-msg:last-child { margin-bottom:0; }
   /* A continuation of the SAME speaker's run: no label, and only a hairline gap, so several short turns read
      as one turn rather than as a stack of unrelated cards. */
@@ -1544,45 +1541,109 @@ function threadsKey(m){
   const nl=t.indexOf(String.fromCharCode(10));
   return (m.role||'text')+'|'+(nl<0?t:t.slice(0,nl)).trim();
 }
+function threadsAlignOverlap(rec, live, key){
+  const maxK=Math.min(rec.length, live.length);
+  let prefix=null, floating=null;
+  // Prefix-anchored candidate first: the record's suffix continues at the very start of the screen.
+  for(let k=maxK; k>0 && !prefix; k--){
+    let ok=true;
+    for(let x=0;x<k;x++){
+      if(key(rec[rec.length-k+x])!==key(live[x])){ ok=false; break; }
+    }
+    if(ok) prefix={ overlap:k, liveStart:0, anchored:true };
+  }
+  // Floating candidate: strong evidence only (>=2 turns, at least one non-wildcard key). A single
+  // wildcard transient status at an offset must never swallow unseen user/assistant turns.
+  for(let k=maxK; k>=2 && !floating; k--){
+    for(let i=live.length-k; i>=1; i--){
+      let ok=true, strong=false;
+      for(let x=0;x<k;x++){
+        const kr=key(rec[rec.length-k+x]), kl=key(live[i+x]);
+        if(kr!==kl){ ok=false; break; }
+        if(kr!=='status|\u0000transient') strong=true;
+      }
+      if(ok && strong){ floating={ overlap:k, liveStart:i, anchored:false }; break; }
+    }
+  }
+  if(prefix){
+    const tail=live.slice(prefix.overlap);
+    // An exact duplicate of an earlier screen block is a repaint artifact: prefer the latest
+    // occurrence so the duplicate tail is not appended. A repeated block whose body changed is a
+    // genuinely new turn and stays prefix-anchored.
+    let duplicateTail=false;
+    if(tail.length && floating){
+      for(let j=0;j+tail.length<=rec.length && !duplicateTail;j++){
+        let same=true;
+        for(let x=0;x<tail.length;x++){
+          const r=rec[j+x], m=tail[x];
+          if(!r || key(r)!==key(m) || String(r.text||'')!==String(m.text||'')){ same=false; break; }
+        }
+        if(same) duplicateTail=true;
+      }
+    }
+    if(duplicateTail) return floating;
+    return prefix;
+  }
+  return floating || { overlap:0, liveStart:0, anchored:false };
+}
 function accumulateThreads(live, accKey){
   const name=accKey || current||'';
   if(!name) return live;
   const st=threadAccum[name] || (threadAccum[name]={ msgs:[] });
-  const rec=st.msgs;
-  // The screen shows a TAIL of the conversation, so the merge is an ALIGNMENT, not a lookup: find the
-  // longest run at the end of the record that also appears contiguously ON the screen. The screen may
-  // begin with context/older noise before that run (a repaint starting above the tail, or a stale row
-  // left by an in-place TUI repaint), and may even repeat a block; prefer the LAST occurrence, so the
-  // newest screen tail wins and the context before it is ignored instead of appended as duplicate turns.
-  // The run must still be a suffix of the record, which is what keeps two turns that merely OPEN the same
-  // way distinct (test: two different turns that open the same way).
+  const original=st.msgs;
+  // The screen shows a TAIL of the conversation. Align on the durable (non-transient) messages so a
+  // clock tick between two turns cannot break alignment or duplicate the turns around it.
   const key=m=>threadsKey(m);
-  let overlap=0, liveStart=0;
-  const maxK=Math.min(rec.length, live.length);
-  for(let k=maxK; k>0 && !overlap; k--){
-    for(let i=live.length-k; i>=0; i--){
-      let ok=true;
-      for(let x=0;x<k;x++){
-        if(key(rec[rec.length-k+x])!==key(live[i+x])){ ok=false; break; }
-      }
-      if(ok){ overlap=k; liveStart=i; break; }
-    }
-  }
+  const transKey='status|\u0000transient';
+  let rec=original.filter(m=>key(m)!==transKey);
+  const liveMain=live.filter(m=>key(m)!==transKey);
+  const align=threadsAlignOverlap(rec, liveMain, key);
+  const overlap=align.overlap, liveStart=align.liveStart;
+  const prefixLen=rec.length-overlap;
+  const overlapRec=rec.slice(prefixLen);
   // A live message that is part of the overlap refreshes the recorded copy, because the screen is the
-  // newer truth for a turn that is still being written. Live messages after the overlap are appended.
+  // newer truth for a turn that is still being written.
   for(let i=0;i<overlap;i++){
-    const r=rec[rec.length-overlap+i];
-    const m=live[liveStart+i];
+    const r=overlapRec[i];
+    const m=liveMain[liveStart+i];
+    if(!r || !m) continue;
     r.text=m.text;
     r.kind=m.kind||r.kind;
   }
-  for(let i=liveStart+overlap;i<live.length;i++){
-    const m=live[i];
+  let merged=rec;
+  // A floating match may skip newly-seen distinct turns above the matched tail; insert those rather
+  // than dropping them. Only keys not already anywhere in the record are treated as distinct.
+  if(overlap>0 && !align.anchored){
+    const known=new Set(rec.map(key));
+    const unmatched=[];
+    for(let i=0;i<liveStart;i++){
+      const m=liveMain[i];
+      if(!m || !String(m.text||'').trim()) continue;
+      if(m.role!=='user' && m.role!=='assistant') continue;
+      const k=key(m);
+      if(known.has(k)) continue;
+      known.add(k);
+      unmatched.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
+    }
+    if(unmatched.length) merged=rec.slice(0, prefixLen).concat(unmatched, overlapRec);
+  }
+  for(let i=liveStart+overlap;i<liveMain.length;i++){
+    const m=liveMain[i];
     if(!m || !String(m.text||'').trim()) continue;
     // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id
     // survives a text update, so an open thought block stays open while the message below it streams.
-    rec.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
+    merged.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
   }
+  // A transient activity row is current only while it is the last row on screen; keep one tail slot
+  // and update its clock text, never letting it participate in alignment.
+  if(live.length && key(live[live.length-1])===transKey){
+    const tm=live[live.length-1];
+    const prior=original.filter(m=>key(m)===transKey).slice(-1)[0];
+    if(prior){ prior.text=tm.text; prior.kind=tm.kind||prior.kind; merged.push(prior); }
+    else merged.push({ id: st.nextId = (st.nextId|0)+1, role:tm.role, lead:tm.lead, text:tm.text, kind:tm.kind||'text' });
+  }
+  rec=merged;
+  st.msgs=rec;
   // Trim from the front against a message count and a character budget, so a long session stays bounded.
   let total=0;
   for(const m of rec) total+=m.text.length;
@@ -1628,20 +1689,29 @@ function mergeThreadSequences(earlier, later){
   if(!a.length) return b;
   if(!b.length) return a;
   const n=a.length, m=b.length;
+  const ak=a.map(threadsKey), bk=b.map(threadsKey);
+  const at=a.map(m=>String(m.text||'')), bt=b.map(m=>String(m.text||''));
+  const same=(i,j)=>ak[i]===bk[j]&&(at[i]===bt[j]||at[i].startsWith(bt[j])||bt[j].startsWith(at[i]));
+  const pick=(i,j)=>at[i].length>bt[j].length?a[i]:(bt[j].length>at[i].length?b[j]:(b[j]||a[i]));
   if(n*m>800000){
     const out=a.slice();
-    for(const x of b) if(!out.slice(-40).some(y=>threadMessageSame(x,y))) out.push(x);
+    const seen=new Set(ak);
+    for(let j=0;j<m;j++){
+      if(seen.has(bk[j])) continue;
+      seen.add(bk[j]);
+      out.push(b[j]);
+    }
     return out;
   }
   const dp=Array.from({length:n+1},()=>new Uint16Array(m+1));
   for(let i=n-1;i>=0;i--){
     for(let j=m-1;j>=0;j--){
-      dp[i][j]=threadMessageSame(a[i],b[j]) ? dp[i+1][j+1]+1 : Math.max(dp[i+1][j],dp[i][j+1]);
+      dp[i][j]=same(i,j) ? dp[i+1][j+1]+1 : Math.max(dp[i+1][j],dp[i][j+1]);
     }
   }
   const out=[]; let i=0,j=0;
   while(i<n && j<m){
-    if(threadMessageSame(a[i],b[j])){ out.push(b[j]); i++; j++; }
+    if(same(i,j)){ out.push(pick(i,j)); i++; j++; }
     else if(dp[i+1][j]>=dp[i][j+1]){ out.push(a[i]); i++; }
     else { out.push(b[j]); j++; }
   }
@@ -1978,6 +2048,8 @@ function renderThreads(force){
   const leafKey=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : (sameSession ? threadLeafKey : '');
   const accKey=current+'#'+leafKey;
   if(threadLeafKey!==leafKey || threadsRenderedFor!==accKey){
+    if(threadAltTimer){ clearTimeout(threadAltTimer); threadAltTimer=0; }
+    threadAltSince=0; threadAltFor='';
     threadLeafKey=leafKey; threadsRenderedFor=accKey;
     host.innerHTML='';
     threadNodes[accKey]=[];
@@ -1993,9 +2065,15 @@ function renderThreads(force){
   // while the terminal is actually on the normal buffer, which used to flash the banner on a healthy tab.
   if(buf.kind==='alternate'){
     const now=Date.now();
-    if(threadAltFor!==accKey || !threadAltSince){ threadAltFor=accKey; threadAltSince=now; }
+    if(threadAltFor!==accKey || !threadAltSince){
+      if(threadAltTimer){ clearTimeout(threadAltTimer); threadAltTimer=0; }
+      threadAltFor=accKey; threadAltSince=now;
+    }
     if(now-threadAltSince<350){
-      if(!threadAltTimer) threadAltTimer=setTimeout(()=>{ threadAltTimer=0; if(isMobile() && mobileView==='threads') renderThreads(true); }, 360);
+      if(!threadAltTimer) threadAltTimer=setTimeout(()=>{
+        threadAltTimer=0;
+        if(mobileView==='threads' && current) renderThreads(true);
+      }, 360);
       return;
     }
     if(threadAltTimer){ clearTimeout(threadAltTimer); threadAltTimer=0; }
@@ -3759,20 +3837,35 @@ function onControl(s){
   if(sizeGridOwner === 'mine' && window.__muxGridTiming && !window.__muxGridTiming.ackAt){
     window.__muxGridTiming.ackAt = Math.round(performance.now());
   }
-  if(sizeGridOwner === 'mine' && current){ gridOwnedSession=current; gridReconnectPending=''; }
+  if(sizeGridOwner === 'mine' && current){
+    gridOwnedSession=current; gridReconnectPending='';
+    gridUserReleasedSessions.delete(current);
+  }
   // Reconnect restore: the relay releases the pin when the viewer socket drops, so the first frame
   // after a reconnect carries the pane's wide local grid even though THIS phone had taken it moments
   // ago. This flag is set by the reconnect's onopen, so a mid-session local reclaim by the PC (no
   // reconnect) is never fought. An explicit release is never undone either.
   if(prevOwner==='mine' && sizeGridOwner==='local' && !sizePinned && !_gridBusy
      && current && gridReconnectPending===current && gridOwnedSession===current
-     && gridUserReleasedSession!==current && isMobile()){
+     && !gridUserReleasedSessions.has(current) && isMobile()){
+    const restoreTarget=current, restoreSock=ws;
     gridOwnedSession=''; gridReconnectPending='';
     clearFail();
     setTimeout(()=>{
-      if(!current || _gridBusy || (sizePinned && sizeMine)) return;
-      if(isMobile()) takeGrid();
+      if(current!==restoreTarget) return;
+      if(!ws || ws!==restoreSock || ws.readyState!==1) return;
+      if(document.visibilityState!=='visible') return;
+      if(_gridBusy || sizePinned) return;
+      if(gridUserReleasedSessions.has(restoreTarget)) return;
+      if(!isMobile()) return;
+      takeGrid();
     }, 300);
+  }
+  // A walking-away local reclaim or mode loss ends our ownership claim; a reconnect restore above
+  // has already consumed the flag it needed. Stale ownedSession must not make a later reconnect fight.
+  if(sizeGridOwner!=='mine' && current && gridOwnedSession===current){
+    gridOwnedSession='';
+    gridReconnectPending='';
   }
   // Repaint only when this frame tells the surface something it does not already show: the grid moved,
   // or ownership moved (a take/release changes who paints whom). Re-asserting the same grid used to run
@@ -3833,7 +3926,8 @@ let _gridBusy = null;          // 'take' | 'release' while a request is in fligh
 // Remember that this phone owned the grid for a session, so a socket/visibility reconnect that made the
 // relay release the pin can restore the readable grid once instead of leaving the resumed phone at the
 // PC's 209x51. Deliberate release comes back to the PC and is never undone this way.
-let gridOwnedSession='', gridUserReleasedSession='', gridReconnectPending='';
+let gridOwnedSession='', gridReconnectPending='';
+const gridUserReleasedSessions = new Set();
 let _paintReady = false;       // first 'd' after attach always repaints; after that only real changes do
 let _ownedRefitAt = 0;         // last time an owned grid was re-requested because its cell had changed
 // The grid this device takes is THIS viewport's, at a WHOLE-PIXEL font. Deriving it from the font we
@@ -3921,7 +4015,7 @@ function sendViewport(dim){
 }
 function takeGrid(){
   if(_gridBusy) return;
-  gridUserReleasedSession='';
+  if(current) gridUserReleasedSessions.delete(current);
   clearFail(); _gridBusy = 'take';
   updateSizeBtn();
   flash('Taking this screen\'s grid');
@@ -3960,7 +4054,7 @@ function takeGrid(){
       }
       updateSizeBtn();
       refocusTerminal();
-    }, 16000);
+    }, 32000);
     });
   });
 }
@@ -4018,7 +4112,7 @@ function requestNativeRemeasure(){
 // another device's pin felt broken.
 function isTeedTab(){ try{ const s=findSession(current); return !!(s && s.owner); }catch(e){ return false; } }
 function releaseGrid(){
-  gridUserReleasedSession = current || '';
+  if(current) gridUserReleasedSessions.add(current);
   gridOwnedSession = '';
   gridReconnectPending = '';
   _gridBusy = 'release';
@@ -6648,6 +6742,10 @@ function sendQuickKey(k){
 let pressTermFocus=false;
 document.addEventListener('pointerdown', ()=>{ try{ pressTermFocus=termHasFocus(); }catch(e){ pressTermFocus=false; } }, true);
 document.addEventListener('touchstart', ()=>{ try{ pressTermFocus=termHasFocus(); }catch(e){ pressTermFocus=false; } }, {passive:true, capture:true});
+// Keyboard activation has no pointerdown: clear any stale press intent so Enter on a button never
+// inherits the terminal focus from an earlier tap.
+document.addEventListener('keydown', ()=>{ pressTermFocus=false; }, true);
+window.addEventListener('blur', ()=>{ pressTermFocus=false; });
 function wireQuickKeys(){
   const btn=$('#sheetbtn'); if(!btn || btn.dataset.wired) return;
   btn.dataset.wired='1';

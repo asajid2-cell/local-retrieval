@@ -181,6 +181,19 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
 class ChildJob:
     def __init__(self):
         self.handle = None
@@ -226,6 +239,29 @@ class ChildJob:
             return
         if not ctypes.windll.kernel32.AssignProcessToJobObject(self.handle, wintypes.HANDLE(child._handle)):
             raise ctypes.WinError()
+
+    def active_processes(self):
+        if self.handle is None or os.name != "nt":
+            return 0
+        k = ctypes.windll.kernel32
+        k.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        k.QueryInformationJobObject.restype = wintypes.BOOL
+        info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+        if not k.QueryInformationJobObject(
+            self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None
+        ):
+            raise ctypes.WinError()
+        return int(info.ActiveProcesses)
+
+    def terminate(self, exit_code=1):
+        if self.handle is None or os.name != "nt":
+            return True
+        k = ctypes.windll.kernel32
+        k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k.TerminateJobObject.restype = wintypes.BOOL
+        return bool(k.TerminateJobObject(self.handle, int(exit_code)))
 
     def close(self):
         if self.handle is not None:

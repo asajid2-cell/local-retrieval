@@ -80,7 +80,7 @@ public sealed partial class MainPage
         {
             // Already in muxd? Do not inject a SECOND resume into the same transcript.
             // Attach locally if this was the foreground/local action.
-            var localMuxState = await LocalMuxdSessionStateAsync(name);
+            var localMuxState = await LocalMuxdSessionStateAsync(name, session.Id, session.Aliases);
             if (localMuxState == LocalMuxState.Unavailable)
             {
                 RecordSessionEvent(
@@ -90,6 +90,17 @@ public sealed partial class MainPage
                     "warn",
                     details: new Dictionary<string, string> { ["muxName"] = name });
                 SyncStatus.Text = "Mux start refused: could not verify local muxd ownership.";
+                return;
+            }
+            if (localMuxState == LocalMuxState.Mismatch)
+            {
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.live-identity",
+                    $"Mux session name \"{name}\" is live for a different chat identity.",
+                    "warn",
+                    details: new Dictionary<string, string> { ["muxName"] = name, ["sessionId"] = session.Id ?? "" });
+                SyncStatus.Text = $"Mux start refused: \"{name}\" is live for a different chat identity.";
                 return;
             }
             if (localMuxState == LocalMuxState.Live)
@@ -312,6 +323,8 @@ public sealed partial class MainPage
     // makes the fresh launch log "refusing to start duplicate muxd" and exit. At a fixed 5s tick that was a
     // permanent process-spawn loop; this stretches the probe once muxd has proved unreachable.
     private readonly RemotePollBackoff _tabBackoff = MuxdProbeCadence.NewBackoff();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _muxStartGates =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public void StartProjectSync()
     {
@@ -947,6 +960,27 @@ public sealed partial class MainPage
     {
         name = (name ?? "").Trim();
         if (string.IsNullOrEmpty(name)) return (false, "missing mux session name");
+        var gate = _muxStartGates.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync();
+        try
+        {
+            return await StartMuxHeadlessFromIntentLockedAsync(
+                name, sessionId, tool, intentId, takeover, launchMode);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<(bool ok, string detail)> StartMuxHeadlessFromIntentLockedAsync(
+        string name,
+        string sessionId,
+        string tool,
+        string intentId,
+        bool takeover = false,
+        string? launchMode = null)
+    {
         if (!_archive.TryBuildRemoteMuxLaunch(
                 sessionId,
                 tool,
@@ -974,20 +1008,36 @@ public sealed partial class MainPage
             // A live muxd session is already the single writer for this chat. Starting another create
             // would double-open it (and resume into the same transcript); attach/focus the existing
             // PC-local session instead. Gateway resumes always surface the local Gateway terminal.
-            var localState = await LocalMuxdSessionStateAsync(name);
+            var localState = await LocalMuxdSessionStateAsync(name, launch.SessionId, launch.Aliases);
+            if (localState == LocalMuxState.Mismatch)
+            {
+                var mismatch = "mux session name " + name + " is live for a different chat identity";
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.live-identity",
+                    mismatch,
+                    "warn",
+                    details: new Dictionary<string, string>
+                    {
+                        ["muxName"] = name,
+                        ["sessionId"] = launch.SessionId
+                    });
+                return (false, mismatch);
+            }
             if (localState == LocalMuxState.Live)
             {
                 var opened = gatewayMode ? OpenLocalMuxAttach(name) : (ok: false, detail: "");
                 var detail = gatewayMode
                     ? (opened.ok
                         ? "already live on the PC as " + name + "; opened the local Gateway terminal"
-                        : "already live on the PC as " + name + "; attach with mux " + name)
+                        : "already live on the PC as " + name +
+                          "; local attach failed, so open it with mux " + name + " (" + opened.detail + ")")
                     : "already live on the PC as " + name + "; reused without starting a second writer";
                 RecordSessionEvent(
                     session,
                     "mux.already.live",
                     detail,
-                    "info",
+                    gatewayMode && !opened.ok ? "warn" : "info",
                     details: new Dictionary<string, string>
                     {
                         ["muxName"] = name,
@@ -1516,9 +1566,12 @@ public sealed partial class MainPage
         catch (Exception ex) { return (-1, "", ex.Message); }
     }
 
-    private enum LocalMuxState { Unavailable, Absent, Live }
+    private enum LocalMuxState { Unavailable, Absent, Live, Mismatch }
 
-    private static async Task<LocalMuxState> LocalMuxdSessionStateAsync(string name)
+    private static async Task<LocalMuxState> LocalMuxdSessionStateAsync(
+        string name,
+        string? expectedSessionId = null,
+        IEnumerable<string>? expectedAliases = null)
     {
         try
         {
@@ -1530,9 +1583,28 @@ public sealed partial class MainPage
             {
                 if (!s.TryGetProperty("name", out var sessionName)
                     || !string.Equals(sessionName.GetString(), name, StringComparison.OrdinalIgnoreCase)) continue;
-                return s.TryGetProperty("alive", out var alive) && alive.ValueKind == JsonValueKind.True
-                    ? LocalMuxState.Live
-                    : LocalMuxState.Absent;
+                var alive = s.TryGetProperty("alive", out var aliveValue) && aliveValue.ValueKind == JsonValueKind.True;
+                if (!alive) return LocalMuxState.Absent;
+                var expected = (expectedSessionId ?? "").Trim();
+                if (expected.Length == 0) return LocalMuxState.Live;
+                var rowSessionId = s.TryGetProperty("sessionId", out var sid) && sid.ValueKind == JsonValueKind.String
+                    ? (sid.GetString() ?? "").Trim()
+                    : "";
+                if (string.Equals(rowSessionId, expected, StringComparison.OrdinalIgnoreCase))
+                    return LocalMuxState.Live;
+                if (s.TryGetProperty("aliases", out var rowAliases) && rowAliases.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var alias in rowAliases.EnumerateArray())
+                    {
+                        if (alias.ValueKind == JsonValueKind.String
+                            && string.Equals(alias.GetString(), expected, StringComparison.OrdinalIgnoreCase))
+                            return LocalMuxState.Live;
+                    }
+                }
+                if (expectedAliases is not null && rowSessionId.Length > 0
+                    && expectedAliases.Any(a => string.Equals(a, rowSessionId, StringComparison.OrdinalIgnoreCase)))
+                    return LocalMuxState.Live;
+                return LocalMuxState.Mismatch;
             }
             return LocalMuxState.Absent;
         }

@@ -328,8 +328,15 @@
     var t = String(m.text || '');
     return SPINNER.test(t) || /\((?:esc|ctrl\+c)\s+to\s+interrupt/i.test(t);
   }
-  function isTimerStatus(m) {
+  // A completed run summary ("✻ Cooked for 46m") has no live seconds ticking. A running timer that
+  // happens to share the verb carries seconds ("✻ Cooked for 46m 39s") and still collapses.
+  var COMPLETED_TIMER_STATUS = /^\s*[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+(?:Cooked|Brewed|Baked|Worked|Ran|Finished|Completed|Slept|Waited)\s+for\s+\d+(?:\.\d+)?\s*(?:m|min|mins?|h|hr|hrs?)\s*(?:$|\()/i;
+  function isCompletedTimerStatus(m) {
     if (!m || m.role !== 'status') return false;
+    return COMPLETED_TIMER_STATUS.test(String(m.text || ''));
+  }
+  function isTimerStatus(m) {
+    if (!m || m.role !== 'status' || isCompletedTimerStatus(m)) return false;
     return TIMER_STATUS.test(String(m.text || ''));
   }
   function isTransientStatus(m) {

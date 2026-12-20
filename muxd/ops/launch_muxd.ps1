@@ -13,8 +13,9 @@
 param(
     [string]$Profile = $(if ($env:MUXD_PROFILE) { $env:MUXD_PROFILE } else { "production" }),
     [string]$RuntimeRoot = "",
-    [string]$Keysafe = "",
-    [switch]$TaskChild
+    [Alias("Keysafe")][string]$KeysafeOverride = "",
+    [switch]$TaskChild,
+    [int]$ParentPid = 0
 )
 $ErrorActionPreference = "Stop"
 $root = if ($RuntimeRoot) { [IO.Path]::GetFullPath($RuntimeRoot) } else { Split-Path -Parent $PSScriptRoot }
@@ -45,10 +46,38 @@ $proc.WaitForExit()
 exit $proc.ExitCode
 '@
     $child = $childTemplate.Replace('__PYTHON__', $quotedPython).Replace('__ENTRY__', $quotedEntry)
-    $keysafe = Join-Path $env:USERPROFILE ".claude\skills\keysafe\scripts\keysafe.ps1"
+    $keysafe =Join-Path $env:USERPROFILE ".claude\skills\keysafe\scripts\keysafe.ps1"
+    $effectiveKeysafe = if ($KeysafeOverride) { $KeysafeOverride } else { $keysafe }
     if ($TaskChild) {
-        if ($Keysafe) { $keysafe = $Keysafe }
-        & $keysafe run mux-host-token -EnvVar MUX_HOST_TOKEN -Command $child
+        if ($ParentPid -gt 0) {
+            $parentStart = 0L
+            try {
+                $parentStart = (Get-Process -Id $ParentPid -ErrorAction Stop).StartTime.ToFileTimeUtc()
+            } catch {
+                throw "parent task process $ParentPid is not running; refusing an orphan-prone launch"
+            }
+            # Stopping the scheduled task kills only the outer PowerShell. Watch it from inside the
+            # detached wrapper and tear down this wrapper's process tree so pythonw/keysafe do not orphan.
+            $watchBody = @'
+param([int]$outerPid, [long]$outerStart, [int]$targetPid)
+while ($true) {
+    $outer = Get-Process -Id $outerPid -ErrorAction SilentlyContinue
+    $target = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    if (-not $target) { break }
+    $same = $false
+    if ($outer) {
+        try { $same = ($outer.StartTime.ToFileTimeUtc() -eq $outerStart) } catch { $same = $false }
+    }
+    if (-not $same) {
+        & taskkill.exe /PID $targetPid /T /F | Out-Null
+        break
+    }
+    Start-Sleep -Milliseconds 500
+}
+'@
+            Start-Job -ScriptBlock ([scriptblock]::Create($watchBody)) -ArgumentList $ParentPid, $parentStart, $PID | Out-Null
+        }
+        & $effectiveKeysafe run mux-host-token -EnvVar MUX_HOST_TOKEN -Command $child
         exit $LASTEXITCODE
     }
     # The Task Scheduler action runs inside a non-breakaway outer job. Children inherit that job, so
@@ -56,10 +85,14 @@ exit $proc.ExitCode
     # wrapper that actually launches keysafe/pythonw, then stay alive waiting for that wrapper so
     # the scheduled task remains Running for muxd's lifetime exactly as it did before.
     $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $escapedRoot = $root.Replace('"', '""')
-    $escapedScript = $PSCommandPath.Replace('"', '""')
-    $escapedKeysafe = $keysafe.Replace('"', '""')
-    $innerCommand = "`"$powershell`" -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$escapedScript`" -Profile production -RuntimeRoot `"$escapedRoot`" -Keysafe `"$escapedKeysafe`" -TaskChild"
+    function Quote-WinArg([string]$value) {
+        $v = $value -replace '(\\*)"', '$1$1\"'
+        $v = $v -replace '(\\+)$', '$1$1'
+        return '"' + $v + '"'
+    }
+    $innerCommand = (Quote-WinArg $powershell) + " -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " +
+        (Quote-WinArg $PSCommandPath) + " -Profile production -RuntimeRoot " + (Quote-WinArg $root) +
+        " -Keysafe " + (Quote-WinArg $effectiveKeysafe) + " -TaskChild -ParentPid $PID"
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
         CommandLine = $innerCommand
         CurrentDirectory = $root
@@ -69,10 +102,13 @@ exit $proc.ExitCode
         throw "could not launch detached muxd wrapper outside the task job (Win32_Process.Create returned $code)"
     }
     $detachedPid = [int]$created.ProcessId
-    while (Get-Process -Id $detachedPid -ErrorAction SilentlyContinue) {
-        Start-Sleep -Milliseconds 500
+    try {
+        $detached = [System.Diagnostics.Process]::GetProcessById($detachedPid)
+    } catch {
+        throw "detached muxd wrapper exited before its exit status could be adopted (pid $detachedPid)"
     }
-    exit 0
+    $detached.WaitForExit()
+    exit $detached.ExitCode
 }
 & $python $entry @profileArgs
 exit $LASTEXITCODE

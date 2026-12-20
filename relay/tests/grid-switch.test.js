@@ -182,6 +182,28 @@ test('an empty ring reply extends the wait for the app repaint instead of banner
   assert.equal(got.text().includes(BANNER), false, 'healthy app never sees the banner');
 });
 
+test('repeated empty ring replies do not postpone the defined banner forever', async t => {
+  const name = 'empty-repeat';
+  const h = new RelayHarness({ MUX_HOST_SB_WAIT_MS: '250' });
+  await h.start();
+  t.after(async () => { await h.stop(); });
+  const host = await h.connectHost([teed(name)], { caps: [...HOST_CAPS, 'watch', 'watchAck'] });
+  t.after(() => host.close());
+  const { got } = await painted(t, h, host, name);
+  const started = Date.now();
+  host.ws.send(JSON.stringify({ t: 'resync', s: name }));
+  await waitFor(() => sbRequests(host, name).length === 2, 'the take asks');
+  let sent = 0;
+  for (let i = 0; i < 5; i++) {
+    try { replyResync(host, name, ''); sent++; } catch {}
+    await sleep(200);
+  }
+  await waitFor(() => got.text().includes(BANNER), 'repeated empties must still reach the banner', 3000);
+  const elapsed = Date.now() - started;
+  assert.ok(sent >= 2, 'the test sent repeated empty replies');
+  assert.ok(elapsed < 2900, `the grace deadline is absolute, got banner at ${elapsed}ms`);
+});
+
 test('an empty ring that is never refilled still ends on the banner', async t => {
   // The other half: "always wait for a repaint" must not become "wait for ever". A tee that clears its
   // ring and then goes silent (a dead app) has to reach the defined state.

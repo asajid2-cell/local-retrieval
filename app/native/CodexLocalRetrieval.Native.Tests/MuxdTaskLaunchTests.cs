@@ -204,6 +204,50 @@ public class MuxdTaskLaunchTests
     }
 
     [TestMethod]
+    public void TryGetAdopterAction_ParsesTheRealCheckedInProductionWrapperTemplate()
+    {
+        var appRoot = FindRepoRoot();
+        var repoRoot = Path.GetDirectoryName(appRoot) ?? appRoot;
+        var ops = Path.Combine(repoRoot, "muxd", "ops");
+        var vbsPath = Path.Combine(ops, "launch_muxd.vbs");
+        var ps1Path = Path.Combine(ops, "launch_muxd.ps1");
+        Assert.IsTrue(File.Exists(ps1Path), "checked-in launch_muxd.ps1 is missing");
+        var xml = $"""
+            <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Actions>
+                <Exec>
+                  <Command>C:\Windows\System32\wscript.exe</Command>
+                  <Arguments>//B //NoLogo "{vbsPath}"</Arguments>
+                </Exec>
+              </Actions>
+            </Task>
+            """;
+
+        var ok = MuxdTaskLaunch.TryGetAdopterAction(
+            xml,
+            File.Exists,
+            path => File.ReadAllText(path),
+            out var action);
+
+        Assert.IsTrue(ok, "the parser must resolve the checked-in template, not only an expanded copy");
+        Assert.IsNotNull(action);
+        Assert.AreEqual(@"C:\Python311\pythonw.exe", action.PythonwExe);
+        Assert.AreEqual(Path.Combine(repoRoot, "muxd", "muxrun.py"), action.MuxrunPath);
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "CodexLocalRetrieval.sln")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not find CodexLocalRetrieval.sln from " + AppContext.BaseDirectory);
+    }
+
+    [TestMethod]
     public void TryGetAdopterAction_RejectsWrapperThatPointsOutsideRuntimeRoot()
     {
         const string xml = """

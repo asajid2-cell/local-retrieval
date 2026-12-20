@@ -2044,7 +2044,12 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         sess.wq = __import__("queue").Queue()
 
         started = time.perf_counter()
-        ok, detail = await muxd.terminate_session_off_loop(sess, by_user=True, timeout=2)
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
+        ), mock.patch.object(
+            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(sess, by_user=True, timeout=2)
         elapsed = time.perf_counter() - started
 
         self.assertTrue(ok, detail)
@@ -2093,6 +2098,10 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         pty._muxd_conhost_processes = [(4242, "start-token")]
 
         with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
+        ), mock.patch.object(
+            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+        ), mock.patch.object(
             muxd, "_terminate_process_instance", return_value=(True, "process exited")
         ) as terminate:
             ok, detail = await muxd.terminate_session_off_loop(sess, timeout=2)
@@ -2230,7 +2239,12 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         sess._launch_claim = Claim()
         sess.claim_paths = ["claim.json"]
 
-        ok, detail = await muxd.terminate_session_off_loop(sess, timeout=2)
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
+        ), mock.patch.object(
+            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(sess, timeout=2)
 
         self.assertTrue(ok, detail)
         self.assertEqual(["process-exited", "claim-released"], events)
@@ -2270,7 +2284,13 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
             muxd._pid_alive = lambda pid: True
             muxd.subprocess.run = lambda *args, **kwargs: None
 
-            with mock.patch.object(muxd, "_capture_process_tree", return_value=None):
+            with mock.patch.object(
+                muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
+            ), mock.patch.object(
+                muxd,
+                "_sweep_captured_tree",
+                return_value=(False, "descendants still alive"),
+            ):
                 ok, detail = await muxd.terminate_session_off_loop(sess, timeout=0.1)
         finally:
             muxd._pid_alive = old_alive
@@ -2309,15 +2329,15 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         sess._launch_claim = claim
         sess.claim_paths = ["claim.json"]
 
-        def slow_confirmed_exit(_pid, timeout):
+        def slow_sweep(_tree, timeout, job=None):
             time.sleep(0.2)
-            return True, "process exited"
+            return False, "still alive"
 
         started = time.perf_counter()
         with mock.patch.object(
-            muxd, "_capture_process_tree", return_value=None
+            muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
         ), mock.patch.object(
-            muxd, "_terminate_pid_tree", side_effect=slow_confirmed_exit
+            muxd, "_sweep_captured_tree", side_effect=slow_sweep
         ):
             ok, detail = await muxd.terminate_session_off_loop(
                 sess,
@@ -2326,9 +2346,9 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         elapsed = time.perf_counter() - started
 
         self.assertFalse(ok)
-        self.assertIn("deadline expired", detail)
+        self.assertIn("still alive", detail)
         self.assertGreaterEqual(elapsed, 0.2)
-        self.assertTrue(sess.dead)
+        self.assertFalse(sess.dead, "an unverified kill must leave the live session usable, not half-dead")
         self.assertIs(sess.pty, pty)
         self.assertIs(sess._launch_claim, claim)
         self.assertFalse(claim.released)
@@ -2354,20 +2374,25 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.user_killed = by_user
 
         owner = Owner()
-        ok, detail = await muxd.terminate_session_off_loop(owner, timeout=0.1)
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
+        ), mock.patch.object(
+            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(owner, timeout=0.1)
 
-        self.assertFalse(ok)
-        self.assertIn("did not confirm child-process exit", detail)
-        self.assertFalse(owner.dead)
-        self.assertFalse(owner._launch_claim.released)
+            self.assertFalse(ok)
+            self.assertIn("did not confirm child-process exit", detail)
+            self.assertFalse(owner.dead)
+            self.assertFalse(owner._launch_claim.released)
 
-        async def confirm_exit():
-            await asyncio.sleep(0.1)
-            owner.owner_exit_confirmed = True
+            async def confirm_exit():
+                await asyncio.sleep(0.1)
+                owner.owner_exit_confirmed = True
 
-        confirmation = asyncio.create_task(confirm_exit())
-        ok, detail = await muxd.terminate_session_off_loop(owner, timeout=1)
-        await confirmation
+            confirmation = asyncio.create_task(confirm_exit())
+            ok, detail = await muxd.terminate_session_off_loop(owner, timeout=1)
+            await confirmation
 
         self.assertTrue(ok, detail)
         self.assertTrue(owner.dead)
@@ -2388,9 +2413,14 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
             def alive():
                 return True
 
-        ok, detail = asyncio.run(
-            muxd.terminate_session_off_loop(Owner(), timeout=1)
-        )
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
+        ), mock.patch.object(
+            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+        ):
+            ok, detail = asyncio.run(
+                muxd.terminate_session_off_loop(Owner(), timeout=1)
+            )
 
         self.assertFalse(ok)
         self.assertIn("descendant 4343 remained alive", detail)
@@ -2850,6 +2880,109 @@ class AdoptedOwnerTests(unittest.TestCase):
         self.assertIs(sessions[owner.name], owner)
         self.assertFalse(owner.owner_exit_confirmed)
         self.assertEqual("dormant", owner.lifecycle)
+
+
+class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
+    def test_capture_fails_closed_when_root_already_exited(self):
+        with mock.patch.object(muxd, "_pid_alive", return_value=False):
+            child, error = muxd._capture_process_tree(4242)
+        self.assertIsNone(child)
+        self.assertIn("already exited", error)
+
+    def test_capture_closes_root_and_reports_when_descendant_pin_raises(self):
+        import muxrun
+
+        closed = []
+
+        class FakeAttached:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def poll(self):
+                return None
+
+            def close(self):
+                closed.append(self.pid)
+
+        with mock.patch.object(muxd, "_pid_alive", return_value=True), \
+             mock.patch.object(muxrun, "AttachedChild", FakeAttached), \
+             mock.patch.object(
+                 muxrun,
+                 "pin_verified_descendants",
+                 side_effect=RuntimeError("snapshot failed"),
+             ):
+            child, error = muxd._capture_process_tree(4242)
+        self.assertIsNone(child)
+        self.assertIn("could not pin descendants", error)
+        self.assertEqual([4242], closed)
+
+    def test_sweep_without_captured_tree_is_never_success(self):
+        ok, detail = muxd._sweep_captured_tree(None)
+        self.assertFalse(ok)
+        self.assertIn("no captured process tree", detail)
+
+    def test_sweep_reports_survivors_from_the_session_job(self):
+        class FakeJob:
+            def __init__(self):
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+                return True
+
+            def active_processes(self):
+                return 1
+
+        job = FakeJob()
+        ok, detail = muxd._sweep_captured_tree(None, timeout=0.2, job=job)
+        self.assertTrue(job.terminated)
+        self.assertFalse(ok)
+        self.assertIn("still active", detail)
+
+    async def test_pty_kill_refuses_to_terminate_when_tree_capture_fails(self):
+        class Pty:
+            pid = 4242
+
+            def terminate(self, force=True):
+                raise AssertionError("kill must not proceed without captured tree")
+
+        pty = Pty()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "capture-fail-pty"
+        sess.pty = pty
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(None, "root 4242 already exited")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(sess, timeout=2)
+        self.assertFalse(ok)
+        self.assertIn("could not be verified", detail)
+        self.assertIs(sess.pty, pty)
+        self.assertFalse(sess.dead)
+
+    async def test_owner_kill_refuses_when_tree_capture_fails(self):
+        class Owner:
+            name = "capture-fail-owner"
+            owner = True
+            owner_exit_confirmed = False
+            dead = False
+            child_pid = 4242
+
+            def kill(self, by_user=True):
+                raise AssertionError("owner kill must not proceed without captured tree")
+
+        owner = Owner()
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(None, "root 4242 already exited")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(owner, timeout=1)
+        self.assertFalse(ok)
+        self.assertIn("could not be verified", detail)
+        self.assertFalse(owner.dead)
 
 
 if __name__ == "__main__":
