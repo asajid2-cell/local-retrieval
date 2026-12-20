@@ -1745,6 +1745,49 @@ test('zero-anchor trailing floating activities order novel before matched', () =
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'C', 'E']);
 });
 
+test('repeated-body growth updates an earlier anchored occurrence', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q3'), msg('assistant', 'X'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const live = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q3'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'X', 'Q4', 'D']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'Q3', 'X', 'Q4', 'D']);
+});
+
+test('activity before a trimmed duplicate trailing block matches across replay', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'X'), msg('assistant', 'B'),
+    msg('user', 'A1'), msg('assistant', 'A2'),
+    msg('activity', 'T'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A1'), msg('assistant', 'A2'), msg('activity', 'T'),
+    msg('user', 'X'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'B', 'A1', 'A2', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'B', 'A1', 'A2', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'B', 'A1', 'A2', 'T', 'C', 'E']);
+});
+
 test('trailing floating span orders novel activity before matched activity', () => {
   const s = harness();
   s.accumulate([

@@ -450,6 +450,15 @@
     var leadMatch = new Array(m);
     for (var z = 0; z < m; z++) leadMatch[z] = -1;
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
+    var anchoredRec = {};
+    for (var qr = 0; qr < anchors.length; qr++) anchoredRec[anchors[qr][0]] = true;
+    var liAfterAnchors = 0;
+    for (var ax = 0; ax < anchors.length; ax++) {
+      if (anchors[ax][0] >= prefixLen) break;
+      liAfterAnchors = anchors[ax][1] + 1;
+    }
+    var trailingLimit = skipFrom;
+    if (trailingLimit > liAfterAnchors) trailingLimit = trimTrailingDup(liAfterAnchors, trailingLimit);
     var actUsedRec = {};
     var actCursor = {};
     function durableRole(r) { return r === 'activity' || r === 'thought' || r === 'status'; }
@@ -457,13 +466,13 @@
       var al = leading[az];
       if (!al || al.role === 'user' || al.role === 'assistant') continue;
       if (!durableRole(al.role)) continue;
-      if (az >= skipFrom) continue;
+      if (az >= trailingLimit) continue;
       var prevLeadConv = null, nextLeadConv = null;
       for (var pl = az - 1; pl >= 0; pl--) {
         var plr = leading[pl] && leading[pl].role;
         if (plr === 'user' || plr === 'assistant') { prevLeadConv = pl; break; }
       }
-      for (var nl = az + 1; nl < skipFrom; nl++) {
+      for (var nl = az + 1; nl < trailingLimit; nl++) {
         var nlr = leading[nl] && leading[nl].role;
         if (nlr === 'user' || nlr === 'assistant') { nextLeadConv = nl; break; }
       }
@@ -503,7 +512,10 @@
       for (var er = idx + 1; er < full.length; er++) {
         var em = full[er];
         if (em && em.role === lm.role && messageKey(em) === messageKey(lm)
-          && String(em.text || '') === String(lm.text || '')) { exactLater = true; break; }
+          && String(em.text || '') === String(lm.text || '')) {
+          if (anchoredRec[er]) continue;
+          exactLater = true; break;
+        }
       }
       if (!exactLater && String(lm.text || '').length > String(r.text || '').length) {
         r.text = lm.text; r.kind = lm.kind || r.kind;
@@ -611,10 +623,10 @@
       out.push(r);
       ri++; li++;
     }
-    var trailingLimit = skipFrom;
-    if (trailingLimit > li) trailingLimit = trimTrailingDup(li, trailingLimit);
-    if (trailingLimit > li) {
-      emitGap(ri, prefixLen, li, trailingLimit);
+    var trailingLimit2 = skipFrom;
+    if (trailingLimit2 > li) trailingLimit2 = trimTrailingDup(li, trailingLimit2);
+    if (trailingLimit2 > li) {
+      emitGap(ri, prefixLen, li, trailingLimit2);
     } else {
       while (ri < prefixLen) out.push(recorded[ri++]);
     }
