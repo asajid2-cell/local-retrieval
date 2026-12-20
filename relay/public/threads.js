@@ -380,11 +380,10 @@
   // recorded anchors instead of appending them after the whole prefix.
   function mergeLeadingTurns(recorded, leading, newTurn, onUpdate, overlapRec) {
     var prefixLen = (recorded && recorded.length) || 0;
-    var full = overlapRec && overlapRec.length ? recorded.concat(overlapRec) : recorded;
-    var n = (full && full.length) || 0;
+    var full = recorded;
+    var n = prefixLen;
     var m = (leading && leading.length) || 0;
     var out = [];
-    if (!n) { for (var a = 0; a < m; a++) out.push(newTurn(leading[a])); return out; }
     if (!m) return recorded.slice();
     var skipFrom = m;
     if (overlapRec && overlapRec.length && m) {
@@ -398,6 +397,10 @@
         }
         if (dup) { skipFrom = m - dlen; break; }
       }
+    }
+    if (!n) {
+      for (var a = 0; a < m; a++) if (a < skipFrom) out.push(newTurn(leading[a]));
+      return out;
     }
     var recKeys = full.map(messageKey);
     var liveKeys = leading.map(messageKey);
@@ -459,10 +462,8 @@
       if (ai >= prefixLen) break;   // overlap anchors are emitted by the caller
       while (ri < ai) out.push(recorded[ri++]);
       while (li < bj) {
-        var matchIdx = leadMatch[li];
-        if (matchIdx >= prefixLen && li >= skipFrom) updateRecorded(matchIdx, leading[li]);
-        if (li >= skipFrom && matchIdx >= 0) { li++; continue; }
-        if (matchIdx >= 0 && matchIdx < prefixLen) { li++; continue; }
+        if (li >= skipFrom) { li++; continue; }
+        if (leadMatch[li] >= 0) { li++; continue; }
         out.push(newTurn(leading[li++]));
       }
       var r = recorded[ri], lm = leading[li];
@@ -472,10 +473,8 @@
     }
     while (ri < prefixLen) out.push(recorded[ri++]);
     while (li < m) {
-      var matchIdx2 = leadMatch[li];
-      if (matchIdx2 >= prefixLen && li >= skipFrom) updateRecorded(matchIdx2, leading[li]);
-      if (li >= skipFrom && matchIdx2 >= 0) { li++; continue; }
-      if (matchIdx2 >= 0 && matchIdx2 < prefixLen) { li++; continue; }
+      if (li >= skipFrom) { li++; continue; }
+      if (leadMatch[li] >= 0) { li++; continue; }
       out.push(newTurn(leading[li++]));
     }
     return out;

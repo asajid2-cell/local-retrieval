@@ -397,6 +397,40 @@ test('floating overlap preserves a longer repeated leading body without mutating
   assert.deepEqual(Array.from(out, m => m.text), ['A longer', 'Y', 'A', 'B']);
 });
 
+test('floating merge reserves overlap occurrences for the caller', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'X'),
+    msg('user', 'A'),
+    msg('user', 'Y'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'A', 'Y', 'A', 'B']);
+});
+
+test('floating merge suppresses an exact duplicate repaint suffix independently of LCS', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'X'),
+    msg('user', 'A'),
+    msg('user', 'Y'),
+    msg('user', 'A'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'A', 'Y', 'A', 'B']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
