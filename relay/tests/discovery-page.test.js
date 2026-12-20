@@ -538,6 +538,40 @@ test('a done resume opens the session it just created, in a new tab or by naviga
   }
 });
 
+test('a done Gateway resume stays PC-local and does not open a web console tab', async () => {
+  const doc = fakeDocument();
+  const opened = [];
+  const location = { href: '' };
+  const gatewayRow = {
+    id: 'chat-gateway', title: 'Gateway chat', tool: 'claude',
+    workspaceLabel: 'mux-local-retrieval', updatedAt: '2026-08-02T10:00:00Z',
+    tags: [], phrases: [], userMsgCount: 4, pinned: false, resumable: true,
+    muxName: 'gateway-chat-g',
+  };
+  const sandbox = loadClient({
+    MuxResumePicker: {
+      createPicker: () => ({
+        state: {},
+        resume: async (chat, mode) => ({ state: 'done', muxName: chat.muxName, launchMode: mode }),
+      }),
+    },
+    open: (url, target) => { opened.push({ url, target }); return {}; },
+    location,
+  });
+  const mounted = sandbox.MuxChats.install({
+    document: doc,
+    fetch: async url => ({ ok: true, json: async () => String(url).includes('/facets') ? FACETS : { ...PAGE, rows: [gatewayRow], total: 1 } }),
+  });
+  await mounted.controller.load(true);
+  const article = doc.nodes.get('#chatlist').children[0];
+  const gateway = article.children.find(node => node.className === 'resume' && node.textContent === 'Resume as Gateway');
+  assert.ok(gateway, 'the Claude row exposes the Gateway resume control');
+  await gateway.onclick();
+  assert.deepEqual(opened, [], 'Gateway resume must not open a web console tab');
+  assert.equal(location.href, '', 'Gateway resume must not navigate the chat list away');
+  assert.match(article.querySelector('.rowstatus').textContent, /PC as gateway-chat-g/);
+});
+
 test('page markup exposes every primary control and loads scripts in dependency order', () => {
   const html = fs.readFileSync(path.join(PUBLIC, 'chats.html'), 'utf8');
   for (const id of [

@@ -720,6 +720,55 @@ def _terminate_pid_tree(pid, timeout=12):
         return False, f"process {pid} is still alive after termination"
     return True, "process exited"
 
+def _capture_process_tree(pid):
+    """Pin the live process tree rooted at `pid` BEFORE its parent can exit.
+
+    taskkill /T cannot find descendants once the root is already dead (they are re-parented).
+    The pinned AttachedChild handles keep every verified descendant open and killable, so a
+    PTY/owner stop verifies the whole tree rather than only the root shell.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.name != "nt" or pid <= 0 or not _pid_alive(pid):
+        return None
+    try:
+        from muxrun import AttachedChild, pin_verified_descendants
+
+        child = AttachedChild(pid)
+        if child.poll() is not None:
+            child.close()
+            return None
+        try:
+            child._pending_descendants = pin_verified_descendants(child)
+        except Exception:
+            child._pending_descendants = []
+        return child
+    except Exception as error:
+        log(f"[tree] could not pin process tree rooted at {pid}: {error}")
+        return None
+
+def _sweep_captured_tree(child, timeout=8):
+    if child is None:
+        return True, "no captured process tree"
+    try:
+        from muxrun import terminate_child_tree
+
+        stopped = bool(terminate_child_tree(child, timeout=max(0.1, float(timeout))))
+        detail = str(getattr(child, "tree_stop_error", "") or "")
+    except Exception as error:
+        stopped = False
+        detail = str(error)
+    finally:
+        try:
+            child.close()
+        except Exception:
+            pass
+    if stopped:
+        return True, "process tree exited"
+    return False, detail or "one or more process descendants remained alive"
+
 def _release_pty_resources(pty, deadline=None):
     """Close pywinpty transport and release the native pseudoconsole handle."""
     if pty is None:
@@ -5309,22 +5358,35 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             # A teed local tab is the user's own terminal: the web may not close it, and muxtee ignores a
             # kill frame anyway, so asking and waiting the full timeout would only stall the caller.
             return False, "the local terminal owns this tab's lifetime"
+        # Pin the visible owner's process tree before asking it to stop. A shell that exits first can
+        # reparent a surviving agent child (bun.exe/cc); the pinned descendants stay killable either way.
+        owner_tree = _capture_process_tree(getattr(s, "child_pid", 0))
         try:
             s.kill(by_user=by_user)
         except Exception as e:
+            _sweep_captured_tree(owner_tree, timeout=max(0.1, timeout))
             return False, f"owner stop request failed: {e}"
         deadline = time.monotonic() + max(0.1, timeout)
+        owner_error = ""
         while not bool(getattr(s, "owner_exit_confirmed", False)):
             stop_error = str(getattr(s, "owner_stop_error", "") or "")
             if stop_error:
-                return False, "visible local owner could not stop its process tree: " + stop_error
+                owner_error = "visible local owner could not stop its process tree: " + stop_error
+                break
             if time.monotonic() >= deadline:
-                return False, "visible local owner did not confirm child-process exit"
+                owner_error = "visible local owner did not confirm child-process exit"
+                break
             await asyncio.sleep(0.05)
+        remaining = max(0.1, deadline - time.monotonic())
+        tree_ok, tree_detail = _sweep_captured_tree(owner_tree, timeout=remaining)
+        if owner_error:
+            return False, owner_error
+        if not tree_ok:
+            return False, "visible local owner left child processes alive: " + tree_detail
         s.dead = True
         if release_claim_on_success:
             release_session_claim(s)
-        return True, "owner exited"
+        return True, "owner exited; process tree verified gone"
 
     pty = getattr(s, "pty", None)
     pid = int(getattr(pty, "pid", 0) or 0) if pty is not None else 0
@@ -5340,14 +5402,20 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
     def terminate_and_verify():
         deadline = time.monotonic() + max(0.1, timeout)
         terminate_error = None
+        # Snapshot the whole tree BEFORE pty.terminate kills the root and reparents its children.
+        captured_tree = _capture_process_tree(pid)
         try:
             pty.terminate(force=True)
         except Exception as e:
             terminate_error = e
         remaining = deadline - time.monotonic()
         if remaining <= 0 and _pid_alive(pid):
+            _sweep_captured_tree(captured_tree, timeout=0.1)
             return False, "process termination deadline expired", True
-        stopped, detail = _terminate_pid_tree(pid, timeout=max(0.1, remaining))
+        if captured_tree is not None:
+            stopped, detail = _sweep_captured_tree(captured_tree, timeout=max(0.1, remaining))
+        else:
+            stopped, detail = _terminate_pid_tree(pid, timeout=max(0.1, remaining))
         if not stopped:
             return False, detail, True
         if terminate_error is not None and pid <= 0:

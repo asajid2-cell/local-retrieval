@@ -39,6 +39,10 @@
   // is its SHAPE: a spinner glyph + text ending with an ellipsis or an interrupt hint.
   var SPINNER_GLYPH_RE = /^[\s]*[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+\S/;
   var SPINNER = /^\s*(?:[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+.*(?:\u2026|\.\.\.|\((?:esc|ctrl\+c)\s+to\s+interrupt\b)|.*\((?:esc|ctrl\+c)\s+to\s+interrupt\b)/i;
+  // A running tool also repaints elapsed-time status rows ("53s · timeout 2m)", "✻ Cooked for 46m"). The
+  // ellipsis test above misses those, so every tick was stored as a new status message. They are the same
+  // activity with a new clock reading (or a run summary) and collapse to the latest one.
+  var TIMER_STATUS = /(?:\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs?|m|min|mins?|h|hr|hrs?)\b|\btimeout\s+\d)/i;
   // Explicit thought-trace headers emitted by agent TUIs.
   var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:))/i;
   // Tool invocation headers (e.g. "⏺ Bash(ping -n 3 host)", "● Update(main.cpp)").
@@ -324,6 +328,13 @@
     var t = String(m.text || '');
     return SPINNER.test(t) || /\((?:esc|ctrl\+c)\s+to\s+interrupt/i.test(t);
   }
+  function isTimerStatus(m) {
+    if (!m || m.role !== 'status') return false;
+    return TIMER_STATUS.test(String(m.text || ''));
+  }
+  function isTransientStatus(m) {
+    return isTransientSpinner(m) || isTimerStatus(m);
+  }
 
   // Collapse transient spinner frames in an accumulated list so live animation ticks update one
   // live status slot instead of appending dozens of dead spinner bubbles.
@@ -333,17 +344,17 @@
     for (var i = 0; i < list.length; i++) {
       var m = list[i];
       if (!m) continue;
-      if (isTransientSpinner(m)) {
-        // Only keep a transient spinner at the tail; if an older transient spinner was sitting
-        // directly before it (or earlier before a completed turn), drop the older one.
-        if (out.length && isTransientSpinner(out[out.length - 1])) {
+      if (isTransientStatus(m)) {
+        // Only keep a transient status at the tail; if an older transient spinner/timer was sitting
+        // directly before it, replace it instead of appending a new clock tick.
+        if (out.length && isTransientStatus(out[out.length - 1])) {
           out[out.length - 1] = m;
         } else {
           out.push(m);
         }
       } else {
-        // A real message or completed summary (e.g. "✻ Cooked for ...") supersedes any prior
-        // transient spinner directly above it.
+        // A working spinner is superseded by a real message or completed summary above it. A
+        // completed timer summary (for example "✻ Cooked for 46m") is kept as history.
         while (out.length && isTransientSpinner(out[out.length - 1])) out.pop();
         out.push(m);
       }
@@ -757,6 +768,7 @@
     segment: segment,
     inspectScreen: inspectScreen,
     collapseTransient: collapseTransient,
+    isTransientStatus: isTransientStatus,
     classify: classify,
     bufferKind: bufferKind,
     blockKind: blockKind,

@@ -271,7 +271,14 @@ class AttachedChild:
             raise ctypes.WinError()
         if code.value != STILL_ACTIVE:
             self.returncode = int(code.value)
-            self.close()
+            # Close the root handle only when no pinned descendants depend on this object. Unconditional
+            # close here invalidated their handles before terminate_child_tree could kill them (B1); never
+            # closing leaked handles in the ordinary exit path.
+            if not getattr(self, "_pending_descendants", []):
+                try:
+                    self.close()
+                except Exception:
+                    pass
             return self.returncode
         return None
 
@@ -890,7 +897,7 @@ async def listen_remote(ws, child, redraw=None):
             return
 
 
-def terminate_child_tree(child):
+def terminate_child_tree(child, timeout=8):
     if isinstance(child, AttachedChild):
         child.tree_stop_error = ""
         root_alive = child.poll() is None
@@ -911,7 +918,7 @@ def terminate_child_tree(child):
         descendants = unique_descendants
         if not root_alive and not descendants:
             return True
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + max(0.1, float(timeout))
         terminated = True
         failures = []
         processes = ([child] if root_alive else []) + descendants

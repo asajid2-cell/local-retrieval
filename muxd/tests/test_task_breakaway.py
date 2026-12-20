@@ -1,0 +1,287 @@
+"""The Task Scheduler job must not trap muxd's descendants.
+
+MuxdSessionHost runs inside a non-breakaway Windows job. Any process it spawns directly inherits that
+job, so a leaf launched with Start-BreakawayLeaf cannot escape and the far side cannot own its own
+job. launch_muxd.ps1 therefore asks WMI's service host (outside the task job) to create the actual
+wrapper; this test runs the real script from inside a job and asserts the final pythonw leaf is
+outside that job and that the task wrapper stays alive for the leaf's lifetime.
+"""
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from ctypes import wintypes
+from pathlib import Path
+
+MUXD_DIR = Path(__file__).resolve().parents[1]
+LAUNCH_SCRIPT = MUXD_DIR / "ops" / "launch_muxd.ps1"
+POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+PYTHONW = Path(r"C:\Python311\pythonw.exe")
+
+CREATE_SUSPENDED = 0x00000004
+CREATE_NO_WINDOW = 0x08000000
+WAIT_TIMEOUT = 0x00000102
+WAIT_OBJECT_0 = 0x00000000
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_ubyte)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+class LaunchScriptContractTests(unittest.TestCase):
+    def test_production_launcher_breaks_out_of_the_task_job_and_waits_on_the_detached_wrapper(self):
+        source = LAUNCH_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("Win32_Process", source)
+        self.assertIn("-MethodName Create", source)
+        self.assertIn("-TaskChild", source)
+        self.assertIn("while (Get-Process -Id $detachedPid", source)
+        self.assertIn("System.Diagnostics.ProcessStartInfo", source)
+        self.assertIn("UseShellExecute = $false", source)
+        self.assertNotIn("Start-Process -Wait", source)
+        self.assertIn("& $keysafe run mux-host-token", source)
+
+
+@unittest.skipUnless(os.name == "nt" and POWERSHELL.exists() and PYTHONW.exists(),
+                     "requires Windows PowerShell and C:\\Python311\\pythonw.exe")
+class BreakawayIntegrationTests(unittest.TestCase):
+    def test_leaf_launched_by_task_wrapper_is_outside_the_nonbreakaway_job(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-breakaway-"))
+        outer_handle = None
+        job = None
+        probe_pid = 0
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text(
+                "import ctypes, json, os, subprocess, sys, time\n"
+                "from ctypes import wintypes\n"
+                "from pathlib import Path\n"
+                "k = ctypes.windll.kernel32\n"
+                "k.GetCurrentProcess.restype = wintypes.HANDLE\n"
+                "k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]\n"
+                "k.IsProcessInJob.restype = wintypes.BOOL\n"
+                "in_job = wintypes.BOOL(False)\n"
+                "ok = k.IsProcessInJob(k.GetCurrentProcess(), None, ctypes.byref(in_job))\n"
+                "breakaway = {}\n"
+                "try:\n"
+                "    grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.05)'], creationflags=0x01000000)\n"
+                "    grandchild.wait(5)\n"
+                "    breakaway = {'ok': True}\n"
+                "except OSError as error:\n"
+                "    breakaway = {'ok': False, 'winerror': getattr(error, 'winerror', None), 'error': str(error)}\n"
+                "payload = {'pid': os.getpid(), 'inJob': bool(in_job.value), 'ok': bool(ok), 'breakaway': breakaway, 'argv': sys.argv}\n"
+                "Path(__file__).with_name('probe.json').write_text(json.dumps(payload), encoding='utf-8')\n"
+                "time.sleep(1.2)\n",
+                encoding="utf-8",
+            )
+            (temp / "fake-keysafe.ps1").write_text(
+                "$index = [Array]::IndexOf($args, '-Command')\n"
+                "if ($index -lt 0 -or $index -ge ($args.Count - 1)) { throw 'missing -Command' }\n"
+                "$env:MUX_HOST_TOKEN = 'test-token'\n"
+                "Invoke-Expression ([string]$args[$index + 1])\n"
+                "if ($null -eq $LASTEXITCODE) { exit 0 }\n"
+                "exit $LASTEXITCODE\n",
+                encoding="utf-8",
+            )
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.ResumeThread.argtypes = [wintypes.HANDLE]
+            k32.ResumeThread.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.CreateProcessW.argtypes = [
+                wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+            ]
+            k32.CreateProcessW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+            k32.IsProcessInJob.restype = wintypes.BOOL
+
+            job = k32.CreateJobObjectW(None, None)
+            self.assertTrue(job, "CreateJobObjectW failed")
+            limits = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            self.assertTrue(
+                k32.SetInformationJobObject(
+                    job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+                ),
+                "SetInformationJobObject failed",
+            )
+
+            args = [
+                str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                "-RuntimeRoot", str(temp), "-Keysafe", str(temp / "fake-keysafe.ps1"),
+            ]
+            command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+            startup = _STARTUPINFOW()
+            startup.cb = ctypes.sizeof(startup)
+            process_info = _PROCESS_INFORMATION()
+            started = time.monotonic()
+            created = k32.CreateProcessW(
+                None, command_line, None, None, False, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                None, str(temp), ctypes.byref(startup), ctypes.byref(process_info),
+            )
+            self.assertTrue(created, f"CreateProcessW failed: {ctypes.WinError()}")
+            outer_handle = process_info.hProcess
+            thread_handle = process_info.hThread
+            try:
+                self.assertTrue(
+                    k32.AssignProcessToJobObject(job, process_info.hProcess),
+                    f"AssignProcessToJobObject failed: {ctypes.WinError()}",
+                )
+                k32.ResumeThread(thread_handle)
+            finally:
+                k32.CloseHandle(thread_handle)
+
+            probe_path = temp / "probe.json"
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                if probe_path.exists():
+                    break
+                self.assertEqual(
+                    k32.WaitForSingleObject(outer_handle, 0),
+                    WAIT_TIMEOUT,
+                    "task wrapper exited before the detached leaf started",
+                )
+                time.sleep(0.1)
+            self.assertTrue(probe_path.exists(), "detached leaf never wrote its probe")
+            probe = json.loads(probe_path.read_text(encoding="utf-8"))
+            probe_pid = int(probe.get("pid") or 0)
+            self.assertTrue(probe.get("ok"), probe)
+            outer_in_job = wintypes.BOOL(False)
+            self.assertTrue(k32.IsProcessInJob(outer_handle, job, ctypes.byref(outer_in_job)))
+            self.assertTrue(outer_in_job.value, "test wrapper was not actually inside the non-breakaway job")
+            leaf_handle = k32.OpenProcess(0x1000, False, probe_pid)
+            self.assertTrue(leaf_handle, f"could not open leaf process {probe_pid}: {ctypes.WinError()}")
+            try:
+                leaf_in_job = wintypes.BOOL(False)
+                self.assertTrue(k32.IsProcessInJob(leaf_handle, job, ctypes.byref(leaf_in_job)))
+                self.assertFalse(
+                    leaf_in_job.value,
+                    f"leaf inherited the task job: {probe}",
+                )
+            finally:
+                k32.CloseHandle(leaf_handle)
+            self.assertTrue(probe.get("breakaway", {}).get("ok"),
+                            f"leaf could not break away from its job: {probe}")
+            self.assertTrue(
+                wait_is_timeout(k32, outer_handle, 300),
+                "outer task wrapper stopped waiting while the leaf was still alive",
+            )
+            self.assertTrue(
+                wait_object(k32, outer_handle, 15000),
+                "outer task wrapper did not exit after the leaf exited",
+            )
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 1.0, "outer wrapper did not stay attached for the leaf lifetime")
+        finally:
+            if probe_pid:
+                subprocess.run(
+                    ["taskkill.exe", "/PID", str(probe_pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+            if job:
+                close_job = getattr(ctypes.windll.kernel32, "CloseHandle")
+                close_job.argtypes = [wintypes.HANDLE]
+                close_job(job)
+            if outer_handle:
+                close_handle = ctypes.windll.kernel32.CloseHandle
+                close_handle.argtypes = [wintypes.HANDLE]
+                close_handle(outer_handle)
+            shutil.rmtree(temp, ignore_errors=True)
+
+
+def wait_is_timeout(k32, handle, milliseconds):
+    return k32.WaitForSingleObject(handle, milliseconds) == WAIT_TIMEOUT
+
+
+def wait_object(k32, handle, milliseconds):
+    return k32.WaitForSingleObject(handle, milliseconds) == WAIT_OBJECT_0
+
+
+if __name__ == "__main__":
+    unittest.main()

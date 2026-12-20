@@ -263,13 +263,13 @@ $source = [IO.File]::ReadAllText($env:TEST_OPS_SCRIPT)
 $start = $source.IndexOf('    $quotedPython =')
 $end = $source.IndexOf('    $keysafe =', $start)
 Invoke-Expression $source.Substring($start, $end - $start)
-function Start-Process {
-    param($FilePath, $ArgumentList, [switch]$Wait)
-    if ($FilePath -ne $python -or -not $Wait) { throw 'wrong executable or wait policy' }
-    if ($ArgumentList -ne ('"' + $entry + '" --profile production')) { throw 'script path was not preserved' }
-    Write-Output 'quoted launch preserved'
-}
-Invoke-Expression $child
+$expectedFile = $python.Replace("'", "''")
+$expectedArgs = ('"' + $entry + '" --profile production').Replace("'", "''")
+if (-not $child.Contains("`$psi.FileName = '$expectedFile'")) { throw 'wrong executable' }
+if (-not $child.Contains("`$psi.Arguments = '$expectedArgs'")) { throw 'script path was not preserved' }
+if (-not $child.Contains('UseShellExecute = $false')) { throw 'launch must create the process directly, not via ShellExecute' }
+if (-not $child.Contains('$proc.WaitForExit()')) { throw 'launch must wait for muxd' }
+Write-Output 'quoted launch preserved'
 '''
         env = {**os.environ, "TEST_OPS_SCRIPT": str(MUXD / "ops" / "launch_muxd.ps1")}
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],

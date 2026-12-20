@@ -968,6 +968,35 @@ public sealed partial class MainPage
             return (false, detail);
         }
         var session = _archive.ResolveSessionByIdOrAlias(launch.SessionId, launch.Tool);
+        var gatewayMode = string.Equals(launchMode, ArchiveService.GatewayLaunchMode, StringComparison.OrdinalIgnoreCase);
+        if (!takeover)
+        {
+            // A live muxd session is already the single writer for this chat. Starting another create
+            // would double-open it (and resume into the same transcript); attach/focus the existing
+            // PC-local session instead. Gateway resumes always surface the local Gateway terminal.
+            var localState = await LocalMuxdSessionStateAsync(name);
+            if (localState == LocalMuxState.Live)
+            {
+                var opened = gatewayMode ? OpenLocalMuxAttach(name) : (ok: false, detail: "");
+                var detail = gatewayMode
+                    ? (opened.ok
+                        ? "already live on the PC as " + name + "; opened the local Gateway terminal"
+                        : "already live on the PC as " + name + "; attach with mux " + name)
+                    : "already live on the PC as " + name + "; reused without starting a second writer";
+                RecordSessionEvent(
+                    session,
+                    "mux.already.live",
+                    detail,
+                    "info",
+                    details: new Dictionary<string, string>
+                    {
+                        ["muxName"] = name,
+                        ["launchMode"] = launchMode ?? "",
+                        ["attachOpened"] = opened.ok.ToString()
+                    });
+                return (true, detail);
+            }
+        }
         if (takeover)
         {
             var transferred = await CodexLocalRetrieval.Core.Remote.MuxIdentityTransfer.ExecuteAsync(
@@ -1022,7 +1051,27 @@ public sealed partial class MainPage
                 ["muxName"] = name,
                 ["sessionId"] = launch.SessionId
             });
-        return created.ok ? (true, "started PC-local mux session: " + name) : created;
+        if (!created.ok) return created;
+        if (gatewayMode)
+        {
+            var opened = OpenLocalMuxAttach(name);
+            var detail = opened.ok
+                ? "started PC-local Gateway mux session: " + name + "; opened the local terminal"
+                : "started PC-local Gateway mux session: " + name + "; local attach failed, run mux " + name;
+            RecordSessionEvent(
+                session,
+                "mux.started.local",
+                detail,
+                opened.ok ? "info" : "warn",
+                details: new Dictionary<string, string>
+                {
+                    ["muxName"] = name,
+                    ["launchMode"] = launchMode ?? "",
+                    ["attachOpened"] = opened.ok.ToString()
+                });
+            return (true, detail);
+        }
+        return (true, "started PC-local mux session: " + name);
     }
 
     private async Task<(bool ok, string detail)> MirrorLocalFromIntentAsync(

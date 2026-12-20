@@ -50,8 +50,10 @@ function harness() {
   vm.createContext(sandbox);
   vm.runInContext(
     fnSrc('threadsKey') + '\n'
+    + fnSrc('threadMessageSame') + '\n'
+    + fnSrc('mergeThreadSequences') + '\n'
     + fnSrc('accumulateThreads')
-    + '\n;this.accumulate = accumulateThreads;',
+    + '\n;this.accumulate = accumulateThreads; this.mergeSeq = mergeThreadSequences;',
     sandbox);
   return sandbox;
 }
@@ -121,6 +123,98 @@ test('the character budget bounds a wall of output too', () => {
   const total = out.reduce((n, m) => n + m.text.length, 0);
   assert.ok(total <= 1400, `the record stays inside its budget, got ${total} chars`);
   assert.ok(out.some(m => m.text === 'newest'), 'and the newest turn still arrives');
+});
+
+test('a changing activity clock does not duplicate the turns around it', () => {
+  const s = harness();
+  s.accumulate([msg('user', 'run the suite'), msg('status', '✻ Working… (1s)')]);
+  for (let i = 2; i <= 6; i++) {
+    const out = s.accumulate([
+      msg('user', 'run the suite'),
+      msg('status', `✻ Working… (${i}s)`),
+      msg('assistant', 'Done.'),
+    ]);
+    assert.equal(out.filter(m => m.text === 'run the suite').length, 1,
+      `the user turn must not repeat on tick ${i}: ${JSON.stringify(out.map(m => m.text))}`);
+    assert.equal(out.filter(m => m.text === 'Done.').length, 1, `the reply must appear once on tick ${i}`);
+    assert.ok(out.filter(m => m.role === 'status').length <= 1,
+      `at most one activity bubble, got ${out.filter(m => m.role === 'status').length}`);
+  }
+});
+
+test('repeated elapsed-time status bubbles collapse to one live slot', () => {
+  const s = harness();
+  let out = null;
+  for (let sec = 50; sec < 58; sec++) {
+    out = s.accumulate([
+      msg('user', 'Run PowerShell: Start-Sleep 120; echo DONE3'),
+      msg('status', `${sec}s · timeout 2m)`),
+    ]);
+  }
+  assert.equal(out.filter(m => /timeout 2m/.test(m.text)).length, 1,
+    'clock ticks are one bubble, not one per second');
+  assert.match(out.find(m => /timeout 2m/.test(m.text)).text, /57s · timeout 2m\)/,
+    'the latest clock reading is shown');
+  assert.equal(out.filter(m => m.role === 'user').length, 1, 'the user prompt is not duplicated by the clock changes');
+});
+
+test('a screen that begins with stale context or repeats its tail does not duplicate turns', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'say hi harmonizer'), msg('assistant', 'Hi harmonizer.'),
+    msg('user', 'Test message from iphone'), msg('assistant', 'Got it.'),
+  ]);
+  const withContext = s.accumulate([
+    msg('text', 'old internal thinking line'),
+    msg('user', 'say hi harmonizer'), msg('assistant', 'Hi harmonizer.'),
+    msg('user', 'Test message from iphone'), msg('assistant', 'Got it.'),
+  ]);
+  assert.equal(withContext.filter(m => m.text === 'say hi harmonizer').length, 1);
+  assert.equal(withContext.filter(m => m.text === 'Hi harmonizer.').length, 1);
+  const repeatedScreen = s.accumulate([
+    msg('user', 'say hi harmonizer'), msg('assistant', 'Hi harmonizer.'),
+    msg('user', 'Test message from iphone'), msg('assistant', 'Got it.'),
+    msg('user', 'say hi harmonizer'), msg('assistant', 'Hi harmonizer.'),
+    msg('user', 'Test message from iphone'), msg('assistant', 'Got it.'),
+  ]);
+  assert.equal(repeatedScreen.filter(m => m.text === 'say hi harmonizer').length, 1);
+  assert.equal(repeatedScreen.filter(m => m.text === 'Got it.').length, 1);
+  assert.equal(repeatedScreen.length, 4, 'the four real turns remain in order');
+});
+
+test('stored history merges with page-recorded turns without duplicating pairs', () => {
+  const s = harness();
+  const earlier = [
+    { ...msg('user', 'say hi harmonizer'), id: 's1' },
+    { ...msg('assistant', 'Hi harmonizer.'), id: 's2' },
+    { ...msg('user', 'Test message from iphone'), id: 's3' },
+    { ...msg('assistant', 'Got it.'), id: 's4' },
+    { ...msg('thought', 'extra trailing thought'), id: 's5' },
+  ];
+  const later = [
+    { ...msg('user', 'say hi harmonizer'), id: '1' },
+    { ...msg('assistant', 'Hi harmonizer.'), id: '2' },
+    { ...msg('user', 'Test message from iphone'), id: '3' },
+    { ...msg('assistant', 'Got it.'), id: '4' },
+    { ...msg('assistant', 'Newest reply.'), id: '5' },
+  ];
+  const merged = s.mergeSeq(earlier, later);
+  assert.equal(merged.filter(m => m.text === 'say hi harmonizer').length, 1);
+  assert.equal(merged.filter(m => m.text === 'Got it.').length, 1);
+  assert.equal(merged.filter(m => m.text === 'extra trailing thought').length, 1);
+  assert.equal(merged.filter(m => m.text === 'Newest reply.').length, 1);
+  assert.equal(merged.length, 6);
+});
+
+test('the Threads row scan is bounded and the render hook is debounced', () => {
+  assert.match(SRC, /const THREAD_SCAN_MAX\s*=\s*\d+/, 'the scan must carry a fixed row cap');
+  const max = Number((/const THREAD_SCAN_MAX\s*=\s*(\d+)/.exec(SRC) || [])[1]);
+  assert.ok(max > 0 && max <= 2000, `cap should bound the walk, got ${max}`);
+  const scan = fnSrc('threadRowsFromBuffer');
+  assert.match(scan, /Math\.max\(0,\s*b\.length\s*-\s*THREAD_SCAN_MAX\)/, 'the walk must start at length - cap');
+  assert.match(scan, /for\(let i=start;i<b\.length;i\+\+\)/, 'and only visit the tail');
+  assert.match(SRC, /term\.onRender\(\(\)=>\{ if\(threadSafeToRender\(\)\) scheduleThreadsRender\(\); \}\)/,
+    'term.onRender must coalesce into the 120ms Threads debounce instead of rebuilding per paint');
 });
 
 test('the record is per session, and a switch starts a new one', () => {

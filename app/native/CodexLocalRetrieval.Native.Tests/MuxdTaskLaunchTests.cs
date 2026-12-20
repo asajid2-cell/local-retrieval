@@ -165,6 +165,45 @@ public class MuxdTaskLaunchTests
     }
 
     [TestMethod]
+    public void TryGetAdopterAction_ResolvesProcessStartInfoWrapperChain()
+    {
+        const string xml = """
+            <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Actions>
+                <Exec>
+                  <Command>C:\Windows\System32\wscript.exe</Command>
+                  <Arguments>//B //NoLogo "C:\Users\Ahmed\muxd-runtime\ops\launch_muxd.vbs"</Arguments>
+                </Exec>
+              </Actions>
+            </Task>
+            """;
+        const string vbs = """"
+            command = """C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"" -File ""C:\Users\Ahmed\muxd-runtime\ops\launch_muxd.ps1"""
+            """";
+        const string ps1 = """
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'C:\Python311\pythonw.exe'
+            $psi.Arguments = '"C:\Users\Ahmed\muxd-runtime\muxd.py" --profile production'
+            $psi.UseShellExecute = $false
+            """;
+
+        var ok = MuxdTaskLaunch.TryGetAdopterAction(
+            xml,
+            path => path is
+                @"C:\Users\Ahmed\muxd-runtime\ops\launch_muxd.vbs" or
+                @"C:\Users\Ahmed\muxd-runtime\ops\launch_muxd.ps1" or
+                @"C:\Python311\pythonw.exe" or
+                @"C:\Users\Ahmed\muxd-runtime\muxrun.py",
+            path => path.EndsWith(".vbs", StringComparison.OrdinalIgnoreCase) ? vbs : ps1,
+            out var action);
+
+        Assert.IsTrue(ok);
+        Assert.IsNotNull(action);
+        Assert.AreEqual(@"C:\Python311\pythonw.exe", action.PythonwExe);
+        Assert.AreEqual(@"C:\Users\Ahmed\muxd-runtime\muxrun.py", action.MuxrunPath);
+    }
+
+    [TestMethod]
     public void TryGetAdopterAction_RejectsWrapperThatPointsOutsideRuntimeRoot()
     {
         const string xml = """

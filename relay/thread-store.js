@@ -29,7 +29,11 @@ function safeName(name) {
 }
 
 // Same key the page uses to recognise a turn it has already recorded: role plus the opening line.
+// Transient activity rows (spinner/clock ticks) normalise to one slot so changing text does not break
+// alignment and duplicate the whole screen on the next observation.
 function msgKey(m) {
+  if (m && m.role === 'status' && MuxThreads.isTransientStatus && MuxThreads.isTransientStatus(m))
+    return 'status|\u0000transient';
   const t = String((m && m.text) || '');
   const nl = t.indexOf('\n');
   return ((m && m.role) || 'text') + '|' + (nl < 0 ? t : t.slice(0, nl)).trim();
@@ -97,26 +101,31 @@ function createThreadStore(stateDir) {
   }
 
   // Merge one observation into the leaf's record. The screen shows a TAIL of the conversation, so the
-  // merge is an ALIGNMENT: find the longest run at the end of the record that is also the start of what
-  // is on screen. That is what makes a streaming reply grow in place instead of appending twice, and
-  // what keeps two turns that merely open the same way distinct.
+  // merge is an ALIGNMENT: find the longest run at the end of the record that appears contiguously on
+  // screen (possibly after leading context/stale rows, possibly repeated; prefer the LAST occurrence).
+  // A suffix-only match keeps two turns that merely open the same way distinct, while tolerating a TUI
+  // repaint that shows extra context above the tail instead of failing the overlap and duplicating turns.
   function merge(leaf, live) {
     const rec = leaf.msgs;
     let overlap = 0;
-    for (let k = Math.min(rec.length, live.length); k > 0; k--) {
-      let ok = true;
-      for (let i = 0; i < k; i++) {
-        if (msgKey(rec[rec.length - k + i]) !== msgKey(live[i])) { ok = false; break; }
+    let liveStart = 0;
+    const maxK = Math.min(rec.length, live.length);
+    for (let k = maxK; k > 0 && !overlap; k--) {
+      for (let i = live.length - k; i >= 0; i--) {
+        let ok = true;
+        for (let x = 0; x < k; x++) {
+          if (msgKey(rec[rec.length - k + x]) !== msgKey(live[i + x])) { ok = false; break; }
+        }
+        if (ok) { overlap = k; liveStart = i; break; }
       }
-      if (ok) { overlap = k; break; }
     }
     let changed = false;
     for (let i = 0; i < overlap; i++) {
       const r = rec[rec.length - overlap + i];
-      const m = live[i];
+      const m = live[liveStart + i];
       if (r.text !== m.text || (m.kind && r.kind !== m.kind)) { r.text = m.text; r.kind = m.kind || r.kind; changed = true; }
     }
-    for (let i = overlap; i < live.length; i++) {
+    for (let i = liveStart + overlap; i < live.length; i++) {
       const m = live[i];
       if (!m || !String(m.text || '').trim()) continue;
       rec.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
@@ -130,6 +139,13 @@ function createThreadStore(stateDir) {
       cut++;
     }
     if (cut) { leaf.msgs = rec.slice(cut); changed = true; }
+    if (leaf.msgs.length) {
+      const collapsed = MuxThreads.collapseTransient(leaf.msgs);
+      if (collapsed.length !== leaf.msgs.length || collapsed.some((m, i) => m !== leaf.msgs[i])) {
+        leaf.msgs = collapsed;
+        changed = true;
+      }
+    }
     return changed;
   }
 
@@ -141,7 +157,8 @@ function createThreadStore(stateDir) {
     try {
       screen = MuxThreads.inspectScreen(snap.rows, snap.type, cols);
     } catch { return false; }
-    const live = (screen && screen.messages) || [];
+    const liveRaw = (screen && screen.messages) || [];
+    const live = MuxThreads.collapseTransient ? MuxThreads.collapseTransient(liveRaw) : liveRaw;
     if (!live.length) return false;
     const key = activeLeafKey(screen.chrome);
     const entry = load(name);

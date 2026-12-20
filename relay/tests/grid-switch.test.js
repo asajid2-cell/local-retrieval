@@ -157,6 +157,31 @@ test('an EMPTY truth snapshot is a cleared ring, not an answer - wait for the re
   assert.equal(got.text().includes(BANNER), false, 'and the banner never appeared');
 });
 
+test('an empty ring reply extends the wait for the app repaint instead of bannering at the cold-attach budget', async t => {
+  // The live phone take: the tee clears its ring on resize, the relay gets an empty truth snapshot,
+  // and the app's repaint comes back after HOST_SB_WAIT_MS (900 ms in production). The cold-attach
+  // watchdog used to fire first and paint the banner on a healthy tab.
+  const name = 'empty-slow-repaint';
+  const h = new RelayHarness({ MUX_HOST_SB_WAIT_MS: '250' });
+  await h.start();
+  t.after(async () => { await h.stop(); });
+  const host = await h.connectHost([teed(name)], { caps: [...HOST_CAPS, 'watch', 'watchAck'] });
+  t.after(() => host.close());
+  const { got } = await painted(t, h, host, name);
+
+  host.ws.send(JSON.stringify({ t: 'resync', s: name }));
+  await waitFor(() => sbRequests(host, name).length === 2, 'the take asks');
+  replyResync(host, name, '');
+  await sleep(500);
+  assert.equal(got.text().includes(BANNER), false,
+    'the empty-ring grace must outlast the repaint round trip');
+  host.ws.send(JSON.stringify({ t: 'resync', s: name }));
+  await waitFor(() => sbRequests(host, name).length === 3, 'the repaint is fetched');
+  replyResync(host, name, 'SLOW REPAINT AT THE NEW GRID\r\n');
+  await waitFor(() => got.text().includes('SLOW REPAINT AT THE NEW GRID'), 'the repaint paints');
+  assert.equal(got.text().includes(BANNER), false, 'healthy app never sees the banner');
+});
+
 test('an empty ring that is never refilled still ends on the banner', async t => {
   // The other half: "always wait for a repaint" must not become "wait for ever". A tee that clears its
   // ring and then goes silent (a dead app) has to reach the defined state.

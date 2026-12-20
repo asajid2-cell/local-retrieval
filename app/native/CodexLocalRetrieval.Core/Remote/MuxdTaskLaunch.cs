@@ -90,11 +90,11 @@ public static class MuxdTaskLaunch
 
         var pythonMatch = Regex.Match(
             ps1Text,
-            @"-FilePath\s+['""](?<path>[^'""]*pythonw\.exe)['""]",
+            @"(?:-FilePath\s+|FileName\s*=\s*)['""](?<path>[^'""]*pythonw\.exe)['""]",
             RegexOptions.IgnoreCase);
         var muxdMatch = Regex.Match(
             ps1Text,
-            @"-ArgumentList\s+['""](?<path>[^'""]*muxd\.py)['""]",
+            @"(?:-ArgumentList\s+|Arguments\s*=\s*)['""]""?\s*(?<path>[^'""]*muxd\.py)",
             RegexOptions.IgnoreCase);
         if (!pythonMatch.Success || !muxdMatch.Success) return false;
 

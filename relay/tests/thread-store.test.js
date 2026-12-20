@@ -84,6 +84,33 @@ test('the same screen twice does not duplicate a turn', async t => {
   assert.equal(again.leaves.flatMap(l => l.messages).length, first, 'a repaint that changes nothing must append nothing');
 });
 
+test('a repaint with leading context and changing timer status does not duplicate the real turns', async t => {
+  const { h, host } = await boot(t);
+  host.sendOutput(SESSION, screen());
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.filter(m => m.role === 'assistant').length === 1 ? true : null;
+  }, 'first turn stored');
+  for (let i = 0; i < 4; i++) {
+    const lines = [
+      '  unrelated earlier row',
+      '⏺ Paired and drove the set.',
+      '',
+      `✻ Cooked for 46m ${40 + i}s`,
+      '❯ ',
+    ];
+    host.sendOutput(SESSION, '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n');
+    await new Promise(r => setTimeout(r, 300));
+  }
+  await new Promise(r => setTimeout(r, 1600));
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const msgs = body.leaves.flatMap(l => l.messages);
+  assert.equal(msgs.filter(m => m.role === 'assistant').length, 1,
+    `the assistant turn must not duplicate: ${JSON.stringify(msgs.map(m => [m.role, m.text]))}`);
+  assert.equal(msgs.filter(m => m.role === 'status').length, 1,
+    'the changing timer is one status slot, not one per tick');
+});
+
 test('a streaming reply grows in place instead of appending a second copy', async t => {
   const { h, host } = await boot(t);
   host.sendOutput(SESSION, screen(''));

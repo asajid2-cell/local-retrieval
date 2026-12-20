@@ -2270,7 +2270,8 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
             muxd._pid_alive = lambda pid: True
             muxd.subprocess.run = lambda *args, **kwargs: None
 
-            ok, detail = await muxd.terminate_session_off_loop(sess, timeout=0.1)
+            with mock.patch.object(muxd, "_capture_process_tree", return_value=None):
+                ok, detail = await muxd.terminate_session_off_loop(sess, timeout=0.1)
         finally:
             muxd._pid_alive = old_alive
             muxd.subprocess.run = old_run
@@ -2314,6 +2315,8 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         started = time.perf_counter()
         with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=None
+        ), mock.patch.object(
             muxd, "_terminate_pid_tree", side_effect=slow_confirmed_exit
         ):
             ok, detail = await muxd.terminate_session_off_loop(

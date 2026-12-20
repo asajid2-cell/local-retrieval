@@ -4043,6 +4043,10 @@ wssHost.on('connection', (ws, req) => {
         const committed = (v.gridEpoch | 0) === (req.epoch | 0)
           && (req.owner === 'local' ? v.gridOwner !== 'pin' : v.gridOwner === 'pin');
         if (committed) {
+          // The commit itself is proof the previous timeout/failure notice is stale. Live, a slow first
+          // take timed out at 6 s just before muxd acked, leaving a yellow "not taken" toast over a grid
+          // that HAD been taken; no later frame cleared it.
+          st.gridFail = null;
           if (MUX_INSTRUMENT && req.instrSentAt) {
             const committedAt = performance.now();
             instr({ path: 'grid', epoch: req.epoch, relayRequestMs: req.instrSentAt,
@@ -4255,8 +4259,18 @@ wssHost.on('connection', (ws, req) => {
         // 900 ms sbTimer fired first, the viewer was bannered, and the banner's own redraw is what finally
         // produced the screen - which is exactly the "glitches into scrollback unavailable, then slowly
         // fixes itself" the report describes. One nudge per empty reply, never a loop: the redraw either
-        // produces a real ring or the watchdog ends the wait on the banner.
+        // produces a real ring or the watchdog ends the wait on the banner. The repaint needs time to
+        // reach the tee and come back at the new grid; HOST_SB_WAIT_MS (900 ms) is the cold-attach budget,
+        // not enough for that round trip on the phone. Give already-waiting viewers a bounded grace window
+        // (still finite, so a dead app reaches the defined banner), without breaking the empty-ring tests'
+        // low wait budgets.
         sendHostInputRedraw(n);
+        const graceMs = Math.min(Math.max(HOST_SB_WAIT_MS * 4, 1000), 3000);
+        for (const c of st.clients.values()) {
+          if (!c.hosted || c.ws.readyState !== 1 || !c.sbWait) continue;
+          if (c.sbTimer) clearTimeout(c.sbTimer);
+          c.sbTimer = setTimeout(() => { if (c.sbWait) paintStateL(n, st, c); }, graceMs);
+        }
         return;
       }
       // The replay is the ONE stream that may still enter the model: it is the only one that begins at
@@ -5343,7 +5357,10 @@ function requestTabGrid(name, st, client, on) {
   armGridAckTimeout(name, st, st.gridReq);
   return true;
 }
-const GRID_ACK_MS = Math.max(50, Number(process.env.MUX_GRID_ACK_MS) || 6000);
+// A cold take on a loaded host/tee has been observed to reach ~6-7 s (the old 6 s budget expired just
+// before the ack and dropped the pin). Keep the wait bounded but long enough for a slow first ack; the
+// client's own spinner budget below is larger so a real failure is reported by the relay first.
+const GRID_ACK_MS = Math.max(50, Number(process.env.MUX_GRID_ACK_MS) || 15000);
 // Armed for the first request AND the one permitted retry, so no request can leave a take spinning.
 function armGridAckTimeout(name, st, sent) {
   const timer = setTimeout(() => {
