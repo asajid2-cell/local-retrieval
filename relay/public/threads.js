@@ -543,7 +543,20 @@
     var reserveAt = -1;
     if (pendingMsg && !pendingCovered) {
       for (var ri = from; ri < src.length; ri++) {
-        if (msgEq(src[ri], pendingMsg)) reserveAt = ri;
+        if (!msgEq(src[ri], pendingMsg)) continue;
+        var novelAssist = false;
+        for (var aj = from; aj < ri && !novelAssist; aj++) {
+          var am = src[aj];
+          if (!am || am.role !== 'assistant') continue;
+          var known = false;
+          for (var rk = 0; rk < rec.length; rk++) {
+            var rm = rec[rk];
+            if (rm && rm.role === 'assistant' && messageKey(rm) === messageKey(am)
+              && bodyCompatible(rm.text, am.text)) { known = true; break; }
+          }
+          if (!known) novelAssist = true;
+        }
+        if (!novelAssist) reserveAt = ri;
       }
     }
     var limit = reserveAt >= 0 ? reserveAt : src.length;
