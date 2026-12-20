@@ -580,7 +580,7 @@
     var pos = from;
     var emittedNew = false;
     var replyPrev = prevConv;
-    if (!replyPrev && !pendingMsg) {
+    if (!replyPrev && (!pendingMsg || reserveAt < 0)) {
       for (var rci = rec.length - 1; rci >= 0; rci--) {
         var rcr = rec[rci] && rec[rci].role;
         if (rcr === 'user' || rcr === 'assistant') { replyPrev = rec[rci]; break; }

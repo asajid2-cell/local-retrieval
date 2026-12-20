@@ -903,6 +903,29 @@ test('clipped observation preserves reply protection from recorded trailing acti
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, clippedWithoutActivity, 0), x => x.text), ['B', 'F']);
 });
 
+test('clipped observation preserves the reply to a recorded pending prompt', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const recWithActivity = [
+    m('user', 'A'), act, m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'),
+  ];
+  const recNoActivity = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'),
+  ];
+  const live = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('user', 'F')];
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(recWithActivity, live, 0), x => x.text), ['B', 'F']);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(recNoActivity, live, 0), x => x.text), ['B', 'F']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
