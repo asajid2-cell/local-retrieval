@@ -621,6 +621,35 @@ test('covered pending prompt allows a repeated prompt with a second response', (
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E']);
 });
 
+test('duplicate suppression preserves the reply to a novel user prompt', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B', 'F']);
+});
+
+test('clipped-context suppression preserves the response to an aligned pending prompt', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'B'), msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'B', 'C', 'E']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

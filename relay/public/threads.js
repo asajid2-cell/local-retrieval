@@ -568,7 +568,18 @@
     var out = [];
     var pos = from;
     var emittedNew = false;
+    var expectReply = !!(from > 0 && src[from - 1] && src[from - 1].role === 'user');
     while (pos < limit) {
+      if (expectReply) {
+        if (src[pos] && src[pos].role === 'assistant') {
+          out.push(src[pos]);
+          pos++;
+          emittedNew = true;
+          expectReply = false;
+          continue;
+        }
+        expectReply = false;
+      }
       var b = blockAt(pos);
       if (b) { pos += b; continue; }
       if (!emittedNew) {
@@ -576,6 +587,7 @@
         if (ce > pos) { pos = ce; continue; }
       }
       out.push(src[pos]);
+      expectReply = !!(src[pos] && src[pos].role === 'user');
       pos++;
       emittedNew = true;
     }

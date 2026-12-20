@@ -724,6 +724,62 @@ test('covered pending prompt allows a repeated prompt with a second response', a
   assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'CWORD', 'EWORD']);
 });
 
+test('duplicate suppression preserves the reply to a novel user prompt', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ XWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ FWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /FWORD/.test(m.text)) ? true : null;
+  }, 'novel reply and F stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'XWORD', 'BWORD', 'FWORD']);
+});
+
+test('clipped-context suppression preserves the response to an aligned pending prompt', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD', '❯ CWORD', '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /CWORD/.test(m.text)) ? true : null;
+  }, 'pending C stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD', '❯ CWORD',
+    '⏺ BWORD', '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ EWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /EWORD/.test(m.text)) ? true : null;
+  }, 'pending response and E stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'BWORD', 'CWORD', 'EWORD']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
