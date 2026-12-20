@@ -608,11 +608,22 @@
       }
       if (consumedDup) {
         var remLen = limit - pos;
-        var suffixOk = remLen > 0 && remLen <= rec.length;
-        for (var sx = 0; suffixOk && sx < remLen; sx++) {
-          if (!msgEq(src[pos + sx], rec[rec.length - remLen + sx])) suffixOk = false;
+        var maxS = Math.min(remLen, rec.length);
+        var matchedS = 0;
+        for (var sk = maxS; sk >= 1 && !matchedS; sk--) {
+          var sameS = true;
+          for (var sx = 0; sx < sk; sx++) {
+            if (!msgEq(src[pos + sx], rec[rec.length - sk + sx])) { sameS = false; break; }
+          }
+          if (!sameS) continue;
+          var endAss = false;
+          for (var se = pos + sk - 1; se >= pos; se--) {
+            var srole = src[se] && src[se].role;
+            if (srole === 'user' || srole === 'assistant') { endAss = srole === 'assistant'; break; }
+          }
+          if (endAss) matchedS = sk;
         }
-        if (suffixOk) { pos = limit; break; }
+        if (matchedS) { pos += matchedS; continue; }
       }
       var b = blockAt(pos);
       if (b) { pos += b; consumedDup = true; continue; }
