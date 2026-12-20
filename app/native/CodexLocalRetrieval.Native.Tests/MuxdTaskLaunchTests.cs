@@ -253,6 +253,13 @@ public class MuxdTaskLaunchTests
     [DataRow("-KeysafeAuthorized:$true")]
     [DataRow("-KeysafeO C:\\temp\\fake.ps1 -KeysafeA")]
     [DataRow("-TaskChild")]
+    [DataRow("-T")]
+    [DataRow("-Task")]
+    [DataRow("-TaskChil:$true")]
+    [DataRow("-S")]
+    [DataRow("-StartupHandshake C:\\temp\\h.txt")]
+    [DataRow("-ParentPid 1")]
+    [DataRow("-ParentStartFileTime 1")]
     public void TryGetAdopterAction_RejectsTaskArgsCarryingKeysafeOrTaskChildFlags(string extraArgs)
     {
         var xml = $"""

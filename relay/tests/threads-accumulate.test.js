@@ -327,6 +327,42 @@ test('floating overlap preserves a divergent multiline turn sharing a first line
   assert.equal(out.filter(m => m.text === 'A').length, 1, 'overlap turn is not duplicated');
 });
 
+test('floating overlap preserves a longer leading body matched by prefix', () => {
+  const s = harness();
+  s.accumulate([
+    msg('assistant', 'Result\nalpha'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'new question'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const bodies = out.filter(m => m.role === 'assistant').map(m => m.text);
+  assert.ok(bodies.some(t => t === 'Result\nalpha completed'), 'longer prefix-compatible body survives');
+  assert.ok(!bodies.includes('Result\nalpha'), 'shorter recorded body is replaced, not duplicated');
+  assert.ok(out.some(m => m.text === 'new question'), 'the unseen turn between the anchors is preserved');
+  assert.equal(out.filter(m => m.text === 'A').length, 1);
+});
+
+test('large-history merge preserves repeated occurrences and interleaved missing turns', () => {
+  const s = harness();
+  const base = [];
+  for (let i = 0; i < 500; i++) {
+    base.push(msg('user', 'repeat prompt'));
+    base.push(msg('assistant', 'repeat reply'));
+  }
+  const earlier = base.slice(0, 500).concat([msg('assistant', 'inserted missing turn')], base.slice(500));
+  const merged = s.mergeSeq(earlier, base);
+  assert.equal(merged.length, base.length + 1, 'all occurrences and the missing turn survive');
+  const idx = merged.findIndex(m => m.text === 'inserted missing turn');
+  assert.ok(idx > 0 && idx < merged.length - 1, 'the missing turn stays between its anchors');
+  assert.equal(merged.filter(m => m.text === 'repeat prompt').length, 500, 'repeated prompts keep multiplicity');
+  assert.equal(merged.filter(m => m.text === 'repeat reply').length, 500, 'repeated replies keep multiplicity');
+});
+
 test('history SCS merge keeps the longer text of a matched turn', () => {
   const s = harness();
   const earlier = [{ ...msg('assistant', 'Working on it\n\nHalf'), id: 's1' }];

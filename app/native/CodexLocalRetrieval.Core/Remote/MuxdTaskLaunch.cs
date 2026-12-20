@@ -53,7 +53,9 @@ public static class MuxdTaskLaunch
         if (!TryReadExec(taskXml, out var command, out var arguments)) return false;
         if (CommandLineTokens(arguments).Any(token =>
                 token.StartsWith("-Key", StringComparison.OrdinalIgnoreCase)
-                || token.StartsWith("-TaskChild", StringComparison.OrdinalIgnoreCase)))
+                || token.StartsWith("-T", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-S", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-Parent", StringComparison.OrdinalIgnoreCase)))
             return false;
 
         var image = Path.GetFileName(command);

@@ -9,13 +9,14 @@
 # GUI-subsystem exe that PowerShell would NOT wait on, which would make the scheduled task flip to
 # 'Ready' while muxd runs orphaned -- so the child is started via .NET ProcessStartInfo with
 # UseShellExecute=$false and WaitForExit(), keeping the whole chain attached and the task 'Running'.
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding=$false)]
 param(
     [string]$Profile = $(if ($env:MUXD_PROFILE) { $env:MUXD_PROFILE } else { "production" }),
     [string]$RuntimeRoot = "",
     [Alias("Keysafe")][string]$KeysafeOverride = "",
     [switch]$TaskChild,
     [string]$KeysafeGrant = "",
+    [string]$KeysafeGrantToken = "",
     [string]$StartupHandshake = "",
     [int]$ParentPid = 0,
     [long]$ParentStartFileTime = 0
@@ -63,14 +64,30 @@ exit $proc.ExitCode
     $effectiveKeysafe = $keysafe
     if ($KeysafeOverride) {
         $overrideAuthorized = $env:MUXD_ALLOW_KEYSAFE_OVERRIDE -eq "1"
-        if (-not $overrideAuthorized -and $TaskChild -and $KeysafeGrant -and $ParentPid -gt 0 -and $ParentStartFileTime -gt 0) {
+        $canonicalOverride = [IO.Path]::GetFullPath($KeysafeOverride)
+        if (-not $overrideAuthorized -and $TaskChild -and $KeysafeGrant -and $KeysafeGrantToken -and $ParentPid -gt 0 -and $ParentStartFileTime -gt 0) {
             try {
                 $grantParent = Get-Process -Id $ParentPid -ErrorAction Stop
                 $grantParentMatches = ($grantParent.StartTime.ToFileTimeUtc() -eq $ParentStartFileTime)
-                if ($grantParentMatches -and (Test-Path -LiteralPath $KeysafeGrant)) {
-                    $grantLines = @(Get-Content -LiteralPath $KeysafeGrant -ErrorAction Stop)
-                    if ($grantLines.Count -ge 2 -and $grantLines[0] -eq ("$ParentPid $ParentStartFileTime")) {
+                $grantFull = [IO.Path]::GetFullPath($KeysafeGrant)
+                $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
+                $inTemp = $grantFull.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)
+                $grantOwnerOk = $false
+                if ($inTemp -and (Test-Path -LiteralPath $grantFull)) {
+                    $grantItem = Get-Item -LiteralPath $grantFull -ErrorAction Stop
+                    $recent = ($grantItem.LastWriteTimeUtc -gt [datetime]::UtcNow.AddMinutes(-2))
+                    $acl = Get-Acl -LiteralPath $grantFull -ErrorAction Stop
+                    $ownerMatches = ($acl.Owner -eq [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+                    $grantOwnerOk = ($recent -and $ownerMatches)
+                }
+                if ($grantParentMatches -and $inTemp -and $grantOwnerOk) {
+                    $grantLines = @(Get-Content -LiteralPath $grantFull -ErrorAction Stop)
+                    if ($grantLines.Count -ge 3 -and
+                        $grantLines[0] -eq ("$ParentPid $ParentStartFileTime") -and
+                        [string]::Equals([IO.Path]::GetFullPath($grantLines[1]), $canonicalOverride, [StringComparison]::OrdinalIgnoreCase) -and
+                        [string]::Equals($grantLines[2], $KeysafeGrantToken, [StringComparison]::Ordinal)) {
                         $overrideAuthorized = $true
+                        try { Remove-Item -LiteralPath $grantFull -Force -ErrorAction Stop } catch {}
                     }
                 }
             } catch {
@@ -96,7 +113,12 @@ exit $proc.ExitCode
             $watchBody = @'
 param([int]$outerPid, [long]$outerStart, [int]$targetPid)
 function Get-ProcessSnapshot {
-    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, CreationDate)
+    try {
+        $rows = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate)
+        return [pscustomobject]@{ Ok = $true; Rows = $rows; Error = '' }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Rows = @(); Error = $_.Exception.Message }
+    }
 }
 function Get-TargetDescendants([int]$rootPid, $all) {
     $byPid = @{}
@@ -148,6 +170,17 @@ function Get-AliveTracked($tracked, $all) {
     }
     return $alive
 }
+function Add-TrackedDescendants($tracked, [int]$rootPid, $all) {
+    foreach ($d in @(Get-TargetDescendants $rootPid $all)) {
+        $tracked["$($d.Pid)|$($d.Created)"] = $d
+    }
+}
+function Update-TrackedDiscovery($tracked, $all) {
+    Add-TrackedDescendants $tracked $targetPid $all
+    foreach ($entry in @(Get-AliveTracked $tracked $all)) {
+        Add-TrackedDescendants $tracked ([int]$entry.Pid) $all
+    }
+}
 while ($true) {
     $target = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
     if (-not $target) { break }
@@ -161,11 +194,12 @@ while ($true) {
         $last = @()
         for ($attempt = 0; $attempt -lt 8; $attempt++) {
             $snapshot = Get-ProcessSnapshot
-            $descendants = @(Get-TargetDescendants $targetPid $snapshot)
-            foreach ($d in $descendants) {
-                $tracked["$($d.Pid)|$($d.Created)"] = $d
+            if (-not $snapshot.Ok) {
+                Start-Sleep -Milliseconds 150
+                continue
             }
-            $alive = @(Get-AliveTracked $tracked $snapshot)
+            Update-TrackedDiscovery $tracked $snapshot.Rows
+            $alive = @(Get-AliveTracked $tracked $snapshot.Rows)
             if ($alive.Count -eq 0) { break }
             $last = @($alive | ForEach-Object { $_.Pid })
             $ordered = @($alive | Sort-Object { if ($_.Created) { $_.Created } else { [datetime]::MinValue } } -Descending)
@@ -177,9 +211,23 @@ while ($true) {
             }
             Start-Sleep -Milliseconds 150
         }
-        $finalSnapshot = Get-ProcessSnapshot
-        $remaining = @(Get-AliveTracked $tracked $finalSnapshot | ForEach-Object { $_.Pid })
-        if ($remaining.Count -gt 0) {
+        $remaining = @()
+        $verified = $false
+        for ($verify = 0; $verify -lt 3; $verify++) {
+            $finalSnapshot = Get-ProcessSnapshot
+            if (-not $finalSnapshot.Ok) {
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+            Update-TrackedDiscovery $tracked $finalSnapshot.Rows
+            $remaining = @(Get-AliveTracked $tracked $finalSnapshot.Rows | ForEach-Object { $_.Pid })
+            $verified = $true
+            break
+        }
+        if (-not $verified) {
+            $remaining = @($tracked.Values | ForEach-Object { $_.Pid } | Select-Object -Unique)
+            [Console]::Error.WriteLine("watchdog: outer task process $outerPid exited; process enumeration failed, verification unavailable; retained tracked processes: $($remaining -join ',')")
+        } elseif ($remaining.Count -gt 0) {
             [Console]::Error.WriteLine("watchdog: outer task process $outerPid exited; descendants still alive after retries: $($remaining -join ',') (last seen: $($last -join ','))")
         }
         [Environment]::Exit(1)
@@ -261,12 +309,15 @@ public static class MuxdDetachedWait {
     }
     $startupHandshake = Join-Path $env:TEMP ("muxd-startup-" + [guid]::NewGuid().ToString("N") + ".ready")
     $keysafeGrant = ""
+    $keysafeGrantToken = ""
     if ($KeysafeOverride) {
         $keysafeGrant = Join-Path $env:TEMP ("muxd-keysafe-grant-" + [guid]::NewGuid().ToString("N") + ".txt")
-        Set-Content -LiteralPath $keysafeGrant -Value @("$PID $parentStartFileTime", [guid]::NewGuid().ToString("N")) -Encoding ASCII -ErrorAction Stop
+        $keysafeGrantToken = [guid]::NewGuid().ToString("N")
+        $canonicalKeysafe = [IO.Path]::GetFullPath($effectiveKeysafe)
+        Set-Content -LiteralPath $keysafeGrant -Value @("$PID $parentStartFileTime", $canonicalKeysafe, $keysafeGrantToken) -Encoding ASCII -ErrorAction Stop
     }
     try {
-        $keysafeArg = if ($KeysafeOverride) { " -Keysafe " + (Quote-WinArg $effectiveKeysafe) + " -KeysafeGrant " + (Quote-WinArg $keysafeGrant) } else { "" }
+        $keysafeArg = if ($KeysafeOverride) { " -Keysafe " + (Quote-WinArg $effectiveKeysafe) + " -KeysafeGrant " + (Quote-WinArg $keysafeGrant) + " -KeysafeGrantToken " + (Quote-WinArg $keysafeGrantToken) } else { "" }
         $innerCommand = (Quote-WinArg $powershell) + " -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " +
             (Quote-WinArg $PSCommandPath) + " -Profile production -RuntimeRoot " + (Quote-WinArg $root) +
             $keysafeArg + " -TaskChild -ParentPid $PID -ParentStartFileTime $parentStartFileTime -StartupHandshake " + (Quote-WinArg $startupHandshake)

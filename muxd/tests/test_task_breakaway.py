@@ -125,6 +125,10 @@ class LaunchScriptContractTests(unittest.TestCase):
         self.assertNotIn("taskkill.exe /PID $targetPid /T /F", source)
         self.assertIn("Quote-WinArg", source)
         self.assertIn("-KeysafeGrant", source)
+        self.assertIn("KeysafeGrantToken", source)
+        self.assertIn("canonicalOverride", source)
+        self.assertIn("PositionalBinding=$false", source)
+        self.assertIn("Remove-Item -LiteralPath $grantFull", source)
         self.assertIn("-StartupHandshake", source)
         self.assertIn("unchecked((int)code)", source)
         self.assertNotIn("-KeysafeAuthorized", source)
@@ -344,6 +348,185 @@ function Stop-Process {
                                     f"retained leaf must be retried after its parent is gone; attempts={log} stderr={stderr}")
             self.assertIn("200", log, "parent is killed on the first pass")
             self.assertNotIn("descendants still alive", stderr)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_watchdog_survives_enumeration_failure_and_finds_new_child_of_survivor(self):
+        source = LAUNCH_SCRIPT.read_text(encoding="utf-8")
+        match = re.search(r"\$watchBody = @'\r?\n(?P<body>.*?)\r?\n'@", source, re.S)
+        self.assertIsNotNone(match, "watchBody here-string is missing")
+        temp = Path(tempfile.mkdtemp(prefix="muxd-watchdog-enum-"))
+        try:
+            (temp / "watch.ps1").write_text(match.group("body"), encoding="utf-8")
+            wrapper = r"""
+$global:attemptsPath = Join-Path $PSScriptRoot 'attempts.log'
+Remove-Item $global:attemptsPath -ErrorAction SilentlyContinue
+$global:stopCount = @{}
+function Get-Process {
+    [CmdletBinding()]
+    param([int]$Id)
+    if ($Id -eq 999) { return $null }
+    return [pscustomobject]@{ Id = $Id }
+}
+$global:snapshots = @(
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' },
+        [pscustomobject]@{ ProcessId = 200; ParentProcessId = 100; CreationDate = [datetime]'2026-01-01T00:00:11' },
+        [pscustomobject]@{ ProcessId = 300; ParentProcessId = 200; CreationDate = [datetime]'2026-01-01T00:00:12' }
+    ),
+    'FAIL',
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' },
+        [pscustomobject]@{ ProcessId = 300; ParentProcessId = 200; CreationDate = [datetime]'2026-01-01T00:00:12' },
+        [pscustomobject]@{ ProcessId = 400; ParentProcessId = 300; CreationDate = [datetime]'2026-01-01T00:00:13' }
+    ),
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' }
+    ),
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' }
+    )
+)
+$global:snapIndex = 0
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([string]$ClassName)
+    $i = [Math]::Min($global:snapIndex, $global:snapshots.Count - 1)
+    $global:snapIndex++
+    if ($global:snapshots[$i] -eq 'FAIL') { throw 'simulated CIM enumeration failure' }
+    return $global:snapshots[$i]
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int]$Id, [switch]$Force)
+    Add-Content -Path $global:attemptsPath -Value ([string]$Id)
+    $n = 0
+    if ($global:stopCount.ContainsKey($Id)) { $n = $global:stopCount[$Id] }
+    $global:stopCount[$Id] = $n + 1
+    if ($Id -eq 300 -and $n -eq 0) { throw 'simulated leaf kill failure' }
+}
+& (Join-Path $PSScriptRoot 'watch.ps1') 999 123 100
+"""
+            (temp / "wrapper.ps1").write_text(wrapper, encoding="utf-8")
+            result = subprocess.run(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(temp / "wrapper.ps1"),
+                ],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, timeout=30,
+            )
+            stderr = result.stderr.decode(errors="replace")
+            attempts_path = temp / "attempts.log"
+            self.assertTrue(attempts_path.exists(),
+                            f"watchdog never attempted a kill: rc={result.returncode} stderr={stderr}")
+            log = attempts_path.read_text(encoding="utf-8").split()
+            self.assertIn("400", log,
+                          f"a child spawned by a retained survivor must be discovered and killed; attempts={log} stderr={stderr}")
+            self.assertGreaterEqual(log.count("300"), 2,
+                                    f"enumeration failure must preserve the tracked leaf; attempts={log} stderr={stderr}")
+            self.assertNotIn("descendants still alive", stderr)
+            self.assertNotIn("verification unavailable", stderr)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_keysafe_grant_nonce_and_target_are_enforced_and_consumed(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-keysafe-grant-"))
+        grant = None
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            fake_keysafe = temp / "fake-keysafe.ps1"
+            marker = temp / "ran.txt"
+            fake_keysafe.write_text(
+                f"Set-Content -Path '{marker}' -Value ran -Encoding ASCII\n"
+                "$index = [Array]::IndexOf($args, '-Command')\n"
+                "if ($index -lt 0 -or $index -ge ($args.Count - 1)) { throw 'missing -Command' }\n"
+                "$env:MUX_HOST_TOKEN = 'test-token'\n"
+                "Invoke-Expression ([string]$args[$index + 1])\n"
+                "if ($null -eq $LASTEXITCODE) { exit 0 }\n"
+                "exit $LASTEXITCODE\n",
+                encoding="utf-8",
+            )
+            start_ft = subprocess.check_output(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command",
+                    f"(Get-Process -Id {os.getpid()}).StartTime.ToFileTimeUtc()",
+                ],
+                text=True,
+            ).strip().splitlines()[-1].strip()
+            grant = Path(tempfile.gettempdir()) / f"muxd-keysafe-grant-test-{os.getpid()}-{time.time_ns()}.txt"
+            grant.write_text(
+                f"{os.getpid()} {start_ft}\n{fake_keysafe.resolve()}\ncorrect-token\n",
+                encoding="ascii",
+            )
+            env = os.environ.copy()
+            env.pop("MUXD_ALLOW_KEYSAFE_OVERRIDE", None)
+            base_args = [
+                str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                "-RuntimeRoot", str(temp), "-Keysafe", str(fake_keysafe), "-TaskChild",
+                "-ParentPid", str(os.getpid()), "-ParentStartFileTime", start_ft,
+                "-KeysafeGrant", str(grant),
+            ]
+            wrong = subprocess.run(
+                base_args + ["-KeysafeGrantToken", "wrong-token"],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+            )
+            self.assertNotEqual(wrong.returncode, 0, "a grant with the wrong nonce must be refused")
+            self.assertIn("Keysafe override is disabled", (wrong.stdout + wrong.stderr).decode(errors="replace"))
+            self.assertTrue(grant.exists(), "a refused grant is not consumed")
+            self.assertFalse(marker.exists(), "the keysafe override must not run on refusal")
+            good = subprocess.run(
+                base_args + ["-KeysafeGrantToken", "correct-token"],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+            )
+            self.assertEqual(good.returncode, 0,
+                             f"matching parent-bound grant should run: {good.stderr.decode(errors='replace')}")
+            self.assertTrue(marker.exists(), "the keysafe override ran after grant validation")
+            self.assertFalse(grant.exists(), "a valid grant is one-time and consumed immediately")
+        finally:
+            if grant is not None:
+                try:
+                    grant.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_positional_keysafe_argument_cannot_bypass_override_gate(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-keysafe-pos-"))
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text("import time\ntime.sleep(1)\n", encoding="utf-8")
+            marker = temp / "positional-ran.txt"
+            fake_keysafe = temp / "fake-keysafe.ps1"
+            fake_keysafe.write_text(
+                f"Set-Content -Path '{marker}' -Value ran -Encoding ASCII\nexit 0\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.pop("MUXD_ALLOW_KEYSAFE_OVERRIDE", None)
+            result = subprocess.run(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                    "-RuntimeRoot", str(temp), str(fake_keysafe),
+                ],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0, "positional binding must be disabled")
+            self.assertFalse(marker.exists(), "a positional path must not become KeysafeOverride")
         finally:
             shutil.rmtree(temp, ignore_errors=True)
 

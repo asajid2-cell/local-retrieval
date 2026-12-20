@@ -867,9 +867,32 @@ def _store_pinned_kill_tree(session, tree):
     lock = getattr(session, "_kill_tree_lock", None)
     if lock is not None:
         with lock:
+            old = getattr(session, "pinned_kill_tree", None)
+            if old is not None and old is not tree:
+                try:
+                    old.close()
+                except Exception:
+                    pass
             session.pinned_kill_tree = tree
     else:
+        old = getattr(session, "pinned_kill_tree", None)
+        if old is not None and old is not tree:
+            try:
+                old.close()
+            except Exception:
+                pass
         session.pinned_kill_tree = tree
+
+async def _await_shielded(future):
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(future)
+            return result, cancelled
+        except asyncio.CancelledError:
+            # A second cancellation must not skip result handling/restoration; keep waiting for the
+            # bounded worker future after recording that cancellation was requested.
+            cancelled = True
 
 def _release_pty_resources(pty, deadline=None):
     """Close pywinpty transport and release the native pseudoconsole handle."""
@@ -3709,6 +3732,10 @@ class Session:
         while True:
             try: data = pty.read(8192)
             except Exception:
+                if pty is self.pty and getattr(self, "_termination_in_progress", False):
+                    # terminate_session_off_loop owns the teardown/retry state; do not race it by
+                    # taking the job, emitting dead, or releasing conhost while it is sweeping.
+                    return
                 if pty is self.pty:
                     self.dead = True
                     writer_stopped = self.stop_input_writer()
@@ -5583,30 +5610,39 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                 return True, "owner confirmed exit; descendants_unverified (no process id was captured)"
             return False, "visible local owner process tree could not be verified: " + capture_error
         sweep_started = False
+        kill_requested = False
+        owner_error = ""
         try:
-            try:
-                s.kill(by_user=by_user)
-            except Exception as e:
-                if retained_tree is not None:
-                    _store_pinned_kill_tree(s, owner_tree)
-                else:
-                    try:
-                        owner_tree.close()
-                    except Exception:
-                        pass
-                owner_tree = None
-                return False, f"owner stop request failed: {e}"
-            deadline = time.monotonic() + max(0.1, timeout)
-            owner_error = ""
-            while not bool(getattr(s, "owner_exit_confirmed", False)):
-                stop_error = str(getattr(s, "owner_stop_error", "") or "")
-                if stop_error:
-                    owner_error = "visible local owner could not stop its process tree: " + stop_error
-                    break
-                if time.monotonic() >= deadline:
-                    owner_error = "visible local owner did not confirm child-process exit"
-                    break
-                await asyncio.sleep(0.05)
+            if retained_tree is not None and bool(getattr(s, "owner_exit_confirmed", False)):
+                kill_requested = True
+            else:
+                try:
+                    s.kill(by_user=by_user)
+                    kill_requested = True
+                except Exception as e:
+                    if retained_tree is not None:
+                        # The owner may have exited after attempt 1 broke its channel. The retained
+                        # pinned tree is the source of truth now, so sweep it instead of wedging on kill.
+                        owner_error = "visible local owner could not stop its process tree: " + str(e) + "; sweeping retained tree"
+                        kill_requested = True
+                    else:
+                        try:
+                            owner_tree.close()
+                        except Exception:
+                            pass
+                        owner_tree = None
+                        return False, f"owner stop request failed: {e}"
+            if not owner_error:
+                deadline = time.monotonic() + max(0.1, timeout)
+                while not bool(getattr(s, "owner_exit_confirmed", False)):
+                    stop_error = str(getattr(s, "owner_stop_error", "") or "")
+                    if stop_error:
+                        owner_error = "visible local owner could not stop its process tree: " + stop_error
+                        break
+                    if time.monotonic() >= deadline:
+                        owner_error = "visible local owner did not confirm child-process exit"
+                        break
+                    await asyncio.sleep(0.05)
             sweep_timeout = max(0.1, min(2.0, float(timeout)))
             sweep_started = True
             sweep_future = asyncio.get_running_loop().run_in_executor(
@@ -5615,12 +5651,7 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                     owner_tree, timeout=sweep_timeout, retain_on_failure=True
                 ),
             )
-            cancelled = False
-            try:
-                tree_ok, tree_detail = await asyncio.shield(sweep_future)
-            except asyncio.CancelledError:
-                cancelled = True
-                tree_ok, tree_detail = await sweep_future
+            (tree_ok, tree_detail), cancelled = await _await_shielded(sweep_future)
             if not tree_ok:
                 _store_pinned_kill_tree(s, owner_tree)
                 if cancelled:
@@ -5638,7 +5669,7 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             return True, "owner exited; process tree verified gone"
         finally:
             if not sweep_started and owner_tree is not None:
-                if retained_tree is not None:
+                if retained_tree is not None or kill_requested:
                     _store_pinned_kill_tree(s, owner_tree)
                 else:
                     try:
@@ -5648,15 +5679,35 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
 
     pty = getattr(s, "pty", None)
     pid = int(getattr(pty, "pid", 0) or 0) if pty is not None else 0
+    retained_tree = _take_pinned_kill_tree(s)
     if pty is None:
         try:
             stale_job = s._take_pty_job()
         except Exception:
             stale_job = getattr(s, "pty_job", None)
             s.pty_job = None
-        if stale_job is not None:
-            try: stale_job.close()
-            except Exception: pass
+        if retained_tree is not None or stale_job is not None:
+            sweep_ok, sweep_detail = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: _sweep_captured_tree(
+                    retained_tree, timeout=timeout, job=stale_job, retain_on_failure=True
+                ),
+            )
+            if not sweep_ok:
+                if retained_tree is not None:
+                    _store_pinned_kill_tree(s, retained_tree)
+                if stale_job is not None and getattr(stale_job, "handle", None) is not None:
+                    lock = getattr(s, "_pty_job_lock", None)
+                    if lock is not None:
+                        with lock:
+                            if getattr(s, "pty_job", None) is None:
+                                s.pty_job = stale_job
+                    elif getattr(s, "pty_job", None) is None:
+                        s.pty_job = stale_job
+                return False, "retained process tree cleanup failed: " + sweep_detail
+            if stale_job is not None:
+                try: stale_job.close()
+                except Exception: pass
         writer_stopped = await asyncio.get_running_loop().run_in_executor(None, s.stop_input_writer)
         if not writer_stopped:
             log(f"[{getattr(s, 'name', '?')}] input writer did not stop after session exit")
@@ -5664,6 +5715,7 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             release_session_claim(s)
         return True, "already stopped"
     s.dead = True
+    s._termination_in_progress = True
     try:
         job = s._take_pty_job()
     except Exception:
@@ -5676,7 +5728,6 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             job = getattr(s, "pty_job", None)
             s.pty_job = None
     containment = str(getattr(s, "pty_containment", "job" if job is not None else "none") or "none")
-    retained_tree = _take_pinned_kill_tree(s)
     child_token = str(getattr(s, "child_start_token", "") or "")
 
     def terminate_and_verify():
@@ -5763,16 +5814,28 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
         None,
         terminate_and_verify,
     )
-    cancelled = False
     try:
-        result = await asyncio.shield(result_future)
-    except asyncio.CancelledError:
-        cancelled = True
-        result = await result_future
+        result, cancelled = await _await_shielded(result_future)
+    except BaseException:
+        s._termination_in_progress = False
+        if s.pty is pty:
+            s.dead = False
+            if retained_tree is not None:
+                _store_pinned_kill_tree(s, retained_tree)
+            if job is not None and getattr(job, "handle", None) is not None:
+                lock = getattr(s, "_pty_job_lock", None)
+                if lock is not None:
+                    with lock:
+                        if getattr(s, "pty_job", None) is None:
+                            s.pty_job = job
+                elif getattr(s, "pty_job", None) is None:
+                    s.pty_job = job
+        raise
     ok, detail, retryable, retained_after = result
     if ok:
         if s.pty is pty:
             s.pty = None
+        s._termination_in_progress = False
         if job is not None:
             try:
                 job.close()
@@ -5799,12 +5862,19 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                 s.pty_job = job
     else:
         if retained_after is not None:
-            _store_pinned_kill_tree(s, retained_after)
+            if s.pty is pty:
+                _store_pinned_kill_tree(s, retained_after)
+            else:
+                try:
+                    retained_after.close()
+                except Exception:
+                    pass
         if job is not None:
             try:
                 job.close()
             except Exception:
                 pass
+    s._termination_in_progress = False
     if cancelled:
         raise asyncio.CancelledError
     return ok, detail

@@ -264,3 +264,36 @@ test('floating overlap keeps a divergent leading body when later turns match his
   assert.ok(assistants.some(m => /alpha/.test(m.text)), 'recorded first body survives');
   assert.ok(assistants.some(m => /bravo/.test(m.text)), 'floating-overlap divergent body is not dropped');
 });
+
+test('floating overlap keeps a longer prefix-compatible leading body', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ q',
+    '⏺ Result',
+    '  alpha',
+    '❯ A',
+    '⏺ B',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /Result[\s\S]*alpha/.test(m.text)) && msgs.some(m => /B/.test(m.text)) ? true : null;
+  }, 'record with alpha, A and B stored');
+  host.sendOutput(SESSION, redraw([
+    '⏺ Result',
+    '  alpha completed',
+    '❯ new question',
+    '❯ A',
+    '⏺ B',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /alpha completed/.test(m.text)) && msgs.some(m => /new question/.test(m.text)) ? true : null;
+  }, 'longer leading body and unseen turn stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const msgs = body.leaves.flatMap(l => l.messages);
+  assert.ok(msgs.some(m => /alpha completed/.test(m.text)), 'longer prefix-compatible body is kept');
+  assert.ok(msgs.some(m => /new question/.test(m.text)), 'unseen turn is preserved');
+});
