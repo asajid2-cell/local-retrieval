@@ -730,6 +730,24 @@ test('duplicate block ending in activity cannot consume a prompt with divergent 
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'Z']);
 });
 
+test('clipped observation preserves reply protection from recorded trailing activity', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'A'), act, msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), act,
+  ];
+  const clippedWithActivity = [
+    act, msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'F'),
+  ];
+  const clippedWithoutActivity = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'F'),
+  ];
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, clippedWithActivity, 1), m => m.text), ['B', 'F']);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, clippedWithoutActivity, 0), m => m.text), ['B', 'F']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

@@ -579,7 +579,14 @@
     var out = [];
     var pos = from;
     var emittedNew = false;
-    var expectReply = !!(prevConv && prevConv.role === 'user');
+    var replyPrev = prevConv;
+    if (!replyPrev && !pendingMsg) {
+      for (var rci = rec.length - 1; rci >= 0; rci--) {
+        var rcr = rec[rci] && rec[rci].role;
+        if (rcr === 'user' || rcr === 'assistant') { replyPrev = rec[rci]; break; }
+      }
+    }
+    var expectReply = !!(replyPrev && replyPrev.role === 'user');
     while (pos < limit) {
       if (expectReply) {
         var rr = src[pos] && src[pos].role;

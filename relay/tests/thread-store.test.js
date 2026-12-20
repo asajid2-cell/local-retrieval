@@ -880,6 +880,29 @@ test('duplicate block ending in activity cannot consume a prompt with divergent 
   assert.deepEqual(Array.from(out, x => x.text), ['A', 'T', 'Z']);
 });
 
+test('clipped observation preserves reply protection from recorded trailing activity', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const rec = [
+    m('user', 'A'), act, m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'), m('activity', 'T'),
+  ];
+  const clippedWithActivity = [
+    act, m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('user', 'F'),
+  ];
+  const clippedWithoutActivity = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('user', 'F'),
+  ];
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, clippedWithActivity, 1), x => x.text), ['B', 'F']);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, clippedWithoutActivity, 0), x => x.text), ['B', 'F']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
