@@ -382,7 +382,6 @@
     var prefixLen = (recorded && recorded.length) || 0;
     var full = recorded;
     var n = prefixLen;
-    leading = filterRepaintTail(recorded, leading, 0, true);
     var m = (leading && leading.length) || 0;
     var out = [];
     if (!m) return recorded.slice();
@@ -485,6 +484,16 @@
       var ai = anchors[x][0], bj = anchors[x][1];
       if (ai >= prefixLen) break;   // overlap anchors are emitted by the caller
       while (ri < ai) out.push(recorded[ri++]);
+      if (x === 0 && li === 0 && bj > 0 && bj <= prefixLen) {
+        var clipSuffix = true;
+        for (var ct = 0; ct < bj; ct++) {
+          var cl = leading[ct], cr = recorded[prefixLen - bj + ct];
+          if (leadMatch[ct] >= 0 || !cl || !cr
+            || messageKey(cl) !== messageKey(cr)
+            || String(cl.text || '') !== String(cr.text || '')) { clipSuffix = false; break; }
+        }
+        if (clipSuffix) li = bj;
+      }
       while (li < bj) {
         if (li >= skipFrom) { li++; continue; }
         if (leadMatch[li] >= 0) { li++; continue; }
@@ -523,8 +532,9 @@
     }
     var pendingMsg = !noPending && rec.length && rec[rec.length - 1] && rec[rec.length - 1].role === 'user'
       ? rec[rec.length - 1] : null;
+    var pendingCovered = !!(pendingMsg && from > 0 && msgEq(src[from - 1], pendingMsg));
     var reserveAt = -1;
-    if (pendingMsg) {
+    if (pendingMsg && !pendingCovered) {
       for (var ri = from; ri < src.length; ri++) {
         if (msgEq(src[ri], pendingMsg)) reserveAt = ri;
       }
