@@ -1563,6 +1563,124 @@ test('suffix shortcut ignores stale text context rows', () => {
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
 });
 
+test('shortened floating overlap matches without duplicating historical conversation', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('activity', 'U'),
+    msg('user', 'C'), msg('assistant', 'E\nmore'),
+  ]);
+  const live = [msg('user', 'A'), msg('user', 'C'), msg('assistant', 'E')];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'U', 'C', 'E\nmore']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'U', 'C', 'E\nmore']);
+});
+
+test('floating reconciliation keeps novel leading activity before matched activity', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('activity', 'U'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('activity', 'T'), msg('activity', 'U'),
+    msg('assistant', 'B'), msg('activity', 'V'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'B', 'V', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'B', 'V', 'C', 'E']);
+});
+
+test('blockAt growing guard fires at each assistant step before a following user prompt', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'E'), msg('user', 'F'), msg('assistant', 'G'),
+  ];
+  s.accumulate(rec);
+  const live = rec.concat([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'E\nmore'), msg('user', 'F'),
+  ]);
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'F', 'G', 'A', 'B', 'C', 'E\nmore', 'F']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'F', 'G', 'A', 'B', 'C', 'E\nmore', 'F']);
+});
+
+test('floating leading activity does not match across unmatched conversational rows', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live1 = [msg('activity', 'T'), msg('user', 'C'), msg('assistant', 'E')];
+  let out = s.accumulate(live1);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'B', 'T', 'C', 'E']);
+  out = s.accumulate(live1);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'B', 'T', 'C', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live2 = [
+    msg('user', 'X'), msg('activity', 'T'), msg('assistant', 'Y'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out2 = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out2, m => m.text),
+    ['A', 'T', 'B', 'X', 'T', 'Y', 'C', 'E']);
+  out2 = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out2, m => m.text),
+    ['A', 'T', 'B', 'X', 'T', 'Y', 'C', 'E']);
+});
+
+test('suffix shortcut preserves durable status and thought rows', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'),
+    msg('status', 'T'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live2 = [
+    msg('assistant', 'B'), msg('user', 'C'),
+    msg('thought', 'T'), msg('assistant', 'E'),
+  ];
+  assert.deepEqual(Array.from(s2.accumulate(live2), m => m.text), ['A', 'B', 'C', 'T', 'E']);
+});
+
+test('floating activity matching is monotonic and preserves order before next match', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('activity', 'U'), msg('activity', 'V'),
+    msg('activity', 'U'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('activity', 'V'), msg('activity', 'T'),
+    msg('activity', 'U'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'U', 'V', 'T', 'U', 'B', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'U', 'V', 'T', 'U', 'B', 'C', 'E']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

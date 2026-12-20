@@ -154,13 +154,17 @@ function createThreadStore(stateDir) {
       for (let i = live.length - k; i >= 1; i--) {
         let ok = true;
         let strong = false;
+        let anyShort = false, anyLong = false;
         for (let x = 0; x < k; x++) {
           const kr = recKeys[rec.length - k + x];
           if (!compatible(rec.length - k + x, i + x)) { ok = false; break; }
-          if (String((live[i + x] && live[i + x].text) || '').length < String((rec[rec.length - k + x] && rec[rec.length - k + x].text) || '').length) { ok = false; break; }
+          const rlen = String((rec[rec.length - k + x] && rec[rec.length - k + x].text) || '').length;
+          const llen = String((live[i + x] && live[i + x].text) || '').length;
+          if (llen < rlen) anyShort = true;
+          if (llen > rlen) anyLong = true;
           if (kr !== transKey) strong = true;
         }
-        if (!ok || !strong || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
+        if (!ok || !strong || (anyShort && anyLong) || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
         let conv = 0;
         for (let cx = 0; cx < k; cx++) {
           const cr = live[i + cx] && live[i + cx].role;
@@ -224,7 +228,7 @@ function createThreadStore(stateDir) {
       for (let i = 0; i < liveStart; i++) {
         const m = liveMain[i];
         if (!m || !String(m.text || '').trim()) continue;
-        if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'activity') continue;
+        if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'activity' && m.role !== 'thought' && m.role !== 'status') continue;
         liveLeading.push(m);
       }
       if (MuxThreads.mergeLeadingTurns) {

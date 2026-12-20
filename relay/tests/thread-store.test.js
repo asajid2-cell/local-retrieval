@@ -1901,6 +1901,97 @@ test('store.observe keeps duplicate suppression and floating activity edge cases
   store.reset('r37g');
 });
 
+test('store.observe matches shortened floating overlap and activity order end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r38a-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  const texts = key => store.list(key).leaves.flatMap(l => l.messages).map(x => x.text);
+
+  fake = [m('user', 'A'), m('assistant', 'B'), m('activity', 'U'), m('user', 'C'), m('assistant', 'E\nmore')];
+  assert.equal(store.observe('r38a', snap, 80), true);
+  fake = [m('user', 'A'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r38a', snap, 80), false);
+  assert.deepEqual(texts('r38a'), ['A', 'B', 'U', 'C', 'E\nmore']);
+  store.reset('r38a');
+
+  fake = [m('user', 'A'), m('activity', 'U'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r38b', snap, 80), true);
+  fake = [
+    m('user', 'A'), m('activity', 'T'), m('activity', 'U'),
+    m('assistant', 'B'), m('activity', 'V'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r38b', snap, 80), true);
+  assert.deepEqual(texts('r38b'), ['A', 'T', 'U', 'B', 'V', 'C', 'E']);
+  assert.equal(store.observe('r38b', snap, 80), false);
+  assert.deepEqual(texts('r38b'), ['A', 'T', 'U', 'B', 'V', 'C', 'E']);
+  store.reset('r38b');
+});
+
+test('store.observe matches blockAt greedy guard and floating activity boundaries end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r38c-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  const texts = key => store.list(key).leaves.flatMap(l => l.messages).map(x => x.text);
+
+  fake = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('assistant', 'E'), m('user', 'F'), m('assistant', 'G'),
+  ];
+  assert.equal(store.observe('r38c', snap, 80), true);
+  fake = fake.concat([
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('assistant', 'E\nmore'), m('user', 'F'),
+  ]);
+  assert.equal(store.observe('r38c', snap, 80), true);
+  assert.deepEqual(texts('r38c'), ['A', 'B', 'C', 'E', 'F', 'G', 'A', 'B', 'C', 'E\nmore', 'F']);
+  assert.equal(store.observe('r38c', snap, 80), false);
+  store.reset('r38c');
+
+  fake = [m('user', 'A'), m('activity', 'T'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r38d', snap, 80), true);
+  fake = [m('activity', 'T'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r38d', snap, 80), true);
+  assert.deepEqual(texts('r38d'), ['A', 'T', 'B', 'T', 'C', 'E']);
+  assert.equal(store.observe('r38d', snap, 80), false);
+  store.reset('r38d');
+
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r38e', snap, 80), true);
+  fake = [m('assistant', 'B'), m('user', 'C'), m('status', 'T'), m('assistant', 'E')];
+  assert.equal(store.observe('r38e', snap, 80), true);
+  assert.deepEqual(texts('r38e'), ['A', 'B', 'C', 'T', 'E']);
+  assert.equal(store.observe('r38e', snap, 80), false);
+  store.reset('r38e');
+
+  fake = [
+    m('user', 'A'), m('activity', 'U'), m('activity', 'V'),
+    m('activity', 'U'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r38f', snap, 80), true);
+  fake = [
+    m('user', 'A'), m('activity', 'V'), m('activity', 'T'),
+    m('activity', 'U'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r38f', snap, 80), true);
+  assert.deepEqual(texts('r38f'), ['A', 'U', 'V', 'T', 'U', 'B', 'C', 'E']);
+  assert.equal(store.observe('r38f', snap, 80), false);
+  store.reset('r38f');
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

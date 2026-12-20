@@ -451,24 +451,50 @@
     for (var z = 0; z < m; z++) leadMatch[z] = -1;
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
     var actUsedRec = {};
+    var actCursor = {};
+    function durableRole(r) { return r === 'activity' || r === 'thought' || r === 'status'; }
     for (var az = 0; az < m; az++) {
       var al = leading[az];
       if (!al || al.role === 'user' || al.role === 'assistant') continue;
+      if (!durableRole(al.role)) continue;
       if (az >= skipFrom) continue;
-      var prevAn = null, nextAn = null;
-      for (var aq = 0; aq < anchors.length; aq++) {
-        if (anchors[aq][1] < az) prevAn = anchors[aq];
-        else if (anchors[aq][1] > az && !nextAn) nextAn = anchors[aq];
+      var prevLeadConv = null, nextLeadConv = null;
+      for (var pl = az - 1; pl >= 0; pl--) {
+        var plr = leading[pl] && leading[pl].role;
+        if (plr === 'user' || plr === 'assistant') { prevLeadConv = pl; break; }
       }
-      var loRec = prevAn ? prevAn[0] + 1 : 0;
-      var hiRec = nextAn ? nextAn[0] : prefixLen;
-      for (var ar = loRec; ar < hiRec; ar++) {
+      for (var nl = az + 1; nl < m; nl++) {
+        var nlr = leading[nl] && leading[nl].role;
+        if (nlr === 'user' || nlr === 'assistant') { nextLeadConv = nl; break; }
+      }
+      if (prevLeadConv !== null && leadMatch[prevLeadConv] < 0) continue;
+      if (nextLeadConv !== null && leadMatch[nextLeadConv] < 0) continue;
+      var hiRec = nextLeadConv !== null ? leadMatch[nextLeadConv] : prefixLen;
+      var loRec = 0;
+      if (prevLeadConv !== null) {
+        loRec = leadMatch[prevLeadConv] + 1;
+      } else {
+        for (var pb = hiRec - 1; pb >= 0; pb--) {
+          var pbr = full[pb] && full[pb].role;
+          if (pbr === 'user' || pbr === 'assistant') { loRec = pb + 1; break; }
+        }
+      }
+      for (var rc0 = loRec; rc0 < hiRec; rc0++) {
+        var rr0 = full[rc0] && full[rc0].role;
+        if (rr0 === 'user' || rr0 === 'assistant') { hiRec = rc0; break; }
+      }
+      var gapKey = (prevLeadConv !== null ? leadMatch[prevLeadConv] : -1)
+        + ':' + (nextLeadConv !== null ? leadMatch[nextLeadConv] : prefixLen)
+        + ':' + loRec;
+      var curAct = actCursor[gapKey] !== undefined ? actCursor[gapKey] : loRec;
+      for (var ar = curAct; ar < hiRec; ar++) {
         var arm = full[ar];
-        if (!arm || arm.role === 'user' || arm.role === 'assistant') continue;
+        if (!arm || !durableRole(arm.role)) continue;
         if (actUsedRec[ar]) continue;
         if (messageKey(arm) === messageKey(al) && String(arm.text || '') === String(al.text || '')) {
           actUsedRec[ar] = true;
           leadMatch[az] = ar;
+          actCursor[gapKey] = ar + 1;
           break;
         }
       }
@@ -520,13 +546,57 @@
       }
       return pos;
     }
+    function emitGap(riStart, riEnd, liStart, liEnd) {
+      var hasMatchedAct = false;
+      for (var mg = liStart; mg < liEnd; mg++) {
+        var mgr = leading[mg] && leading[mg].role;
+        if (mg < skipFrom && mgr !== 'user' && mgr !== 'assistant' && leadMatch[mg] >= 0) {
+          hasMatchedAct = true;
+          break;
+        }
+      }
+      if (!hasMatchedAct) {
+        var rr0 = riStart;
+        while (rr0 < riEnd) out.push(recorded[rr0++]);
+        for (var lr0 = liStart; lr0 < liEnd; lr0++) {
+          if (lr0 >= skipFrom || leadMatch[lr0] >= 0) continue;
+          if (leading[lr0]) out.push(newTurn(leading[lr0]));
+        }
+        return;
+      }
+      var rc = riStart, ln = liStart;
+      for (var lm2 = liStart; lm2 < liEnd; lm2++) {
+        if (lm2 >= skipFrom) continue;
+        var lrow2 = leading[lm2];
+        if (!lrow2) continue;
+        if (lrow2.role === 'user' || lrow2.role === 'assistant') {
+          if (leadMatch[lm2] < 0) out.push(newTurn(lrow2));
+          continue;
+        }
+        if (leadMatch[lm2] >= 0) {
+          var ar2 = leadMatch[lm2];
+          while (rc < ar2) out.push(recorded[rc++]);
+          for (var qn = ln; qn < lm2; qn++) {
+            if (qn >= skipFrom || leadMatch[qn] >= 0) continue;
+            if (leading[qn]) out.push(newTurn(leading[qn]));
+          }
+          if (ar2 >= rc && ar2 < riEnd) { out.push(recorded[ar2]); rc = ar2 + 1; }
+          ln = lm2 + 1;
+        }
+      }
+      while (rc < riEnd) out.push(recorded[rc++]);
+      for (var qn2 = ln; qn2 < liEnd; qn2++) {
+        if (qn2 >= skipFrom || leadMatch[qn2] >= 0) continue;
+        if (leading[qn2]) out.push(newTurn(leading[qn2]));
+      }
+    }
     var ri = 0, li = 0;
     for (var x = 0; x < anchors.length; x++) {
       var ai = anchors[x][0], bj = anchors[x][1];
       if (ai >= prefixLen) break;   // overlap anchors are emitted by the caller
-      while (ri < ai) out.push(recorded[ri++]);
+      var clipSuffix = false;
       if (x === 0 && li === 0 && bj > 0 && bj <= prefixLen) {
-        var clipSuffix = true;
+        clipSuffix = true;
         for (var ct = 0; ct < bj; ct++) {
           var cl = leading[ct], cr = recorded[prefixLen - bj + ct];
           if (leadMatch[ct] >= 0 || !cl || !cr
@@ -534,12 +604,13 @@
             || messageKey(cl) !== messageKey(cr)
             || String(cl.text || '') !== String(cr.text || '')) { clipSuffix = false; break; }
         }
-        if (clipSuffix) li = bj;
       }
-      while (li < bj) {
-        if (li >= skipFrom) { li++; continue; }
-        if (leadMatch[li] >= 0) { li++; continue; }
-        out.push(newTurn(leading[li++]));
+      if (clipSuffix) {
+        while (ri < ai) out.push(recorded[ri++]);
+        li = bj;
+      } else {
+        emitGap(ri, ai, li, bj);
+        ri = ai; li = bj;
       }
       var r = recorded[ri], lm = leading[li];
       updateRecorded(ri, lm);
@@ -646,14 +717,14 @@
               lastRole0 = lr0.role;
               lastLiveIdx0 = liveConvSeq0[lv0].idx;
               ri0++;
-            }
-            if (matched0 >= 2 && anyDiff0 && lastRole0 === 'assistant') {
-              var spanLen0 = lastLiveIdx0 - at + 1;
-              var exactComp0 = false;
-              for (var ex1 = 0; ex1 + spanLen0 <= rec.length; ex1++) {
-                if (eqAt(at, ex1, spanLen0)) { exactComp0 = true; break; }
+              if (matched0 >= 2 && anyDiff0 && lastRole0 === 'assistant') {
+                var spanLen0 = lastLiveIdx0 - at + 1;
+                var exactComp0 = false;
+                for (var ex1 = 0; ex1 + spanLen0 <= rec.length; ex1++) {
+                  if (eqAt(at, ex1, spanLen0)) { exactComp0 = true; break; }
+                }
+                if (!exactComp0) return 0;
               }
-              if (!exactComp0) return 0;
             }
           }
         }
@@ -755,14 +826,14 @@
         var lgEnd = lg < matchP ? tailConvSrc[lg] : matchedEnd;
         for (var lgi = lgStart; lgi < lgEnd; lgi++) {
           var lgr = src[lgi] && src[lgi].role;
-          if (lgr === 'activity') liveGaps[lg].push(src[lgi]);
+          if (lgr === 'activity' || lgr === 'thought' || lgr === 'status') liveGaps[lg].push(src[lgi]);
         }
       }
       var recConvSeen2 = 0;
       for (var rg = 0; rg < rec.length; rg++) {
         var rgr = rec[rg] && rec[rg].role;
         if (rgr === 'user' || rgr === 'assistant') { recConvSeen2++; continue; }
-        if (rgr !== 'activity') continue;
+        if (rgr !== 'activity' && rgr !== 'thought' && rgr !== 'status') continue;
         if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) {
           recActsAll.push(rec[rg]);
           recActGaps.push(recConvSeen2 - recStartConv);
