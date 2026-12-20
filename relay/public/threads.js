@@ -407,7 +407,21 @@
     var same = function (i, j) {
       var rr = full[i] && full[i].role, lr = leading[j] && leading[j].role;
       if ((rr !== 'user' && rr !== 'assistant') || (lr !== 'user' && lr !== 'assistant')) return false;
-      return messageCompatible(full[i], leading[j], recKeys[i], liveKeys[j]);
+      if (!messageCompatible(full[i], leading[j], recKeys[i], liveKeys[j])) return false;
+      if (rr === 'assistant') {
+        var rp = -1, lp = -1;
+        for (var pi = i - 1; pi >= 0; pi--) {
+          var pr = full[pi] && full[pi].role;
+          if (pr === 'user' || pr === 'assistant') { rp = pi; break; }
+        }
+        for (var pj = j - 1; pj >= 0; pj--) {
+          var pl = leading[pj] && leading[pj].role;
+          if (pl === 'user' || pl === 'assistant') { lp = pj; break; }
+        }
+        if (rp >= 0 && lp >= 0 && full[rp].role === 'user' && leading[lp].role === 'user'
+          && !messageCompatible(full[rp], leading[lp], recKeys[rp], liveKeys[lp])) return false;
+      }
+      return true;
     };
     var anchors = [];
     function solve(a0, a1, b0, b1) {
@@ -551,7 +565,15 @@
             var q3r = leading[q3] && leading[q3].role;
             if (q3r === 'user' || q3r === 'assistant') { preConv2 = leading[q3]; break; }
           }
-          if (preConv2 && preConv2.role === 'user') continue;
+          if (preConv2 && preConv2.role === 'user') {
+            var hasDurable2 = false;
+            for (var dq = pos - k2; dq < pos; dq++) {
+              var dqr = leading[dq] && leading[dq].role;
+              if (dqr === 'activity' || dqr === 'thought' || dqr === 'status') { hasDurable2 = true; break; }
+            }
+            if (hasDurable2) break;
+            continue;
+          }
           for (var j2 = 0; j2 + k2 <= recorded.length; j2++) {
             var same2 = true;
             for (var x2 = 0; x2 < k2; x2++) {

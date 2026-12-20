@@ -1853,6 +1853,114 @@ test('floating reply reuse across a prompt boundary is rejected with original id
   assert.notEqual(out[3].id, ids.get('Result\nalpha completed'));
 });
 
+test('clipped historical reply protects identity and growth across a floating match', () => {
+  const s = harness();
+  const initial = s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids = new Map(Array.from(initial, m => [m.text, m.id]));
+  const live = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids.get('Result\nalpha completed'));
+  assert.notEqual(out[3].id, ids.get('Result\nalpha completed'));
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids.get('Result\nalpha completed'));
+  assert.notEqual(out[3].id, ids.get('Result\nalpha completed'));
+
+  const s2 = harness();
+  const initial2 = s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids2 = new Map(Array.from(initial2, m => [m.text, m.id]));
+  const live2 = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids2.get('Result\nalpha'), 'grown historical reply keeps its original id');
+  assert.notEqual(out[3].id, ids2.get('Result\nalpha'));
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids2.get('Result\nalpha'));
+  assert.notEqual(out[3].id, ids2.get('Result\nalpha'));
+});
+
+test('prompt boundary protects historical reply identity on clipped and repeated cases', () => {
+  const s = harness();
+  const initial = s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha v1'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids = new Map(Array.from(initial, m => [m.text, m.id]));
+  const live = [
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha v1', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids.get('Result\nalpha v1'));
+  assert.notEqual(out[3].id, ids.get('Result\nalpha v1'));
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha v1', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids.get('Result\nalpha v1'));
+
+  const s2 = harness();
+  const initial2 = s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids2 = new Map(Array.from(initial2, m => [m.text, m.id]));
+  const live2 = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids2.get('Result\nalpha'));
+  assert.notEqual(out[3].id, ids2.get('Result\nalpha'));
+  out = s2.accumulate(live2);
+  assert.equal(out[1].id, ids2.get('Result\nalpha'));
+  assert.notEqual(out[3].id, ids2.get('Result\nalpha'));
+
+  const s3 = harness();
+  const initial3 = s3.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha v1'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids3 = new Map(Array.from(initial3, m => [m.text, m.id]));
+  const live3 = [
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha v1 done'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s3.accumulate(live3);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha v1 done', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(out[1].id, ids3.get('Result\nalpha v1'));
+  assert.notEqual(out[3].id, ids3.get('Result\nalpha v1'));
+  out = s3.accumulate(live3);
+  assert.equal(out[1].id, ids3.get('Result\nalpha v1'));
+  assert.notEqual(out[3].id, ids3.get('Result\nalpha v1'));
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([

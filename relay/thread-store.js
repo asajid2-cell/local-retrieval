@@ -118,7 +118,7 @@ function createThreadStore(stateDir) {
           || String(rec[ri].text || '') === String(live[li].text || '')
           || String(live[li].text || '').startsWith(String(rec[ri].text || ''))
           || String(rec[ri].text || '').startsWith(String(live[li].text || ''))));
-    const earlierExactReply = (ri, i) => {
+    const earlierHistoricalReply = (ri, i, li) => {
       const rr = rec[ri];
       if (!rr || rr.role !== 'assistant') return false;
       let prevRecIdx = -1;
@@ -128,15 +128,14 @@ function createThreadStore(stateDir) {
       }
       for (let j = 0; j < i; j++) {
         const lj = live[j];
-        if (!lj || lj.role !== 'assistant' || liveKeys[j] !== recKeys[ri]
-          || String(lj.text || '') !== String(rr.text || '')) continue;
+        if (!lj || lj.role !== 'assistant' || liveKeys[j] !== recKeys[ri] || !compatible(ri, j)) continue;
         if (prevRecIdx < 0) return true;
         let prevLiveIdx = -1;
         for (let pj = j - 1; pj >= 0; pj--) {
           const lr2 = live[pj] && live[pj].role;
           if (lr2 === 'user' || lr2 === 'assistant') { prevLiveIdx = pj; break; }
         }
-        if (prevLiveIdx >= 0 && compatible(prevRecIdx, prevLiveIdx)) return true;
+        if (prevLiveIdx < 0 || compatible(prevRecIdx, prevLiveIdx)) return true;
       }
       return false;
     };
@@ -159,6 +158,28 @@ function createThreadStore(stateDir) {
         return true;
       }
       return false;
+    };
+    const precedingMismatch = (ri, li) => {
+      const rr = rec[ri];
+      if (!rr || rr.role !== 'assistant') return false;
+      let prevRecIdx = -1;
+      for (let p = ri - 1; p >= 0; p--) {
+        const pr = rec[p] && rec[p].role;
+        if (pr === 'user' || pr === 'assistant') { prevRecIdx = p; break; }
+      }
+      if (prevRecIdx < 0 || rec[prevRecIdx].role !== 'user') return false;
+      let prevLiveIdx = -1;
+      for (let pj = li - 1; pj >= 0; pj--) {
+        const lr = live[pj] && live[pj].role;
+        if (lr === 'user' || lr === 'assistant') { prevLiveIdx = pj; break; }
+      }
+      if (prevLiveIdx < 0 || live[prevLiveIdx].role !== 'user') return false;
+      if (compatible(prevRecIdx, prevLiveIdx)) return false;
+      for (let pj = 0; pj < prevLiveIdx; pj++) {
+        const lj = live[pj];
+        if (lj && lj.role === 'user' && compatible(prevRecIdx, pj)) return false;
+      }
+      return true;
     };
     let liveNovelPending = false;
     if (novelPendingReply(rec.length, 0, live.length)) liveNovelPending = true;
@@ -193,8 +214,7 @@ function createThreadStore(stateDir) {
         if (ok) {
           for (let x = 0; x < k; x++) {
             const ri = rec.length - k + x;
-            if (String(rec[ri].text || '') !== String(live[i + x].text || '')
-              && earlierExactReply(ri, i)) { earlierConflict = true; break; }
+            if (precedingMismatch(ri, i + x) || earlierHistoricalReply(ri, i, i + x)) { earlierConflict = true; break; }
           }
         }
         if (!ok || earlierConflict || !strong || ambiguous || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
