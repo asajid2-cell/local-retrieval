@@ -766,6 +766,25 @@ test('clipped observation preserves the reply to a recorded pending prompt', () 
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(recNoActivity, live, 0), m => m.text), ['B', 'F']);
 });
 
+test('repeated assistant-ending clipped observation converges', () => {
+  const s = harness();
+  let rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('assistant', 'G'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['B', 'G']);
+  rec = rec.concat(first);
+  const second = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(second, m => m.text), []);
+  const third = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(third, m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

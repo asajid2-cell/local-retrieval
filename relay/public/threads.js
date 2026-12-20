@@ -587,6 +587,7 @@
       }
     }
     var expectReply = !!(replyPrev && replyPrev.role === 'user');
+    var consumedDup = false;
     while (pos < limit) {
       if (expectReply) {
         var rr = src[pos] && src[pos].role;
@@ -605,8 +606,16 @@
           continue;
         }
       }
+      if (consumedDup) {
+        var remLen = limit - pos;
+        var suffixOk = remLen > 0 && remLen <= rec.length;
+        for (var sx = 0; suffixOk && sx < remLen; sx++) {
+          if (!msgEq(src[pos + sx], rec[rec.length - remLen + sx])) suffixOk = false;
+        }
+        if (suffixOk) { pos = limit; break; }
+      }
       var b = blockAt(pos);
-      if (b) { pos += b; continue; }
+      if (b) { pos += b; consumedDup = true; continue; }
       if (!emittedNew) {
         var ce = clippedEnd(pos);
         if (ce > pos) { pos = ce; continue; }
