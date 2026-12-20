@@ -1536,19 +1536,33 @@ function threadsKey(m){
   // this the changed timer broke alignment, the whole screen was appended again, and after the spinner
   // collapsed the real user/assistant pairs remained duplicated.
   const mt=(typeof window!=='undefined' && window.MuxThreads) ? window.MuxThreads : null;
+  if(mt && mt.messageKey) return mt.messageKey(m);
   if(m && m.role==='status' && mt && mt.isTransientStatus && mt.isTransientStatus(m)) return 'status|\u0000transient';
   const t=String(m.text||'');
   const nl=t.indexOf(String.fromCharCode(10));
   return (m.role||'text')+'|'+(nl<0?t:t.slice(0,nl)).trim();
 }
+function threadsMessageCompatible(a, b, keyA, keyB){
+  if(!a || !b) return false;
+  const ka=keyA!==undefined?keyA:threadsKey(a), kb=keyB!==undefined?keyB:threadsKey(b);
+  if(ka!==kb) return false;
+  if(ka==='status|\u0000transient') return true;
+  const at=String(a.text||''), bt=String(b.text||'');
+  if(at===bt) return true;
+  if(!at || !bt) return false;
+  return at.length<bt.length ? bt.startsWith(at) : at.startsWith(bt);
+}
 function threadsAlignOverlap(rec, live, key){
   const maxK=Math.min(rec.length, live.length);
+  const recKeys=rec.map(key), liveKeys=live.map(key);
+  const transKey='status|\u0000transient';
+  const compatible=(ri, li)=>threadsMessageCompatible(rec[ri], live[li], recKeys[ri], liveKeys[li]);
   let prefix=null, floating=null;
   // Prefix-anchored candidate first: the record's suffix continues at the very start of the screen.
   for(let k=maxK; k>0 && !prefix; k--){
     let ok=true;
     for(let x=0;x<k;x++){
-      if(key(rec[rec.length-k+x])!==key(live[x])){ ok=false; break; }
+      if(!compatible(rec.length-k+x, x)){ ok=false; break; }
     }
     if(ok) prefix={ overlap:k, liveStart:0, anchored:true };
   }
@@ -1559,9 +1573,9 @@ function threadsAlignOverlap(rec, live, key){
     for(let i=live.length-k; i>=1; i--){
       let ok=true, strong=false;
       for(let x=0;x<k;x++){
-        const kr=key(rec[rec.length-k+x]), kl=key(live[i+x]);
-        if(kr!==kl){ ok=false; break; }
-        if(kr!=='status|\u0000transient') strong=true;
+        const kr=recKeys[rec.length-k+x];
+        if(!compatible(rec.length-k+x, i+x)){ ok=false; break; }
+        if(kr!==transKey) strong=true;
       }
       if(!ok || !strong) continue;
       if(k===1){
@@ -1682,11 +1696,6 @@ function accumulateThreads(live, accKey){
 // in FRONT of whatever this page already recorded: the alignment merge below then folds the two instead of
 // drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
 const threadHydrated={};
-function threadMessageSame(a,b){
-  if(threadsKey(a)!==threadsKey(b)) return false;
-  const ta=String(a.text||''), tb=String(b.text||'');
-  return ta===tb || ta.startsWith(tb) || tb.startsWith(ta);
-}
 // Merge stored history (earlier) with what this page already recorded (later) as the shortest common
 // supersequence of matching turns. The old longest-suffix/prefix check failed whenever either side had
 // one extra segment (a missing thought block, a leading context row): overlap went to zero and the whole
@@ -1704,10 +1713,11 @@ function mergeThreadSequences(earlier, later){
   const pick=(i,j)=>at[i].length>bt[j].length?a[i]:(bt[j].length>at[i].length?b[j]:(b[j]||a[i]));
   if(n*m>800000){
     const out=a.slice();
-    const seen=new Set(ak);
+    const seen=new Set(a.map((_,i)=>ak[i]+'\0'+at[i]));
     for(let j=0;j<m;j++){
-      if(seen.has(bk[j])) continue;
-      seen.add(bk[j]);
+      const full=bk[j]+'\0'+bt[j];
+      if(seen.has(full)) continue;
+      seen.add(full);
       out.push(b[j]);
     }
     return out;

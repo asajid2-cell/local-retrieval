@@ -511,13 +511,17 @@ public sealed class RemoteApiCommandPollerTests
         StringAssert.Contains(handler, "already live on the PC as", "already-live reuse must be reported to the caller");
         StringAssert.Contains(handler, "started PC-local Gateway mux session", "new Gateway resume must report the PC-local session");
         StringAssert.Contains(handler, "LocalMuxState.Mismatch", "a live name owned by a different chat identity must be refused");
+        StringAssert.Contains(handler, "LocalMuxState.Unavailable", "an unreadable local scan must fail closed on the headless path");
+        StringAssert.Contains(handler, "LocalMuxState.Unverifiable", "a live row without verifiable identity must be refused");
         StringAssert.Contains(handler, "LocalMuxdSessionStateAsync(name, launch.SessionId, launch.Aliases)",
             "the live check must compare the authoritative chat session id/aliases");
         StringAssert.Contains(handler, "gatewayMode && !opened.ok ? \"warn\" : \"info\"",
             "a failed local attach must be logged as a warning, not a successful reuse");
-        StringAssert.Contains(handler, "_muxStartGates.GetOrAdd(name", "per-name starts must serialize");
-        StringAssert.Contains(handler, "gate.WaitAsync()", "the per-name start gate must be awaited");
+        StringAssert.Contains(handler, "TryEnterMuxStartGateAsync(name, MuxStartGateTimeout)", "per-name starts must serialize with a bounded gate");
+        StringAssert.Contains(handler, "gate.WaitAsync(timeout, cancellationToken", "the gate wait must be bounded and cancellable");
         StringAssert.Contains(handler, "StartMuxHeadlessFromIntentLockedAsync", "the serialized implementation must exist");
+        StringAssert.Contains(handler, "local attach failed, run mux \" + name + \" (\" + opened.detail + \")\"",
+            "new-session Gateway attach failure must include the attach detail");
     }
 
     private static string FindRepoRoot()

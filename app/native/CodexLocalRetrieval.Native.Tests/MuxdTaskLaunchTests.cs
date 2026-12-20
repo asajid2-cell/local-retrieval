@@ -248,6 +248,29 @@ public class MuxdTaskLaunchTests
     }
 
     [TestMethod]
+    public void TryGetAdopterAction_RejectsTaskArgsCarryingKeysafeOverride()
+    {
+        const string xml = """
+            <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Actions>
+                <Exec>
+                  <Command>C:\Windows\System32\wscript.exe</Command>
+                  <Arguments>//B //NoLogo "C:\Users\Ahmed\muxd-runtime\ops\launch_muxd.vbs" -Keysafe "C:\temp\fake.ps1"</Arguments>
+                </Exec>
+              </Actions>
+            </Task>
+            """;
+
+        Assert.IsFalse(MuxdTaskLaunch.TryGetAdopterAction(
+            xml,
+            _ => true,
+            path => path.EndsWith(".vbs", StringComparison.OrdinalIgnoreCase)
+                ? "launch_muxd.ps1"
+                : "$child = \"Start-Process -Wait -FilePath 'C:\\Python311\\pythonw.exe' -ArgumentList 'C:\\Users\\Ahmed\\muxd-runtime\\muxd.py'\"",
+            out _), "task arguments must never carry a keysafe override");
+    }
+
+    [TestMethod]
     public void TryGetAdopterAction_RejectsWrapperThatPointsOutsideRuntimeRoot()
     {
         const string xml = """

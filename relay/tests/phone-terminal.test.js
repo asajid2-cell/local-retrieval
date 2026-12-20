@@ -181,7 +181,7 @@ test('a reconnect that lost an owned grid retakes once, while an explicit releas
   assert.match(block, /prevOwner==='mine' && sizeGridOwner==='local' && !sizePinned/, 'only after ownership fell back to local');
   assert.match(block, /!gridUserReleasedSessions\.has\(current\)/, 'an explicit release is never undone');
   assert.match(block, /current!==restoreTarget/, 'a session switch cancels the pending restore');
-  assert.match(block, /visibilityState!=='visible'|visibilityState!=='visible'/, 'a hidden tab does not retake the grid');
+  assert.match(block, /visibilityState!=='visible'/, 'a hidden tab does not retake the grid');
   assert.match(block, /setTimeout\(\(\)=>\{[\s\S]{0,500}takeGrid\(\);/, 'and it retakes the grid once');
   assert.match(fnSrc('releaseGrid'), /gridUserReleasedSessions\.add\(current\)/,
     'releasing records the user intent so reconnect restore stays out of the way');
@@ -199,5 +199,5 @@ test('the grid-ack wait outlasts a slow first take but stays bounded', () => {
   assert.ok(ms >= 12000 && ms <= 30000, `default ack budget should tolerate a slow first take, got ${ms}`);
   const take = fnSrc('takeGrid');
   const c = /\}, (\d+)\);/.exec(take);
-  assert.ok(c && Number(c[1]) > ms, `the client take spinner must wait longer than the relay (${c && c[1]} vs ${ms})`);
+  assert.ok(c && Number(c[1]) > ms * 2, `the client take spinner must outlast at least two relay ack windows (${c && c[1]} vs ${ms})`);
 });

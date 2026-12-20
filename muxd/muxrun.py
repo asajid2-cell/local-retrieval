@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from ctypes import wintypes
 
@@ -196,6 +197,7 @@ class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
 
 class ChildJob:
     def __init__(self):
+        self._lock = threading.Lock()
         self.handle = None
         if os.name != "nt":
             return
@@ -211,6 +213,12 @@ class ChildJob:
         k.SetInformationJobObject.restype = wintypes.BOOL
         k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k.AssignProcessToJobObject.restype = wintypes.BOOL
+        k.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        k.QueryInformationJobObject.restype = wintypes.BOOL
+        k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k.TerminateJobObject.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
         k.CloseHandle.restype = wintypes.BOOL
         handle = k.CreateJobObjectW(None, None)
@@ -235,38 +243,48 @@ class ChildJob:
         self.handle = handle
 
     def assign(self, child):
-        if self.handle is None:
-            return
-        if not ctypes.windll.kernel32.AssignProcessToJobObject(self.handle, wintypes.HANDLE(child._handle)):
-            raise ctypes.WinError()
+        if os.name != "nt":
+            raise RuntimeError("session job requires Windows")
+        with self._lock:
+            if self.handle is None:
+                raise RuntimeError("session job handle is closed")
+            if not ctypes.windll.kernel32.AssignProcessToJobObject(
+                self.handle, wintypes.HANDLE(child._handle)
+            ):
+                raise ctypes.WinError()
 
     def active_processes(self):
-        if self.handle is None or os.name != "nt":
-            return 0
-        k = ctypes.windll.kernel32
-        k.QueryInformationJobObject.argtypes = [
-            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.c_void_p,
-        ]
-        k.QueryInformationJobObject.restype = wintypes.BOOL
-        info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
-        if not k.QueryInformationJobObject(
-            self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None
-        ):
-            raise ctypes.WinError()
-        return int(info.ActiveProcesses)
+        if os.name != "nt":
+            raise RuntimeError("session job requires Windows")
+        with self._lock:
+            if self.handle is None:
+                raise RuntimeError("session job handle is closed")
+            info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            if not ctypes.windll.kernel32.QueryInformationJobObject(
+                self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None
+            ):
+                raise ctypes.WinError()
+            return int(info.ActiveProcesses)
 
     def terminate(self, exit_code=1):
-        if self.handle is None or os.name != "nt":
+        if os.name != "nt":
+            raise RuntimeError("session job requires Windows")
+        with self._lock:
+            if self.handle is None:
+                raise RuntimeError("session job handle is closed")
+            if not ctypes.windll.kernel32.TerminateJobObject(self.handle, int(exit_code)):
+                raise ctypes.WinError()
             return True
-        k = ctypes.windll.kernel32
-        k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k.TerminateJobObject.restype = wintypes.BOOL
-        return bool(k.TerminateJobObject(self.handle, int(exit_code)))
 
     def close(self):
-        if self.handle is not None:
-            ctypes.windll.kernel32.CloseHandle(self.handle)
+        if os.name != "nt":
+            return
+        with self._lock:
+            handle = self.handle
+            if handle is None:
+                return
             self.handle = None
+            ctypes.windll.kernel32.CloseHandle(handle)
 
 
 class AttachedChild:

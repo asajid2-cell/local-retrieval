@@ -22,11 +22,11 @@ function screen(replyExtra = '') {
     '⏺ Paired and drove the set.',
     '',
     '  What the set did:',
-    ...(replyExtra ? ['  ' + replyExtra] : []),
     '',
     '  Two fixes, gated and deployed:',
+    ...(replyExtra ? ['  ' + replyExtra] : []),
     '',
-    '✻ Cooked for 46m 39s',
+    '✻ Cooking… (46m 39s)',
     '❯ ',
   ];
   return '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
@@ -96,7 +96,7 @@ test('a repaint with leading context and changing timer status does not duplicat
       '  unrelated earlier row',
       '⏺ Paired and drove the set.',
       '',
-      `✻ Cooked for 46m ${40 + i}s`,
+      `✻ Cooking… (46m ${40 + i}s)`,
       '❯ ',
     ];
     host.sendOutput(SESSION, '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n');
@@ -172,7 +172,63 @@ test('the phone shows stored history its own buffer no longer has', async t => {
     const el = document.getElementById('threads');
     if (!el) return null;
     const hit = Array.from(el.querySelectorAll('.th-msg')).find(n => n.textContent.includes('happened while nobody watched'));
-    return hit ? hit.textContent.trim().slice(0, 80) : null;
+    return hit ? hit.textContent.trim() : null;
   }), 'stored turn rendered in Threads');
   assert.match(label, /happened while nobody wat/);
+});
+
+test('a disappeared transient status is persisted as a change', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-transient-'));
+  const { h, host } = await boot(t, stateDir);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ hi',
+    '⏺ answer',
+    '✻ Thinking… (1s)',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages)
+    .some(m => m.role === 'status' && /Thinking/.test(m.text)) ? true : null, 'running status stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ hi',
+    '⏺ answer',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /answer/.test(m.text)) && !msgs.some(m => m.role === 'status') ? true : null;
+  }, 'transient removed in memory');
+  await new Promise(r => setTimeout(r, 2300));
+  const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'threads', `${SESSION}.json`), 'utf8'));
+  const msgs = Object.values(saved.leaves || {}).flatMap(l => l.msgs || []);
+  assert.ok(msgs.some(m => /answer/.test(m.text)), 'the substantive turn was persisted');
+  assert.equal(msgs.filter(m => m.role === 'status').length, 0,
+    'transient disappearance alone must mark the leaf dirty and reach disk');
+});
+
+test('changed multiline turns with the same first line do not overwrite stored history', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ q',
+    '⏺ Result',
+    '  alpha',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages)
+    .some(m => /Result[\s\S]*alpha/.test(m.text)) ? true : null, 'first body stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ q',
+    '⏺ Result',
+    '  bravo',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages).filter(m => m.role === 'assistant');
+    return msgs.some(m => /alpha/.test(m.text)) && msgs.some(m => /bravo/.test(m.text)) ? true : null;
+  }, 'divergent body preserved beside the first');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const assistants = body.leaves.flatMap(l => l.messages).filter(m => m.role === 'assistant');
+  assert.ok(assistants.some(m => /alpha/.test(m.text)), 'the first body is not overwritten');
+  assert.ok(assistants.some(m => /bravo/.test(m.text)), 'the changed body is preserved as a new turn');
 });

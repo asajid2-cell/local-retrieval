@@ -2377,12 +2377,16 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
         ), mock.patch.object(
-            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+            muxd, "_sweep_captured_tree", side_effect=[
+                (False, "descendant still alive"),
+                (True, "process tree exited"),
+            ]
         ):
             ok, detail = await muxd.terminate_session_off_loop(owner, timeout=0.1)
 
             self.assertFalse(ok)
             self.assertIn("did not confirm child-process exit", detail)
+            self.assertIn("process tree cleanup failed", detail)
             self.assertFalse(owner.dead)
             self.assertFalse(owner._launch_claim.released)
 
@@ -2416,7 +2420,7 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             muxd, "_capture_process_tree", return_value=(mock.MagicMock(), "")
         ), mock.patch.object(
-            muxd, "_sweep_captured_tree", return_value=(True, "process tree exited")
+            muxd, "_sweep_captured_tree", return_value=(False, "descendant still alive")
         ):
             ok, detail = asyncio.run(
                 muxd.terminate_session_off_loop(Owner(), timeout=1)
@@ -2424,6 +2428,7 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(ok)
         self.assertIn("descendant 4343 remained alive", detail)
+        self.assertIn("process tree cleanup failed", detail)
 
     async def test_detached_adopted_stop_removes_only_the_mirror_record(self):
         class Claim:
@@ -2939,6 +2944,138 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
         self.assertIn("still active", detail)
 
+    def test_capture_rejects_a_recycled_pid_with_a_different_creation_token(self):
+        import muxrun
+
+        closed = []
+
+        class FakeAttached:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def poll(self):
+                return None
+
+            def creation_time(self):
+                return 0x1234
+
+            def close(self):
+                closed.append(self.pid)
+
+        with mock.patch.object(muxd, "_pid_alive", return_value=True), \
+             mock.patch.object(muxrun, "AttachedChild", FakeAttached), \
+             mock.patch.object(muxrun, "pin_verified_descendants", return_value=[]):
+            child, error = muxd._capture_process_tree(4242, "0000000000009999")
+        self.assertIsNone(child)
+        self.assertIn("IDENTITY_MISMATCH", error)
+        self.assertEqual([4242], closed)
+
+        with mock.patch.object(muxd, "_pid_alive", return_value=True), \
+             mock.patch.object(muxrun, "AttachedChild", FakeAttached), \
+             mock.patch.object(muxrun, "pin_verified_descendants", return_value=[]):
+            child, error = muxd._capture_process_tree(4242, f"{0x1234:016x}")
+        self.assertIsNotNone(child, error)
+        self.assertEqual("", error)
+
+    def test_child_job_closed_handle_is_an_error_not_verified_empty(self):
+        import muxrun
+        if os.name != "nt":
+            self.skipTest("ChildJob is Windows-only")
+        job = muxrun.ChildJob()
+        job.close()
+        job.close()
+        with self.assertRaises(RuntimeError):
+            job.active_processes()
+        with self.assertRaises(RuntimeError):
+            job.terminate()
+
+    async def test_pty_root_gone_with_job_still_sweeps_the_job_and_succeeds(self):
+        class FakeJob:
+            def __init__(self):
+                self.terminated = False
+                self.closed = False
+
+            def terminate(self):
+                self.terminated = True
+                return True
+
+            def active_processes(self):
+                return 0
+
+            def close(self):
+                self.closed = True
+
+        class Pty:
+            pid = 4242
+            def __init__(self):
+                self.terminated = False
+
+            def terminate(self, force=True):
+                self.terminated = force
+
+        pty = Pty()
+        job = FakeJob()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "root-gone-job"
+        sess.pty = pty
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        sess.pty_job = job
+        sess.pty_containment = "job"
+        sess.stop_input_writer = lambda: True
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(None, "ROOT_GONE: root 4242 already exited")
+        ), mock.patch.object(muxd, "_release_pty_resources"), mock.patch.object(
+            muxd, "_release_pty_conhosts", return_value=True
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(sess, timeout=2)
+        self.assertTrue(ok, detail)
+        self.assertTrue(pty.terminated)
+        self.assertTrue(job.terminated)
+        self.assertTrue(job.closed)
+        self.assertIsNone(sess.pty)
+        self.assertTrue(sess.dead)
+
+    def test_pty_containment_failure_is_recorded_not_silently_claimed(self):
+        import threading
+        import muxrun
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "containment-fail"
+        sess.child_pid = 4242
+        sess.pty_job = None
+        sess._pty_job_lock = threading.Lock()
+        sess.pty_containment = "stale"
+        with mock.patch.object(muxrun, "ChildJob", side_effect=RuntimeError("access denied")):
+            sess._contain_pty_in_job()
+        self.assertEqual("none", sess.pty_containment)
+        self.assertIsNone(sess.pty_job)
+
+    async def test_owner_kill_exception_does_not_sweep_or_destroy_the_session(self):
+        class Owner:
+            name = "owner-kill-raises"
+            owner = True
+            owner_exit_confirmed = False
+            dead = False
+            child_pid = 4242
+
+            def kill(self, by_user=True):
+                raise RuntimeError("owner channel broken")
+
+        owner = Owner()
+        tree = mock.MagicMock()
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(tree, "")
+        ), mock.patch.object(muxd, "_sweep_captured_tree") as sweep:
+            ok, detail = await muxd.terminate_session_off_loop(owner, timeout=1)
+        self.assertFalse(ok)
+        self.assertIn("owner stop request failed", detail)
+        sweep.assert_not_called()
+        tree.close.assert_called_once()
+        self.assertFalse(owner.dead)
+
     async def test_pty_kill_refuses_to_terminate_when_tree_capture_fails(self):
         class Pty:
             pid = 4242
@@ -2956,7 +3093,7 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
         sess._launch_claim = None
         sess.claim_paths = []
         with mock.patch.object(
-            muxd, "_capture_process_tree", return_value=(None, "root 4242 already exited")
+            muxd, "_capture_process_tree", return_value=(None, "CAPTURE_FAILED: boom")
         ):
             ok, detail = await muxd.terminate_session_off_loop(sess, timeout=2)
         self.assertFalse(ok)
@@ -2977,12 +3114,40 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
 
         owner = Owner()
         with mock.patch.object(
-            muxd, "_capture_process_tree", return_value=(None, "root 4242 already exited")
+            muxd, "_capture_process_tree", return_value=(None, "PIN_FAILED: could not pin descendants")
         ):
             ok, detail = await muxd.terminate_session_off_loop(owner, timeout=1)
         self.assertFalse(ok)
         self.assertIn("could not be verified", detail)
         self.assertFalse(owner.dead)
+
+    async def test_owner_root_gone_finishes_teardown_with_unverified_warning(self):
+        class Claim:
+            released = False
+            def release(self): self.released = True
+
+        class Owner:
+            name = "root-gone-owner"
+            owner = True
+            owner_exit_confirmed = False
+            dead = False
+            child_pid = 4242
+            claim_paths = ["owner.claim.json"]
+
+            def kill(self, by_user=True):
+                raise AssertionError("a gone root must not be asked to kill")
+
+        owner = Owner()
+        claim = Claim()
+        owner._launch_claim = claim
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(None, "ROOT_GONE: root 4242 already exited")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(owner, timeout=1)
+        self.assertTrue(ok)
+        self.assertIn("descendants_unverified", detail)
+        self.assertTrue(owner.dead)
+        self.assertTrue(claim.released)
 
 
 if __name__ == "__main__":

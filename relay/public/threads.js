@@ -328,12 +328,21 @@
     var t = String(m.text || '');
     return SPINNER.test(t) || /\((?:esc|ctrl\+c)\s+to\s+interrupt/i.test(t);
   }
-  // A completed run summary ("✻ Cooked for 46m") has no live seconds ticking. A running timer that
-  // happens to share the verb carries seconds ("✻ Cooked for 46m 39s") and still collapses.
-  var COMPLETED_TIMER_STATUS = /^\s*[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+(?:Cooked|Brewed|Baked|Worked|Ran|Finished|Completed|Slept|Waited)\s+for\s+\d+(?:\.\d+)?\s*(?:m|min|mins?|h|hr|hrs?)\s*(?:$|\()/i;
+  // A completed run summary has the shape "<status glyph> <past-tense verb> for <duration>" with no
+  // live ellipsis/interrupt hint. Any unit (including seconds and compound "1m 12s") and any verb count;
+  // a ticking timer text such as "46m 4Xs" or one with an ellipsis stays transient.
+  var DURATION_RE = '\\d+(?:\\.\\d+)?\\s*(?:ms|s|secs?|m|mins?|h|hrs?|d)';
+  var COMPLETED_TIMER_STATUS = new RegExp(
+    '^\\s*[\\u2722\\u2727\\u2733\\u2735\\u2736\\u273a\\u273b\\u273c\\u273d\\u2217\\u2800-\\u28ff\\u25dc-\\u25df\\u25f4-\\u25f7\\u25d0-\\u25d3]\\s+' +
+    '(?:[A-Za-z]+ed|Ran|Slept|Built|Wrote|Read|Made|Went|Did|Ate|Met|Hit|Cut|Set|Put)\\s+for\\s+' +
+    DURATION_RE + '(?:\\s+' + DURATION_RE + ')*(?:\\s*(?:\\([^)]*\\)|\\u00b7.*))?\\s*$',
+    'i'
+  );
   function isCompletedTimerStatus(m) {
     if (!m || m.role !== 'status') return false;
-    return COMPLETED_TIMER_STATUS.test(String(m.text || ''));
+    var t = String(m.text || '');
+    if (/\u2026|\.\.\.|(?:esc|ctrl\+c)\s+to\s+interrupt/i.test(t)) return false;
+    return COMPLETED_TIMER_STATUS.test(t);
   }
   function isTimerStatus(m) {
     if (!m || m.role !== 'status' || isCompletedTimerStatus(m)) return false;
@@ -341,6 +350,29 @@
   }
   function isTransientStatus(m) {
     return isTransientSpinner(m) || isTimerStatus(m);
+  }
+
+  function messageKey(m) {
+    if (m && m.role === 'status' && isTransientStatus(m)) return 'status|\u0000transient';
+    var t = String((m && m.text) || '');
+    var nl = t.indexOf('\n');
+    return ((m && m.role) || 'text') + '|' + (nl < 0 ? t : t.slice(0, nl)).trim();
+  }
+
+  function bodyCompatible(aText, bText) {
+    var a = String(aText || ''), b = String(bText || '');
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.length < b.length ? b.startsWith(a) : a.startsWith(b);
+  }
+
+  function messageCompatible(a, b, keyA, keyB) {
+    if (!a || !b) return false;
+    var ka = keyA !== undefined ? keyA : messageKey(a);
+    var kb = keyB !== undefined ? keyB : messageKey(b);
+    if (ka !== kb) return false;
+    if (ka === 'status|\u0000transient') return true;
+    return bodyCompatible(a.text, b.text);
   }
 
   // Collapse transient spinner frames in an accumulated list so live animation ticks update one
@@ -776,6 +808,8 @@
     inspectScreen: inspectScreen,
     collapseTransient: collapseTransient,
     isTransientStatus: isTransientStatus,
+    messageKey: messageKey,
+    messageCompatible: messageCompatible,
     classify: classify,
     bufferKind: bufferKind,
     blockKind: blockKind,

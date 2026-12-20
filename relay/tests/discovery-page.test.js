@@ -572,6 +572,44 @@ test('a done Gateway resume stays PC-local and does not open a web console tab',
   assert.match(article.querySelector('.rowstatus').textContent, /PC as gateway-chat-g/);
 });
 
+test('a Gateway attach failure detail is surfaced as a warning, not a plain success', async () => {
+  const doc = fakeDocument();
+  const location = { href: '' };
+  const gatewayRow = {
+    id: 'chat-gateway-fail', title: 'Gateway chat', tool: 'claude',
+    workspaceLabel: 'mux-local-retrieval', updatedAt: '2026-08-02T10:00:00Z',
+    tags: [], phrases: [], userMsgCount: 4, pinned: false, resumable: true,
+    muxName: 'gateway-chat-g',
+  };
+  const sandbox = loadClient({
+    MuxResumePicker: {
+      createPicker: () => ({
+        state: {},
+        resume: async (chat, mode) => ({
+          state: 'done', muxName: chat.muxName, launchMode: mode,
+          detail: 'already live on the PC as gateway-chat-g; local attach failed, so open it with mux gateway-chat-g (trusted local mux launcher was not found)',
+        }),
+      }),
+    },
+    open: () => ({}),
+    location,
+  });
+  const mounted = sandbox.MuxChats.install({
+    document: doc,
+    fetch: async url => ({ ok: true, json: async () => String(url).includes('/facets') ? FACETS : { ...PAGE, rows: [gatewayRow], total: 1 } }),
+  });
+  await mounted.controller.load(true);
+  const article = doc.nodes.get('#chatlist').children[0];
+  const gateway = article.children.find(node => node.className === 'resume' && node.textContent === 'Resume as Gateway');
+  assert.ok(gateway);
+  await gateway.onclick();
+  const status = article.querySelector('.rowstatus');
+  assert.match(status.textContent, /local terminal did not open/);
+  assert.match(status.textContent, /trusted local mux launcher was not found/);
+  assert.match(status.className, /\bwarn\b/);
+  assert.equal(location.href, '', 'Gateway resume must stay PC-local even on attach failure');
+});
+
 test('page markup exposes every primary control and loads scripts in dependency order', () => {
   const html = fs.readFileSync(path.join(PUBLIC, 'chats.html'), 'utf8');
   for (const id of [

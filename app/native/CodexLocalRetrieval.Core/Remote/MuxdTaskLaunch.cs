@@ -51,6 +51,12 @@ public static class MuxdTaskLaunch
     {
         action = null;
         if (!TryReadExec(taskXml, out var command, out var arguments)) return false;
+        if (CommandLineTokens(arguments).Any(token =>
+                string.Equals(token, "-Keysafe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "-KeysafeOverride", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "-KeysafeAuthorized", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-Keysafe:", StringComparison.OrdinalIgnoreCase)))
+            return false;
 
         var image = Path.GetFileName(command);
         if (string.Equals(image, "python.exe", StringComparison.OrdinalIgnoreCase)
@@ -106,7 +112,7 @@ public static class MuxdTaskLaunch
             // profile branch; parse the production branch rather than requiring an expanded copy.
             var variableMatch = Regex.Match(
                 ps1Text,
-                @"\$python\s*=\s*if\s*\([^\)]*\)\s*\{\s*['""](?<path>[^'""]*pythonw\.exe)['""]",
+                @"\$python\s*=\s*if\s*\([^\r\n]*\)\s*\{\s*['""](?<path>[^'""]*pythonw\.exe)['""]",
                 RegexOptions.IgnoreCase);
             if (!variableMatch.Success) return false;
             pythonw = variableMatch.Groups["path"].Value;

@@ -4038,8 +4038,21 @@ wssHost.on('connection', (ws, req) => {
       // later request for that session was mistaken for one still in flight.
       for (const [n, v] of incoming) {
         const st = sessions.get(n);
-        const req = st && st.gridReq;
-        if (!req) continue;
+        if (!st) continue;
+        const req = st.gridReq;
+        if (!req) {
+          if (st.gridFail && st.gridFailEpoch) {
+            const committedAfterFailure = (v.gridEpoch | 0) >= (st.gridFailEpoch | 0)
+              && (st.gridFailOwner === 'local' ? v.gridOwner !== 'pin' : v.gridOwner === 'pin');
+            if (committedAfterFailure) {
+              st.gridFail = null;
+              st.gridFailEpoch = 0;
+              st.gridFailOwner = '';
+              resized.push(n);
+            }
+          }
+          continue;
+        }
         const committed = (v.gridEpoch | 0) === (req.epoch | 0)
           && (req.owner === 'local' ? v.gridOwner !== 'pin' : v.gridOwner === 'pin');
         if (committed) {
@@ -4047,6 +4060,8 @@ wssHost.on('connection', (ws, req) => {
           // take timed out at 6 s just before muxd acked, leaving a yellow "not taken" toast over a grid
           // that HAD been taken; no later frame cleared it.
           st.gridFail = null;
+          st.gridFailEpoch = 0;
+          st.gridFailOwner = '';
           if (MUX_INSTRUMENT && req.instrSentAt) {
             const committedAt = performance.now();
             instr({ path: 'grid', epoch: req.epoch, relayRequestMs: req.instrSentAt,
@@ -4161,6 +4176,8 @@ wssHost.on('connection', (ws, req) => {
           candidate.delete(n);
           commitBestEffortPinCleanup(candidate, 'grid request refused');
           st.gridFail = { text: 'The PC refused the grid - it was not taken', at: Date.now() };
+          st.gridFailEpoch = req.epoch | 0;
+          st.gridFailOwner = String(req.owner || '');
         }
         recompute(n);
       }
@@ -5379,19 +5396,21 @@ function armGridAckTimeout(name, st, sent) {
   const timer = setTimeout(() => {
     if (st.gridReq !== sent) return;
     st.gridReq = null;
-    if (sent.owner !== 'local') failGridTake(name, st, 'The PC did not confirm the grid - it was not taken');
+    if (sent.owner !== 'local') failGridTake(name, st, 'The PC did not confirm the grid - it was not taken', true, sent);
     else recompute(name);
   }, GRID_ACK_MS);
   if (timer.unref) timer.unref();
 }
 // A take that cannot complete: drop the pin the tee never applied and tell every viewer why.
-function failGridTake(name, st, text, dropPin = true) {
+function failGridTake(name, st, text, dropPin = true, req = null) {
   if (dropPin) {
     const candidate = new Map(pins);
     candidate.delete(name);
     commitBestEffortPinCleanup(candidate, 'grid request unacked');
   }
   st.gridFail = { text, at: Date.now() };
+  st.gridFailEpoch = req && Number.isSafeInteger(req.epoch | 0) ? (req.epoch | 0) : 0;
+  st.gridFailOwner = req && req.owner ? String(req.owner) : '';
   recompute(name);
 }
 function pinToDevice(name, client, on) {

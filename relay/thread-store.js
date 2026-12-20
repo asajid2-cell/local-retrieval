@@ -32,6 +32,7 @@ function safeName(name) {
 // Transient activity rows (spinner/clock ticks) normalise to one slot so changing text does not break
 // alignment and duplicate the whole screen on the next observation.
 function msgKey(m) {
+  if (MuxThreads.messageKey) return MuxThreads.messageKey(m);
   if (m && m.role === 'status' && MuxThreads.isTransientStatus && MuxThreads.isTransientStatus(m))
     return 'status|\u0000transient';
   const t = String((m && m.text) || '');
@@ -107,11 +108,21 @@ function createThreadStore(stateDir) {
   // repaint that shows extra context above the tail instead of failing the overlap and duplicating turns.
   function alignOverlap(rec, live) {
     const maxK = Math.min(rec.length, live.length);
+    const recKeys = rec.map(msgKey);
+    const liveKeys = live.map(msgKey);
+    const transKey = 'status|\u0000transient';
+    const compatible = (ri, li) => MuxThreads.messageCompatible
+      ? MuxThreads.messageCompatible(rec[ri], live[li], recKeys[ri], liveKeys[li])
+      : (recKeys[ri] === liveKeys[li]
+        && (recKeys[ri] === transKey
+          || String(rec[ri].text || '') === String(live[li].text || '')
+          || String(live[li].text || '').startsWith(String(rec[ri].text || ''))
+          || String(rec[ri].text || '').startsWith(String(live[li].text || ''))));
     let prefix = null, floating = null;
     for (let k = maxK; k > 0 && !prefix; k--) {
       let ok = true;
       for (let x = 0; x < k; x++) {
-        if (msgKey(rec[rec.length - k + x]) !== msgKey(live[x])) { ok = false; break; }
+        if (!compatible(rec.length - k + x, x)) { ok = false; break; }
       }
       if (ok) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
@@ -122,10 +133,9 @@ function createThreadStore(stateDir) {
         let ok = true;
         let strong = false;
         for (let x = 0; x < k; x++) {
-          const kr = msgKey(rec[rec.length - k + x]);
-          const kl = msgKey(live[i + x]);
-          if (kr !== kl) { ok = false; break; }
-          if (kr !== 'status|\u0000transient') strong = true;
+          const kr = recKeys[rec.length - k + x];
+          if (!compatible(rec.length - k + x, i + x)) { ok = false; break; }
+          if (kr !== transKey) strong = true;
         }
         if (!ok || !strong) continue;
         if (k === 1) {
@@ -232,6 +242,10 @@ function createThreadStore(stateDir) {
         leaf.msgs = collapsed;
         changed = true;
       }
+    }
+    if (!changed && (leaf.msgs.length !== original.length
+      || leaf.msgs.some((m, i) => m !== original[i]))) {
+      changed = true;
     }
     return changed;
   }

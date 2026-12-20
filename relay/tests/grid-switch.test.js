@@ -194,14 +194,23 @@ test('repeated empty ring replies do not postpone the defined banner forever', a
   host.ws.send(JSON.stringify({ t: 'resync', s: name }));
   await waitFor(() => sbRequests(host, name).length === 2, 'the take asks');
   let sent = 0;
-  for (let i = 0; i < 5; i++) {
-    try { replyResync(host, name, ''); sent++; } catch {}
-    await sleep(200);
+  let stopSending = false;
+  const sender = (async () => {
+    while (!stopSending) {
+      try { replyResync(host, name, ''); sent++; } catch {}
+      await sleep(120);
+    }
+  })();
+  try {
+    await waitFor(() => got.text().includes(BANNER), 'repeated empties must still reach the banner', 2200);
+  } finally {
+    stopSending = true;
+    await sender;
   }
-  await waitFor(() => got.text().includes(BANNER), 'repeated empties must still reach the banner', 3000);
   const elapsed = Date.now() - started;
   assert.ok(sent >= 2, 'the test sent repeated empty replies');
-  assert.ok(elapsed < 2900, `the grace deadline is absolute, got banner at ${elapsed}ms`);
+  assert.ok(elapsed < 1700, `the grace deadline is absolute even while replies keep arriving, got banner at ${elapsed}ms`);
+  assert.ok(sent >= 5, 'replies kept arriving past the original grace deadline');
 });
 
 test('an empty ring that is never refilled still ends on the banner', async t => {

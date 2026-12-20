@@ -126,8 +126,27 @@ test('HAR-48 an acked retry commits normally and raises no gridFail', async t =>
   assert.equal(got.last().gridOwner, 'mine', 'the late timer did not undo the commit');
 });
 
-test('HAR-48 a take with the PC link down says so and keeps the pin for the re-pin', async t => {
-  const { h, host } = await boot(t, [tabOf()]);
+test('HAR-48 a late commit after a refusal clears the stale gridFail', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '5000' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30);
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'first request');
+  ack(host, resizes(host)[0].epoch, false, { reason: 'stale epoch', gridEpoch: 40 });
+  await waitFor(() => resizes(host).length === 2, 'retry');
+  const retryEpoch = resizes(host)[1].epoch;
+  ack(host, retryEpoch, false, { reason: 'still refused' });
+  await waitFor(() => got.all().some(f => f.gridFail), 'refusal sets gridFail');
+  host.sendSessions([hosted('grid-tab', {
+    kind: 'local-tab', owner: true, localFirst: true, localViewers: 1,
+    cols: 100, rows: 30, gridOwner: 'pin', gridEpoch: retryEpoch, gridOwnerLabel: 'this device',
+  })]);
+  await waitFor(() => got.last().gridFail === undefined,
+    'late commit clears the stale failure banner', 3000);
+  assert.equal(got.last().gridFail, undefined);
+  assert.equal(got.last().gridEpoch, retryEpoch);
+});
+
+test('HAR-48 a take with the PC link down says so and keeps the pin for the re-pin', async t => {  const { h, host } = await boot(t, [tabOf()]);
   const { ws, got } = await attach(t, h, 'grid-tab', 100, 30);
   host.close();
   await sleep(250);

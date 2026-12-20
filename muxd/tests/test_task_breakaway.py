@@ -105,8 +105,8 @@ class LaunchScriptContractTests(unittest.TestCase):
         self.assertIn("Win32_Process", source)
         self.assertIn("-MethodName Create", source)
         self.assertIn("-TaskChild", source)
-        self.assertIn("WaitForExit()", source)
-        self.assertIn("exit $detached.ExitCode", source)
+        self.assertIn("WaitAndGetExitCode", source)
+        self.assertIn("GetExitCodeProcess", source)
         self.assertIn("System.Diagnostics.ProcessStartInfo", source)
         self.assertIn("UseShellExecute = $false", source)
         self.assertNotIn("Start-Process -Wait", source)
@@ -115,7 +115,11 @@ class LaunchScriptContractTests(unittest.TestCase):
         self.assertNotIn("$keysafe = $Keysafe", source)
         self.assertIn("& $effectiveKeysafe run mux-host-token", source)
         self.assertIn("-ParentPid", source)
-        self.assertIn("taskkill.exe /PID $targetPid /T /F", source)
+        self.assertIn("-ParentStartFileTime", source)
+        self.assertIn("MUXD_ALLOW_KEYSAFE_OVERRIDE", source)
+        self.assertIn("Get-TargetDescendants", source)
+        self.assertIn("Stop-Process", source)
+        self.assertNotIn("taskkill.exe /PID $targetPid /T /F", source)
         self.assertIn("Quote-WinArg", source)
 
 
@@ -140,6 +144,7 @@ class BreakawayIntegrationTests(unittest.TestCase):
             (temp / "fake-keysafe.ps1").write_text(
                 "$index = [Array]::IndexOf($args, '-Command')\n"
                 "if ($index -lt 0 -or $index -ge ($args.Count - 1)) { throw 'missing -Command' }\n"
+                "Set-Content -Path (Join-Path (Get-Location) 'wrapper.json') -Value $PID -Encoding ASCII\n"
                 "$env:MUX_HOST_TOKEN = 'test-token'\n"
                 "Invoke-Expression ([string]$args[$index + 1])\n"
                 "if ($null -eq $LASTEXITCODE) { exit 0 }\n"
@@ -151,10 +156,12 @@ class BreakawayIntegrationTests(unittest.TestCase):
                 "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
                 "-RuntimeRoot", str(temp), "-Keysafe", str(temp / "fake-keysafe.ps1"),
             ]
+            env = os.environ.copy()
+            env["MUXD_ALLOW_KEYSAFE_OVERRIDE"] = "1"
             outer = subprocess.Popen(
                 args, cwd=str(temp), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW,
+                creationflags=CREATE_NO_WINDOW, env=env,
             )
             probe_path = temp / "probe.json"
             deadline = time.time() + 15
@@ -163,6 +170,9 @@ class BreakawayIntegrationTests(unittest.TestCase):
             self.assertTrue(probe_path.exists(), "detached wrapper never started the leaf probe")
             leaf_pid = int(json.loads(probe_path.read_text(encoding="utf-8"))["pid"])
             self.assertTrue(ctypes_pid_alive(leaf_pid), "leaf was not alive before stopping the task")
+            wrapper_path = temp / "wrapper.json"
+            wrapper_pid = int(wrapper_path.read_text(encoding="ascii").strip()) if wrapper_path.exists() else 0
+            self.assertTrue(wrapper_pid, "detached wrapper did not record its own pid")
 
             # Stopping the Task Scheduler task terminates only this outer PowerShell. The detached wrapper
             # must notice its parent vanished and tear down its own tree (keysafe + pythonw leaf).
@@ -171,11 +181,15 @@ class BreakawayIntegrationTests(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
             )
             deadline = time.time() + 8
-            while time.time() < deadline and ctypes_pid_alive(leaf_pid):
+            while time.time() < deadline and (ctypes_pid_alive(leaf_pid) or ctypes_pid_alive(wrapper_pid)):
                 time.sleep(0.2)
             self.assertFalse(
                 ctypes_pid_alive(leaf_pid),
                 "stopping the outer task left the detached wrapper/pythonw leaf orphaned",
+            )
+            self.assertFalse(
+                ctypes_pid_alive(wrapper_pid),
+                "stopping the outer task left the detached wrapper process alive",
             )
         finally:
             if outer is not None and outer.poll() is None:
@@ -190,11 +204,72 @@ class BreakawayIntegrationTests(unittest.TestCase):
                 )
             shutil.rmtree(temp, ignore_errors=True)
 
+    def test_task_wrapper_propagates_a_distinctive_leaf_exit_code(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-exitcode-"))
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
+            (temp / "fake-keysafe.ps1").write_text(
+                "$index = [Array]::IndexOf($args, '-Command')\n"
+                "if ($index -lt 0 -or $index -ge ($args.Count - 1)) { throw 'missing -Command' }\n"
+                "$env:MUX_HOST_TOKEN = 'test-token'\n"
+                "Invoke-Expression ([string]$args[$index + 1])\n"
+                "if ($null -eq $LASTEXITCODE) { exit 0 }\n"
+                "exit $LASTEXITCODE\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["MUXD_ALLOW_KEYSAFE_OVERRIDE"] = "1"
+            result = subprocess.run(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                    "-RuntimeRoot", str(temp), "-Keysafe", str(temp / "fake-keysafe.ps1"),
+                ],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+            )
+            self.assertEqual(result.returncode, 7,
+                             f"expected leaf exit 7, got {result.returncode}: {result.stderr.decode(errors='replace')}")
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_keysafe_override_requires_explicit_environment_gate(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-keysafe-gate-"))
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text("import time\ntime.sleep(1)\n", encoding="utf-8")
+            (temp / "fake-keysafe.ps1").write_text("exit 0\n", encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("MUXD_ALLOW_KEYSAFE_OVERRIDE", None)
+            result = subprocess.run(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                    "-RuntimeRoot", str(temp), "-Keysafe", str(temp / "fake-keysafe.ps1"),
+                ],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+            )
+            output = (result.stdout + result.stderr).decode(errors="replace")
+            self.assertNotEqual(result.returncode, 0, "override without gate must fail")
+            self.assertIn("Keysafe override is disabled", output)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
     def test_leaf_launched_by_task_wrapper_is_outside_the_nonbreakaway_job(self):
         temp = Path(tempfile.mkdtemp(prefix="muxd-breakaway-"))
         outer_handle = None
         job = None
         probe_pid = 0
+        old_override = os.environ.get("MUXD_ALLOW_KEYSAFE_OVERRIDE")
+        os.environ["MUXD_ALLOW_KEYSAFE_OVERRIDE"] = "1"
         try:
             ops = temp / "ops"
             ops.mkdir()
@@ -351,6 +426,10 @@ class BreakawayIntegrationTests(unittest.TestCase):
                 close_handle = ctypes.windll.kernel32.CloseHandle
                 close_handle.argtypes = [wintypes.HANDLE]
                 close_handle(outer_handle)
+            if old_override is None:
+                os.environ.pop("MUXD_ALLOW_KEYSAFE_OVERRIDE", None)
+            else:
+                os.environ["MUXD_ALLOW_KEYSAFE_OVERRIDE"] = old_override
             shutil.rmtree(temp, ignore_errors=True)
 
 

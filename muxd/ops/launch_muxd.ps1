@@ -15,7 +15,9 @@ param(
     [string]$RuntimeRoot = "",
     [Alias("Keysafe")][string]$KeysafeOverride = "",
     [switch]$TaskChild,
-    [int]$ParentPid = 0
+    [switch]$KeysafeAuthorized,
+    [int]$ParentPid = 0,
+    [long]$ParentStartFileTime = 0
 )
 $ErrorActionPreference = "Stop"
 $root = if ($RuntimeRoot) { [IO.Path]::GetFullPath($RuntimeRoot) } else { Split-Path -Parent $PSScriptRoot }
@@ -47,35 +49,84 @@ exit $proc.ExitCode
 '@
     $child = $childTemplate.Replace('__PYTHON__', $quotedPython).Replace('__ENTRY__', $quotedEntry)
     $keysafe =Join-Path $env:USERPROFILE ".claude\skills\keysafe\scripts\keysafe.ps1"
-    $effectiveKeysafe = if ($KeysafeOverride) { $KeysafeOverride } else { $keysafe }
+    $effectiveKeysafe = $keysafe
+    if ($KeysafeOverride) {
+        if ($env:MUXD_ALLOW_KEYSAFE_OVERRIDE -ne "1" -and -not $KeysafeAuthorized) {
+            throw "-Keysafe override is disabled; set MUXD_ALLOW_KEYSAFE_OVERRIDE=1 only for controlled test harnesses"
+        }
+        if (-not (Test-Path -LiteralPath $KeysafeOverride)) {
+            throw "keysafe override not found: $KeysafeOverride"
+        }
+        $effectiveKeysafe = [IO.Path]::GetFullPath($KeysafeOverride)
+    }
     if ($TaskChild) {
         if ($ParentPid -gt 0) {
-            $parentStart = 0L
-            try {
-                $parentStart = (Get-Process -Id $ParentPid -ErrorAction Stop).StartTime.ToFileTimeUtc()
-            } catch {
-                throw "parent task process $ParentPid is not running; refusing an orphan-prone launch"
+            if ($ParentStartFileTime -le 0) {
+                throw "parent task start token is missing; refusing an orphan-prone launch"
             }
             # Stopping the scheduled task kills only the outer PowerShell. Watch it from inside the
-            # detached wrapper and tear down this wrapper's process tree so pythonw/keysafe do not orphan.
+            # detached wrapper (a background runspace, never a child process in the wrapper's own
+            # process tree) and terminate descendants directly, deepest first, before exiting.
             $watchBody = @'
 param([int]$outerPid, [long]$outerStart, [int]$targetPid)
+function Get-TargetDescendants([int]$rootPid) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId)
+    $result = New-Object System.Collections.Generic.List[int]
+    $queue = New-Object System.Collections.Generic.Queue[int]
+    $seen = @{}
+    $queue.Enqueue($rootPid)
+    while ($queue.Count -gt 0) {
+        $parent = $queue.Dequeue()
+        foreach ($proc in $all) {
+            if ($proc.ParentProcessId -eq $parent) {
+                $childPid = [int]$proc.ProcessId
+                if ($childPid -ne $targetPid -and $childPid -ne $outerPid -and -not $seen.ContainsKey($childPid)) {
+                    $seen[$childPid] = $true
+                    $result.Add($childPid)
+                    $queue.Enqueue($childPid)
+                }
+            }
+        }
+    }
+    return $result
+}
 while ($true) {
-    $outer = Get-Process -Id $outerPid -ErrorAction SilentlyContinue
     $target = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
     if (-not $target) { break }
+    $outer = Get-Process -Id $outerPid -ErrorAction SilentlyContinue
     $same = $false
     if ($outer) {
         try { $same = ($outer.StartTime.ToFileTimeUtc() -eq $outerStart) } catch { $same = $false }
     }
     if (-not $same) {
-        & taskkill.exe /PID $targetPid /T /F | Out-Null
-        break
+        $last = @()
+        for ($attempt = 0; $attempt -lt 8; $attempt++) {
+            $descendants = @(Get-TargetDescendants $targetPid)
+            if ($descendants.Count -eq 0) { break }
+            $last = $descendants
+            [array]::Reverse($descendants)
+            foreach ($childPid in $descendants) {
+                if ($childPid -ne $targetPid -and $childPid -ne $outerPid) {
+                    try { Stop-Process -Id $childPid -Force -ErrorAction Stop } catch {}
+                }
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        $remaining = @(Get-TargetDescendants $targetPid)
+        if ($remaining.Count -gt 0) {
+            [Console]::Error.WriteLine("watchdog: outer task process $outerPid exited; descendants still alive after retries: $($remaining -join ',') (last seen: $($last -join ','))")
+        }
+        [Environment]::Exit(1)
     }
     Start-Sleep -Milliseconds 500
 }
 '@
-            Start-Job -ScriptBlock ([scriptblock]::Create($watchBody)) -ArgumentList $ParentPid, $parentStart, $PID | Out-Null
+            $runspace = [runspacefactory]::CreateRunspace()
+            $runspace.Open()
+            $watcher = [powershell]::Create()
+            $watcher.Runspace = $runspace
+            $watcher.AddScript($watchBody).AddArgument($ParentPid).AddArgument($ParentStartFileTime).AddArgument($PID) | Out-Null
+            $watcherHandle = $watcher.BeginInvoke()
         }
         & $effectiveKeysafe run mux-host-token -EnvVar MUX_HOST_TOKEN -Command $child
         exit $LASTEXITCODE
@@ -90,9 +141,16 @@ while ($true) {
         $v = $v -replace '(\\+)$', '$1$1'
         return '"' + $v + '"'
     }
+    $parentStartFileTime = 0L
+    try {
+        $parentStartFileTime = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToFileTimeUtc()
+    } catch {
+        throw "could not read task wrapper start time; refusing an orphan-prone launch"
+    }
+    $keysafeArg = if ($KeysafeOverride) { " -Keysafe " + (Quote-WinArg $effectiveKeysafe) + " -KeysafeAuthorized" } else { "" }
     $innerCommand = (Quote-WinArg $powershell) + " -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " +
         (Quote-WinArg $PSCommandPath) + " -Profile production -RuntimeRoot " + (Quote-WinArg $root) +
-        " -Keysafe " + (Quote-WinArg $effectiveKeysafe) + " -TaskChild -ParentPid $PID"
+        $keysafeArg + " -TaskChild -ParentPid $PID -ParentStartFileTime $parentStartFileTime"
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
         CommandLine = $innerCommand
         CurrentDirectory = $root
@@ -102,13 +160,47 @@ while ($true) {
         throw "could not launch detached muxd wrapper outside the task job (Win32_Process.Create returned $code)"
     }
     $detachedPid = [int]$created.ProcessId
-    try {
-        $detached = [System.Diagnostics.Process]::GetProcessById($detachedPid)
-    } catch {
-        throw "detached muxd wrapper exited before its exit status could be adopted (pid $detachedPid)"
+    if (-not ('MuxdDetachedWait' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class MuxdDetachedWait {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+    public static uint WaitAndGetExitCode(int pid) {
+        const uint SYNCHRONIZE = 0x00100000;
+        const uint QUERY_LIMITED = 0x1000;
+        IntPtr h = OpenProcess(SYNCHRONIZE | QUERY_LIMITED, false, pid);
+        if (h == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcess failed for pid " + pid);
+        try {
+            uint wait = WaitForSingleObject(h, 0xFFFFFFFF);
+            if (wait != 0)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "WaitForSingleObject failed");
+            uint code;
+            if (!GetExitCodeProcess(h, out code))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess failed");
+            return code;
+        } finally {
+            CloseHandle(h);
+        }
     }
-    $detached.WaitForExit()
-    exit $detached.ExitCode
+}
+"@
+    }
+    try {
+        $detachedExitCode = [int][MuxdDetachedWait]::WaitAndGetExitCode($detachedPid)
+    } catch {
+        throw "detached muxd wrapper exited before its exit status could be adopted (pid $detachedPid): $($_.Exception.Message)"
+    }
+    exit $detachedExitCode
 }
 & $python $entry @profileArgs
 exit $LASTEXITCODE

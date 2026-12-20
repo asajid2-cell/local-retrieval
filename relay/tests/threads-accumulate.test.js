@@ -50,8 +50,8 @@ function harness() {
   vm.createContext(sandbox);
   vm.runInContext(
     fnSrc('threadsKey') + '\n'
+    + fnSrc('threadsMessageCompatible') + '\n'
     + fnSrc('threadsAlignOverlap') + '\n'
-    + fnSrc('threadMessageSame') + '\n'
     + fnSrc('mergeThreadSequences') + '\n'
     + fnSrc('accumulateThreads')
     + '\n;this.accumulate = accumulateThreads; this.mergeSeq = mergeThreadSequences;',
@@ -260,15 +260,41 @@ test('a completed timer summary is durable history, not a collapsing transient',
   const s = harness();
   assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Cooked for 46m')), false,
     'a completed timer summary must stay as history');
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Cooked for 12s')), false,
+    'a seconds-only completed summary is history');
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Cooked for 46m 39s')), false,
+    'a compound-duration completed summary is history');
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Brewed for 1m 12s')), false,
+    'completion syntax does not depend on a verb whitelist');
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Whipped for 12s')), false,
+    'an unlisted past-tense verb still completes history');
+  assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Cooked for 46m 4Xs')), true,
+    'a ticking/clock-shaped status is still transient');
   assert.equal(s.MuxThreads.isTransientStatus(msg('status', '✻ Working… (46m)')), true,
     'a running elapsed timer still collapses');
   const collapsed = s.MuxThreads.collapseTransient([
     msg('assistant', 'finished work'),
-    msg('status', '✻ Cooked for 46m'),
+    msg('status', '✻ Cooked for 12s'),
+    msg('user', 'next prompt'),
     msg('status', '✻ Working… (3s)'),
   ]);
-  assert.ok(collapsed.some(m => /Cooked for 46m/.test(m.text)), 'completed summary survives');
+  assert.ok(collapsed.some(m => /Cooked for 12s/.test(m.text)), 'seconds completed summary survives before a user turn');
   assert.ok(collapsed.some(m => /Working… \(3s\)/.test(m.text)), 'new running timer appears');
+});
+
+test('changed multiline turns with the same first line preserve both bodies', () => {
+  const s = harness();
+  const first = s.accumulate([msg('assistant', 'Result\nalpha')]);
+  assert.equal(first.filter(m => m.role === 'assistant').length, 1);
+  const second = s.accumulate([msg('assistant', 'Result\nbravo')]);
+  const bodies = second.filter(m => m.role === 'assistant').map(m => m.text);
+  assert.ok(bodies.some(t => /alpha/.test(t)), 'first body is preserved');
+  assert.ok(bodies.some(t => /bravo/.test(t)), 'equal-length divergent body is preserved as a new turn');
+  const third = s.accumulate([msg('assistant', 'Result\nzz')]);
+  const bodies3 = third.filter(m => m.role === 'assistant').map(m => m.text);
+  assert.ok(bodies3.some(t => /alpha/.test(t)), 'older body survives a shorter divergent body');
+  assert.ok(bodies3.some(t => /bravo/.test(t)), 'previous body survives a shorter divergent body');
+  assert.ok(bodies3.some(t => /Result\nzz/.test(t)), 'shorter divergent body is preserved, not overwriting history');
 });
 
 test('floating alignment preserves distinct unseen user/assistant turns', () => {

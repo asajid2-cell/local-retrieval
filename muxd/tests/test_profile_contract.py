@@ -269,6 +269,7 @@ if (-not $child.Contains("`$psi.FileName = '$expectedFile'")) { throw 'wrong exe
 if (-not $child.Contains("`$psi.Arguments = '$expectedArgs'")) { throw 'script path was not preserved' }
 if (-not $child.Contains('UseShellExecute = $false')) { throw 'launch must create the process directly, not via ShellExecute' }
 if (-not $child.Contains('$proc.WaitForExit()')) { throw 'launch must wait for muxd' }
+[void][scriptblock]::Create($child)
 Write-Output 'quoted launch preserved'
 '''
         env = {**os.environ, "TEST_OPS_SCRIPT": str(MUXD / "ops" / "launch_muxd.ps1")}
