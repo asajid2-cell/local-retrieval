@@ -921,6 +921,56 @@ test('floating overlap with one conversational turn plus activity is rejected', 
     ['C', 'E', 'A', 'B', 'C', 'T', 'D', 'C', 'T', 'E']);
 });
 
+test('clipped observation with trailing activity disappearing converges on replay', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), act,
+  ]);
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
+});
+
+test('pending reservation is valid only when the prefix before it is fully suppressed', () => {
+  const s = harness();
+  const rec1 = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'X'), msg('assistant', 'Y'), msg('user', 'C'),
+  ];
+  const live1 = [msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E')];
+  const out1 = s.MuxThreads.filterRepaintTail(rec1, live1, 0);
+  assert.deepEqual(Array.from(out1, m => m.text), ['B', 'C', 'E']);
+  const rec1b = rec1.concat(out1);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec1b, live1, 0), m => m.text), []);
+
+  const rec2 = [msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C')];
+  const live2 = [msg('user', 'X'), msg('user', 'C'), msg('assistant', 'E')];
+  const out2 = s.MuxThreads.filterRepaintTail(rec2, live2, 0);
+  assert.deepEqual(Array.from(out2, m => m.text), ['X', 'C', 'E']);
+  const rec2b = rec2.concat(out2);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2b, live2, 0), m => m.text), []);
+});
+
+test('consumedDup resets when a new conversational turn is emitted', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'X'), msg('assistant', 'Y'), msg('assistant', 'D'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'Y', 'D']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

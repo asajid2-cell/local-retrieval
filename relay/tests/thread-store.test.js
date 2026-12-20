@@ -1153,6 +1153,74 @@ test('floating overlap with one conversational turn plus activity is rejected in
   store.reset('flt-test');
 });
 
+test('clipped observation with trailing activity disappearing converges on replay in store merge', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-clipact-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), act];
+  assert.equal(store.observe('clipact-test', snap, 80), true, 'initial observation changed');
+  const live = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  fake = live;
+  assert.equal(store.observe('clipact-test', snap, 80), true, 'clipped observation changed');
+  const expected = ['A', 'B', 'C', 'T', 'E'];
+  assert.deepEqual(store.list('clipact-test').leaves.flatMap(l => l.messages).map(x => x.text), expected);
+  assert.equal(store.observe('clipact-test', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(store.list('clipact-test').leaves.flatMap(l => l.messages).map(x => x.text), expected);
+  store.reset('clipact-test');
+});
+
+test('pending reservation is valid only when the prefix before it is fully suppressed', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec1 = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'X'), m('assistant', 'Y'), m('user', 'C'),
+  ];
+  const live1 = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  const out1 = sb.MuxThreads.filterRepaintTail(rec1, live1, 0);
+  assert.deepEqual(Array.from(out1, x => x.text), ['B', 'C', 'E']);
+  const rec1b = rec1.concat(out1);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec1b, live1, 0), x => x.text), []);
+
+  const rec2 = [m('user', 'A'), m('assistant', 'B'), m('user', 'C')];
+  const live2 = [m('user', 'X'), m('user', 'C'), m('assistant', 'E')];
+  const out2 = sb.MuxThreads.filterRepaintTail(rec2, live2, 0);
+  assert.deepEqual(Array.from(out2, x => x.text), ['X', 'C', 'E']);
+  const rec2b = rec2.concat(out2);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2b, live2, 0), x => x.text), []);
+});
+
+test('consumedDup resets when a new conversational turn is emitted', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+  ];
+  const live = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'X'), m('assistant', 'Y'), m('assistant', 'D'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['X', 'Y', 'D']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

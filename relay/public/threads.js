@@ -549,7 +549,7 @@
       if (pr === 'user' || pr === 'assistant') { prevConv = src[pi]; break; }
     }
     var pendingCovered = !!(pendingMsg && prevConv && msgEq(prevConv, pendingMsg));
-    var reserveAt = -1;
+    var reserveCandidates = [];
     if (pendingMsg && !pendingCovered) {
       for (var ri = from; ri < src.length; ri++) {
         if (!msgEq(src[ri], pendingMsg)) continue;
@@ -565,14 +565,16 @@
           }
           if (!known) novelAssist = true;
         }
-        if (!novelAssist) reserveAt = ri;
+        if (!novelAssist) reserveCandidates.push(ri);
       }
     }
-    var limit = reserveAt >= 0 ? reserveAt : src.length;
+    var reserveAt = -1;
+    var limit = src.length;
     var base = pendingMsg ? rec.slice(0, pendingIndex) : rec;
-    function blockAt(at) {
-      if (at >= limit) return 0;
-      var maxK = Math.min(rec.length, src.length - at, limit - at);
+    function blockAt(at, lim) {
+      if (lim === undefined) lim = limit;
+      if (at >= lim) return 0;
+      var maxK = Math.min(rec.length, src.length - at, lim - at);
       for (var k = maxK; k >= 2; k--) {
         var endOk = false;
         for (var ei = at + k - 1; ei >= at; ei--) {
@@ -586,19 +588,54 @@
       }
       return 0;
     }
-    function clippedEnd(at) {
-      for (var q = at + 1; q <= limit; q++) {
+    function clippedEnd(at, lim, boundaryOk) {
+      if (lim === undefined) lim = limit;
+      for (var q = at + 1; q <= lim; q++) {
         var len = q - at;
         if (len > base.length) break;
         var same = true;
         for (var x = 0; x < len; x++) {
           if (!msgEq(src[at + x], base[base.length - len + x])) { same = false; break; }
         }
-        if (same && q < limit && blockAt(q) > 0) return q;
+        if (same && ((q < lim && blockAt(q, lim) > 0) || (boundaryOk && q === lim))) return q;
       }
       return -1;
     }
+    function prefixClean(ri) {
+      var pr = from;
+      while (pr < ri) {
+        var pb = blockAt(pr, ri);
+        if (pb) { pr += pb; continue; }
+        var pce = clippedEnd(pr, ri, true);
+        if (pce > pr) { pr = pce; continue; }
+        var prole = src[pr] && src[pr].role;
+        if (prole === 'user' || prole === 'assistant') return false;
+        pr++;
+      }
+      return true;
+    }
+    for (var ci = reserveCandidates.length - 1; ci >= 0; ci--) {
+      if (prefixClean(reserveCandidates[ci])) { reserveAt = reserveCandidates[ci]; break; }
+    }
+    limit = reserveAt >= 0 ? reserveAt : src.length;
     var out = [];
+    var tailConv = [];
+    for (var tc = from; tc < src.length; tc++) {
+      var tcr = src[tc] && src[tc].role;
+      if (tcr === 'user' || tcr === 'assistant') tailConv.push(src[tc]);
+    }
+    var recConv = [];
+    for (var rc = 0; rc < rec.length; rc++) {
+      var rcr2 = rec[rc] && rec[rc].role;
+      if (rcr2 === 'user' || rcr2 === 'assistant') recConv.push(rec[rc]);
+    }
+    if (tailConv.length && tailConv.length <= recConv.length) {
+      var tailSuffix = true;
+      for (var ts = 0; ts < tailConv.length; ts++) {
+        if (!msgEq(tailConv[ts], recConv[recConv.length - tailConv.length + ts])) { tailSuffix = false; break; }
+      }
+      if (tailSuffix) return [];
+    }
     var pos = from;
     var emittedNew = false;
     var replyPrev = prevConv;
@@ -619,6 +656,7 @@
           pos++;
           emittedNew = true;
           expectReply = false;
+          consumedDup = false;
           afterNovelPendingReply = !!(pendingMsg && reserveAt < 0);
           continue;
         }
@@ -636,6 +674,7 @@
           pos++;
           emittedNew = true;
           expectReply = true;
+          consumedDup = false;
           afterNovelPendingReply = false;
           continue;
         }
@@ -684,13 +723,13 @@
       var b = blockAt(pos);
       if (b) { pos += b; consumedDup = true; continue; }
       if (!emittedNew) {
-        var ce = clippedEnd(pos);
+        var ce = clippedEnd(pos, limit, reserveAt >= 0);
         if (ce > pos) { pos = ce; continue; }
       }
       out.push(src[pos]);
       var er = src[pos] && src[pos].role;
-      if (er === 'user') expectReply = true;
-      else if (er === 'assistant') expectReply = false;
+      if (er === 'user') { expectReply = true; consumedDup = false; }
+      else if (er === 'assistant') { expectReply = false; consumedDup = false; }
       pos++;
       emittedNew = true;
     }
