@@ -556,6 +556,44 @@ test('duplicate scanning reserves a pending prompt until its response arrives', 
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'D']);
 });
 
+test('completed clipped repaint converges when replayed', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const repaint = [
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'),
+  ];
+  let out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  const completed = repaint.concat([msg('assistant', 'G')]);
+  out = s.accumulate(completed);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F', 'G']);
+  out = s.accumulate(completed);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F', 'G']);
+});
+
+test('clipped duplicate context preserves a novel user/assistant pairing', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'A', 'D', 'F']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

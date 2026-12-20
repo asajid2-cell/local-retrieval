@@ -596,6 +596,80 @@ test('clipped repaint converges without duplicating pending prompts', async t =>
   assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'FWORD', 'GWORD']);
 });
 
+test('completed clipped repaint converges when replayed', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  const repaintLines = ['⏺ DWORD', '❯ AWORD', '⏺ BWORD', '❯ FWORD'];
+  host.sendOutput(SESSION, redraw(repaintLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'FWORD' ? true : null;
+  }, 'first clipped repaint stored');
+  host.sendOutput(SESSION, redraw(repaintLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'FWORD' ? true : null;
+  }, 'second clipped repaint converged');
+  const completedLines = repaintLines.concat(['⏺ GWORD']);
+  host.sendOutput(SESSION, redraw(completedLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 6 && order[5] === 'GWORD' ? true : null;
+  }, 'completed clipped repaint G stored');
+  host.sendOutput(SESSION, redraw(completedLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 6 && order[5] === 'GWORD' ? true : null;
+  }, 'replayed completed clipped repaint converged');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'FWORD', 'GWORD']);
+});
+
+test('clipped duplicate context preserves a novel user/assistant pairing', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ AWORD', '⏺ DWORD',
+    '❯ AWORD', '⏺ BWORD',
+    '❯ FWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /FWORD/.test(m.text)) ? true : null;
+  }, 'novel pairing and F stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'AWORD', 'DWORD', 'FWORD']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

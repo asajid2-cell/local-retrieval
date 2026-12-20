@@ -227,12 +227,11 @@ function createThreadStore(stateDir) {
         merged = leading.concat(overlapRec);
       }
     }
-    let tailStart = liveStart + overlap;
-    if (MuxThreads.skipDuplicateRepaint) {
-      tailStart = MuxThreads.skipDuplicateRepaint(rec, liveMain, tailStart);
+    let tailMsgs = liveMain.slice(liveStart + overlap);
+    if (MuxThreads.filterRepaintTail) {
+      tailMsgs = MuxThreads.filterRepaintTail(rec, liveMain, liveStart + overlap);
     }
-    for (let i = tailStart; i < liveMain.length; i++) {
-      const m = liveMain[i];
+    for (const m of tailMsgs) {
       if (!m || !String(m.text || '').trim()) continue;
       merged.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
       changed = true;

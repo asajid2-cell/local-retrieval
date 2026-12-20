@@ -382,6 +382,7 @@
     var prefixLen = (recorded && recorded.length) || 0;
     var full = recorded;
     var n = prefixLen;
+    leading = filterRepaintTail(recorded, leading, 0, true);
     var m = (leading && leading.length) || 0;
     var out = [];
     if (!m) return recorded.slice();
@@ -505,83 +506,75 @@
     return out;
   }
 
-  // Skip exact repeated blocks at the head of a post-overlap tail (>=2 turns) so a repaint can
-  // repeat earlier history followed by genuinely new turns without duplicating the repeated block.
-  function skipDuplicateRepaint(recorded, live, start) {
+  // Reconcile the observed tail against recorded history: remove exact duplicate blocks and
+  // clipped recorded-context runs (ordered suffix evidence only), reserve a recorded pending user
+  // prompt until its response arrives, and preserve genuinely new turns in order.
+  function filterRepaintTail(recorded, live, start, noPending) {
     var rec = Array.isArray(recorded) ? recorded : [];
     var src = Array.isArray(live) ? live : [];
-    var pos = Math.max(0, start | 0);
-    var pendingMsg = rec.length && rec[rec.length - 1] && rec[rec.length - 1].role === 'user'
-      ? rec[rec.length - 1] : null;
-    var reserveAt = src.length;
-    if (pendingMsg) {
-      var rp = -1;
-      var pk = messageKey(pendingMsg), pt = String(pendingMsg.text || '');
-      for (var ri = start | 0; ri < src.length; ri++) {
-        var rm = src[ri];
-        if (rm && messageKey(rm) === pk && String(rm.text || '') === pt) rp = ri;
-      }
-      if (rp >= 0) reserveAt = rp;
+    var from = Math.max(0, start | 0);
+    function msgEq(a, b) {
+      return !!a && !!b && messageKey(a) === messageKey(b)
+        && String(a.text || '') === String(b.text || '');
     }
+    function eqAt(at, recAt, len) {
+      for (var x = 0; x < len; x++) if (!msgEq(src[at + x], rec[recAt + x])) return false;
+      return true;
+    }
+    var pendingMsg = !noPending && rec.length && rec[rec.length - 1] && rec[rec.length - 1].role === 'user'
+      ? rec[rec.length - 1] : null;
+    var reserveAt = -1;
+    if (pendingMsg) {
+      for (var ri = from; ri < src.length; ri++) {
+        if (msgEq(src[ri], pendingMsg)) reserveAt = ri;
+      }
+    }
+    var limit = reserveAt >= 0 ? reserveAt : src.length;
+    var base = pendingMsg ? rec.slice(0, rec.length - 1) : rec;
     function blockAt(at) {
-      if (at >= reserveAt) return 0;
-      var best = 0;
-      var maxK = Math.min(rec.length, src.length - at, reserveAt - at);
-      for (var k = maxK; k >= 2 && !best; k--) {
+      if (at >= limit) return 0;
+      var maxK = Math.min(rec.length, src.length - at, limit - at);
+      for (var k = maxK; k >= 2; k--) {
         var last = src[at + k - 1];
         if (last && last.role === 'user') continue;
         for (var j = 0; j + k <= rec.length; j++) {
-          var same = true;
-          for (var x = 0; x < k; x++) {
-            var r = rec[j + x], m = src[at + x];
-            if (!r || !m || messageKey(r) !== messageKey(m)
-              || String(r.text || '') !== String(m.text || '')) { same = false; break; }
-          }
-          if (same) { best = k; break; }
+          if (eqAt(at, j, k)) return k;
         }
       }
-      return best;
+      return 0;
     }
-    function knownTurn(m) {
-      if (!m) return false;
-      var mk = messageKey(m), mt = String(m.text || '');
-      for (var r2 = 0; r2 < rec.length; r2++) {
-        var rr = rec[r2];
-        if (rr && messageKey(rr) === mk && String(rr.text || '') === mt) return true;
-      }
-      return false;
-    }
-    var consumed = false;
-    while (pos < src.length) {
-      var best = blockAt(pos);
-      if (best) { pos += best; consumed = true; continue; }
-      var q = pos;
-      var found = -1;
-      while (q < reserveAt && q < src.length && knownTurn(src[q])) {
-        q++;
-        if (q > pos && blockAt(q) > 0) { found = q; break; }
-      }
-      if (found > pos) { pos = found; consumed = true; continue; }
-      break;
-    }
-    if (consumed) {
-      while (pos < src.length) {
-        var matched = 0;
-        var maxS = Math.min(rec.length, src.length - pos);
-        for (var sk = maxS; sk >= 1 && !matched; sk--) {
-          var sameS = true;
-          for (var sx = 0; sx < sk; sx++) {
-            var rs = rec[rec.length - sk + sx], ms = src[pos + sx];
-            if (!rs || !ms || messageKey(rs) !== messageKey(ms)
-              || String(rs.text || '') !== String(ms.text || '')) { sameS = false; break; }
-          }
-          if (sameS) matched = sk;
+    function clippedEnd(at) {
+      for (var q = at + 1; q <= limit; q++) {
+        var len = q - at;
+        if (len > base.length) break;
+        var same = true;
+        for (var x = 0; x < len; x++) {
+          if (!msgEq(src[at + x], base[base.length - len + x])) { same = false; break; }
         }
-        if (!matched) break;
-        pos += matched;
+        if (same && q < limit && blockAt(q) > 0) return q;
       }
+      return -1;
     }
-    return pos;
+    var out = [];
+    var pos = from;
+    var emittedNew = false;
+    while (pos < limit) {
+      var b = blockAt(pos);
+      if (b) { pos += b; continue; }
+      if (!emittedNew) {
+        var ce = clippedEnd(pos);
+        if (ce > pos) { pos = ce; continue; }
+      }
+      out.push(src[pos]);
+      pos++;
+      emittedNew = true;
+    }
+    if (reserveAt >= 0) {
+      for (var r = reserveAt + 1; r < src.length; r++) out.push(src[r]);
+    } else {
+      while (pos < src.length) out.push(src[pos++]);
+    }
+    return out;
   }
 
   // Collapse transient spinner frames in an accumulated list so live animation ticks update one
@@ -1020,7 +1013,7 @@
     messageKey: messageKey,
     messageCompatible: messageCompatible,
     mergeLeadingTurns: mergeLeadingTurns,
-    skipDuplicateRepaint: skipDuplicateRepaint,
+    filterRepaintTail: filterRepaintTail,
     classify: classify,
     bufferKind: bufferKind,
     blockKind: blockKind,
