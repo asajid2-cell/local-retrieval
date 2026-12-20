@@ -1637,32 +1637,28 @@ function accumulateThreads(live, accKey){
   // A floating match may skip newly-seen distinct turns above the matched tail; insert those rather
   // than dropping them. Only keys not already anywhere in the record are treated as distinct.
   if(overlap>0 && !align.anchored){
-    const recEntries=rec.map(r=>({ m:r, k:key(r) }));
-    const unmatched=[];
+    const recPrefix=rec.slice(0, prefixLen);
+    const liveLeading=[];
     for(let i=0;i<liveStart;i++){
       const m=liveMain[i];
       if(!m || !String(m.text||'').trim()) continue;
       if(m.role!=='user' && m.role!=='assistant') continue;
-      const k=key(m);
-      const recMatch=recEntries.find(e=>threadsMessageCompatible(e.m, m, e.k, k));
-      if(recMatch){
-        if(String(m.text||'').length>String(recMatch.m.text||'').length){
-          recMatch.m.text=m.text;
-          recMatch.m.kind=m.kind||recMatch.m.kind;
-        }
-        continue;
-      }
-      const um=unmatched.find(r=>threadsMessageCompatible(r, m, key(r), k));
-      if(um){
-        if(String(m.text||'').length>String(um.text||'').length){
-          um.text=m.text;
-          um.kind=m.kind||um.kind;
-        }
-        continue;
-      }
-      unmatched.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
+      liveLeading.push(m);
     }
-    if(unmatched.length) merged=rec.slice(0, prefixLen).concat(unmatched, overlapRec);
+    const newTurn=m=>({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
+    if(window.MuxThreads && MuxThreads.mergeLeadingTurns){
+      merged=MuxThreads.mergeLeadingTurns(recPrefix, liveLeading, newTurn, null, overlapRec).concat(overlapRec);
+    } else {
+      const leading=recPrefix.slice();
+      const known=new Set(recPrefix.map(r=>key(r)+'\0'+String(r.text||'')));
+      for(const m of liveLeading){
+        const full=key(m)+'\0'+String(m.text||'');
+        if(known.has(full)) continue;
+        known.add(full);
+        leading.push(newTurn(m));
+      }
+      merged=leading.concat(overlapRec);
+    }
   }
   for(let i=liveStart+overlap;i<liveMain.length;i++){
     const m=liveMain[i];
@@ -1726,22 +1722,47 @@ function mergeThreadSequences(earlier, later){
   const same=(i,j)=>ak[i]===bk[j]&&(at[i]===bt[j]||at[i].startsWith(bt[j])||bt[j].startsWith(at[i]));
   const pick=(i,j)=>at[i].length>bt[j].length?a[i]:(bt[j].length>at[i].length?b[j]:(b[j]||a[i]));
   if(n*m>800000){
-    // Bounded-memory order-preserving merge for very large histories: greedily advance to the
-    // nearest compatible anchor in the other sequence instead of globally deduplicating by text.
-    // Unlike a Set, this keeps occurrence counts and inserts missing turns between their anchors.
-    const out=[];
-    let i=0, j=0;
-    const nextInB=(from, ai)=>{ for(let x=from;x<m;x++) if(same(ai,x)) return x; return -1; };
-    const nextInA=(from, bj)=>{ for(let x=from;x<n;x++) if(same(x,bj)) return x; return -1; };
-    while(i<n && j<m){
-      if(same(i,j)){ out.push(pick(i,j)); i++; j++; continue; }
-      const jb=nextInB(j, i);
-      const ia=nextInA(i, j);
-      if(jb<0 && ia<0){ out.push(a[i++]); out.push(b[j++]); continue; }
-      if(jb<0){ out.push(a[i++]); continue; }
-      if(ia<0){ out.push(b[j++]); continue; }
-      if((jb-j)<=(ia-i)){ out.push(b[j++]); }
-      else { out.push(a[i++]); }
+    // Bounded-memory occurrence-preserving alignment for very large histories: Hirschberg LCS
+    // anchors avoid global Set dedupe and keep the longer shared run when anchors compete.
+    const anchors=[];
+    const solve=(a0,a1,b0,b1)=>{
+      const rows=a1-a0, cols=b1-b0;
+      if(rows===0||cols===0) return;
+      if(rows===1){
+        for(let j=b0;j<b1;j++){ if(same(a0,j)){ anchors.push([a0,j]); return; } }
+        return;
+      }
+      const mid=(a0+a1)>>1;
+      let left=new Uint16Array(cols+1), cur=new Uint16Array(cols+1);
+      for(let i=a0;i<mid;i++){
+        cur.fill(0);
+        for(let c=0;c<cols;c++){
+          cur[c+1]=same(i,b0+c)?left[c]+1:Math.max(left[c+1],cur[c]);
+        }
+        const tmp=left; left=cur; cur=tmp;
+      }
+      let right=new Uint16Array(cols+1), cur2=new Uint16Array(cols+1);
+      for(let i=a1-1;i>=mid;i--){
+        cur2.fill(0);
+        for(let c=cols-1;c>=0;c--){
+          cur2[c]=same(i,b0+c)?right[c+1]+1:Math.max(right[c],cur2[c+1]);
+        }
+        const tmp=right; right=cur2; cur2=tmp;
+      }
+      let bestJ=0, best=-1;
+      for(let k=0;k<=cols;k++){
+        const v=left[k]+right[k];
+        if(v>best){ best=v; bestJ=k; }
+      }
+      solve(a0,mid,b0,b0+bestJ);
+      solve(mid,a1,b0+bestJ,b1);
+    };
+    solve(0,n,0,m);
+    const out=[]; let i=0, j=0;
+    for(const [ai,bj] of anchors){
+      while(i<ai) out.push(a[i++]);
+      while(j<bj) out.push(b[j++]);
+      out.push(pick(ai,bj)); i=ai+1; j=bj+1;
     }
     while(i<n) out.push(a[i++]);
     while(j<m) out.push(b[j++]);

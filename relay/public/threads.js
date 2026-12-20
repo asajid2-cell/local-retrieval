@@ -375,6 +375,88 @@
     return bodyCompatible(a.text, b.text);
   }
 
+  // Reconcile the unmatched leading turns of a floating overlap with the recorded prefix in order.
+  // Occurrence-aware LCS keeps repeated turns distinct and places newly seen turns between the
+  // recorded anchors instead of appending them after the whole prefix.
+  function mergeLeadingTurns(recorded, leading, newTurn, onUpdate, overlapRec) {
+    var prefixLen = (recorded && recorded.length) || 0;
+    var full = overlapRec && overlapRec.length ? recorded.concat(overlapRec) : recorded;
+    var n = (full && full.length) || 0;
+    var m = (leading && leading.length) || 0;
+    var out = [];
+    if (!n) { for (var a = 0; a < m; a++) out.push(newTurn(leading[a])); return out; }
+    if (!m) return recorded.slice();
+    var recKeys = recorded.map(messageKey);
+    var liveKeys = leading.map(messageKey);
+    var same = function (i, j) {
+      return messageCompatible(full[i], leading[j], recKeys[i], liveKeys[j]);
+    };
+    var anchors = [];
+    function solve(a0, a1, b0, b1) {
+      var rows = a1 - a0, cols = b1 - b0;
+      if (rows === 0 || cols === 0) return;
+      if (rows === 1) {
+        for (var j = b0; j < b1; j++) {
+          if (same(a0, j)) { anchors.push([a0, j]); return; }
+        }
+        return;
+      }
+      var mid = (a0 + a1) >> 1;
+      var left = new Uint16Array(cols + 1);
+      var cur = new Uint16Array(cols + 1);
+      for (var i = a0; i < mid; i++) {
+        cur.fill(0);
+        for (var c = 0; c < cols; c++) {
+          cur[c + 1] = same(i, b0 + c) ? left[c] + 1 : Math.max(left[c + 1], cur[c]);
+        }
+        var tmp = left; left = cur; cur = tmp;
+      }
+      var right = new Uint16Array(cols + 1);
+      var cur2 = new Uint16Array(cols + 1);
+      for (var i2 = a1 - 1; i2 >= mid; i2--) {
+        cur2.fill(0);
+        for (var c2 = cols - 1; c2 >= 0; c2--) {
+          cur2[c2] = same(i2, b0 + c2) ? right[c2 + 1] + 1 : Math.max(right[c2], cur2[c2 + 1]);
+        }
+        var tmp2 = right; right = cur2; cur2 = tmp2;
+      }
+      var bestJ = 0, best = -1;
+      for (var k = 0; k <= cols; k++) {
+        var v = left[k] + right[k];
+        if (v > best) { best = v; bestJ = k; }
+      }
+      solve(a0, mid, b0, b0 + bestJ);
+      solve(mid, a1, b0 + bestJ, b1);
+    }
+    solve(0, n, 0, m);
+    var leadMatch = new Array(m);
+    for (var z = 0; z < m; z++) leadMatch[z] = -1;
+    for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
+    var ri = 0, li = 0;
+    for (var x = 0; x < anchors.length; x++) {
+      var ai = anchors[x][0], bj = anchors[x][1];
+      if (ai >= prefixLen) break;   // overlap anchors are emitted by the caller
+      while (ri < ai) out.push(recorded[ri++]);
+      while (li < bj) {
+        if (leadMatch[li] >= 0) { li++; continue; }
+        out.push(newTurn(leading[li++]));
+      }
+      var r = recorded[ri], lm = leading[li];
+      if (String(lm.text || '').length > String(r.text || '').length) {
+        r.text = lm.text; r.kind = lm.kind || r.kind;
+        if (typeof onUpdate === 'function') onUpdate(r, lm);
+      }
+      out.push(r);
+      ri++; li++;
+    }
+    while (li < m) {
+      if (leadMatch[li] >= 0) { li++; continue; }
+      out.push(newTurn(leading[li++]));
+    }
+    while (ri < prefixLen) out.push(recorded[ri++]);
+    return out;
+  }
+
   // Collapse transient spinner frames in an accumulated list so live animation ticks update one
   // live status slot instead of appending dozens of dead spinner bubbles.
   function collapseTransient(list) {
@@ -810,6 +892,7 @@
     isTransientStatus: isTransientStatus,
     messageKey: messageKey,
     messageCompatible: messageCompatible,
+    mergeLeadingTurns: mergeLeadingTurns,
     classify: classify,
     bufferKind: bufferKind,
     blockKind: blockKind,

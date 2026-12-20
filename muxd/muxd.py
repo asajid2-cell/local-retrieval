@@ -5686,28 +5686,39 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
         except Exception:
             stale_job = getattr(s, "pty_job", None)
             s.pty_job = None
+        def restore_retained():
+            if retained_tree is not None:
+                _store_pinned_kill_tree(s, retained_tree)
+            if stale_job is not None and getattr(stale_job, "handle", None) is not None:
+                lock = getattr(s, "_pty_job_lock", None)
+                if lock is not None:
+                    with lock:
+                        if getattr(s, "pty_job", None) is None:
+                            s.pty_job = stale_job
+                elif getattr(s, "pty_job", None) is None:
+                    s.pty_job = stale_job
         if retained_tree is not None or stale_job is not None:
-            sweep_ok, sweep_detail = await asyncio.get_running_loop().run_in_executor(
+            sweep_future = asyncio.get_running_loop().run_in_executor(
                 None,
                 lambda: _sweep_captured_tree(
                     retained_tree, timeout=timeout, job=stale_job, retain_on_failure=True
                 ),
             )
+            try:
+                (sweep_ok, sweep_detail), cancelled = await _await_shielded(sweep_future)
+            except BaseException:
+                restore_retained()
+                raise
             if not sweep_ok:
-                if retained_tree is not None:
-                    _store_pinned_kill_tree(s, retained_tree)
-                if stale_job is not None and getattr(stale_job, "handle", None) is not None:
-                    lock = getattr(s, "_pty_job_lock", None)
-                    if lock is not None:
-                        with lock:
-                            if getattr(s, "pty_job", None) is None:
-                                s.pty_job = stale_job
-                    elif getattr(s, "pty_job", None) is None:
-                        s.pty_job = stale_job
+                restore_retained()
+                if cancelled:
+                    raise asyncio.CancelledError
                 return False, "retained process tree cleanup failed: " + sweep_detail
             if stale_job is not None:
                 try: stale_job.close()
                 except Exception: pass
+            if cancelled:
+                raise asyncio.CancelledError
         writer_stopped = await asyncio.get_running_loop().run_in_executor(None, s.stop_input_writer)
         if not writer_stopped:
             log(f"[{getattr(s, 'name', '?')}] input writer did not stop after session exit")

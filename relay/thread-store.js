@@ -191,48 +191,40 @@ function createThreadStore(stateDir) {
     let merged = rec;
     // Preserve distinct newly-seen turns skipped by a floating match instead of dropping them.
     if (overlap > 0 && !align.anchored) {
-      const recEntries = rec.map(r => ({ m: r, k: msgKey(r) }));
-      const unmatched = [];
+      const recPrefix = rec.slice(0, prefixLen);
+      const liveLeading = [];
       for (let i = 0; i < liveStart; i++) {
         const m = liveMain[i];
         if (!m || !String(m.text || '').trim()) continue;
         if (m.role !== 'user' && m.role !== 'assistant') continue;
-        const k = msgKey(m);
-        const recEntriesCompat = recEntries.filter(e => MuxThreads.messageCompatible
-          ? MuxThreads.messageCompatible(e.m, m, e.k, k)
-          : (e.k === k
-            && (e.k === transKey
-              || String(e.m.text || '') === String(m.text || '')
-              || String(m.text || '').startsWith(String(e.m.text || ''))
-              || String(e.m.text || '').startsWith(String(m.text || '')))));
-        if (recEntriesCompat.length) {
-          const hit = recEntriesCompat[0].m;
-          if (String(m.text || '').length > String(hit.text || '').length) {
-            hit.text = m.text;
-            hit.kind = m.kind || hit.kind;
-            changed = true;
-          }
-          continue;
-        }
-        const um = unmatched.find(r => MuxThreads.messageCompatible
-          ? MuxThreads.messageCompatible(r, m, msgKey(r), k)
-          : (msgKey(r) === k
-            && (msgKey(r) === transKey
-              || String(r.text || '') === String(m.text || '')
-              || String(m.text || '').startsWith(String(r.text || ''))
-              || String(r.text || '').startsWith(String(m.text || '')))));
-        if (um) {
-          if (String(m.text || '').length > String(um.text || '').length) {
-            um.text = m.text;
-            um.kind = m.kind || um.kind;
-          }
-          continue;
-        }
-        unmatched.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
+        liveLeading.push(m);
       }
-      if (unmatched.length) {
-        merged = rec.slice(0, prefixLen).concat(unmatched, overlapRec);
-        changed = true;
+      if (MuxThreads.mergeLeadingTurns) {
+        const before = recPrefix.slice();
+        let leadingChanged = false;
+        const leading = MuxThreads.mergeLeadingTurns(
+          recPrefix,
+          liveLeading,
+          m => {
+            leadingChanged = true;
+            return { id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' };
+          },
+          () => { leadingChanged = true; },
+          overlapRec);
+        if (leadingChanged || leading.length !== before.length
+          || leading.some((m, i) => m !== before[i])) changed = true;
+        merged = leading.concat(overlapRec);
+      } else {
+        const leading = recPrefix.slice();
+        const known = new Set(recPrefix.map(r => msgKey(r) + '\0' + String(r.text || '')));
+        for (const m of liveLeading) {
+          const full = msgKey(m) + '\0' + String(m.text || '');
+          if (known.has(full)) continue;
+          known.add(full);
+          leading.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
+          changed = true;
+        }
+        merged = leading.concat(overlapRec);
       }
     }
     for (let i = liveStart + overlap; i < liveMain.length; i++) {

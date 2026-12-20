@@ -3463,11 +3463,41 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
         sweep.assert_called_once()
         self.assertIs(sweep.call_args.args[0], tree)
 
+    async def test_pty_none_cancellation_restores_retained_tree_and_job(self):
+        tree = mock.MagicMock()
+        job = mock.MagicMock()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "pty-none-cancel-retained"
+        sess.pty = None
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        sess._pty_job_lock = None
+        sess.pty_job = job
+        sess.stop_input_writer = lambda: True
+        muxd._store_pinned_kill_tree(sess, tree)
+
+        def slow_sweep(_tree, timeout, job=None, retain_on_failure=False):
+            time.sleep(0.25)
+            return False, "still alive"
+
+        with mock.patch.object(muxd, "_sweep_captured_tree", side_effect=slow_sweep):
+            task = asyncio.create_task(muxd.terminate_session_off_loop(sess, timeout=1))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIs(sess.pinned_kill_tree, tree)
+        self.assertIs(sess.pty_job, job)
+        job.close.assert_not_called()
+
     async def test_double_cancellation_still_restores_owner_tree(self):
         class Owner:
             name = "owner-double-cancel"
             owner = True
-            owner_exit_confirmed = False
+            owner_exit_confirmed = True
             dead = False
             child_pid = 4242
 
@@ -3480,21 +3510,33 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
 
         owner = Owner()
         tree = mock.MagicMock()
+        sweep_started = threading.Event()
+        sweep_finished = threading.Event()
+        sweep_calls = {"count": 0}
 
         def slow_sweep(_tree, timeout, job=None, retain_on_failure=False):
+            sweep_calls["count"] += 1
+            sweep_started.set()
             time.sleep(0.25)
+            sweep_finished.set()
             return False, "still alive"
 
         with mock.patch.object(
             muxd, "_capture_process_tree", return_value=(tree, "")
         ), mock.patch.object(muxd, "_sweep_captured_tree", side_effect=slow_sweep):
             task = asyncio.create_task(muxd.terminate_session_off_loop(owner, timeout=1))
-            await asyncio.sleep(0.05)
+            for _ in range(100):
+                if sweep_started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(sweep_started.is_set(), "the sweep must be in flight before cancelling")
             task.cancel()
             await asyncio.sleep(0.02)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
+        self.assertEqual(sweep_calls["count"], 1)
+        self.assertTrue(sweep_finished.is_set(), "cancellation must await the shielded sweep to completion")
         self.assertIs(owner.pinned_kill_tree, tree)
         self.assertFalse(owner.dead)
 

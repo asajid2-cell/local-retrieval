@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -128,7 +129,9 @@ class LaunchScriptContractTests(unittest.TestCase):
         self.assertIn("KeysafeGrantToken", source)
         self.assertIn("canonicalOverride", source)
         self.assertIn("PositionalBinding=$false", source)
-        self.assertIn("Remove-Item -LiteralPath $grantFull", source)
+        self.assertIn("[System.IO.File]::Delete($grantFull)", source)
+        self.assertIn("[System.IO.FileShare]::Delete", source)
+        self.assertIn("[System.Text.UTF8Encoding]::new($false)", source)
         self.assertIn("-StartupHandshake", source)
         self.assertIn("unchecked((int)code)", source)
         self.assertNotIn("-KeysafeAuthorized", source)
@@ -492,6 +495,63 @@ function Stop-Process {
                              f"matching parent-bound grant should run: {good.stderr.decode(errors='replace')}")
             self.assertTrue(marker.exists(), "the keysafe override ran after grant validation")
             self.assertFalse(grant.exists(), "a valid grant is one-time and consumed immediately")
+            marker.unlink()
+            readonly_grant = Path(tempfile.gettempdir()) / f"muxd-keysafe-grant-ro-{os.getpid()}-{time.time_ns()}.txt"
+            readonly_grant.write_text(
+                f"{os.getpid()} {start_ft}\n{fake_keysafe.resolve()}\ncorrect-token\n",
+                encoding="ascii",
+            )
+            os.chmod(readonly_grant, stat.S_IREAD)
+            try:
+                failed_delete = subprocess.run(
+                    [str(readonly_grant) if x == str(grant) else x for x in base_args]
+                    + ["-KeysafeGrantToken", "correct-token"],
+                    cwd=str(temp), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+                )
+                self.assertNotEqual(failed_delete.returncode, 0,
+                                    "a grant whose exclusive consumption fails must not authorize")
+                self.assertIn("Keysafe override is disabled",
+                              (failed_delete.stdout + failed_delete.stderr).decode(errors="replace"))
+                self.assertTrue(readonly_grant.exists(), "the unconsumed grant remains on disk")
+                self.assertFalse(marker.exists(), "the override must not run when deletion fails")
+            finally:
+                try:
+                    os.chmod(readonly_grant, stat.S_IWRITE | stat.S_IREAD)
+                    readonly_grant.unlink()
+                except OSError:
+                    pass
+            concurrent_grant = Path(tempfile.gettempdir()) / f"muxd-keysafe-grant-race-{os.getpid()}-{time.time_ns()}.txt"
+            concurrent_grant.write_text(
+                f"{os.getpid()} {start_ft}\n{fake_keysafe.resolve()}\ncorrect-token\n",
+                encoding="ascii",
+            )
+            try:
+                concurrent_args = [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                    "-RuntimeRoot", str(temp), "-Keysafe", str(fake_keysafe), "-TaskChild",
+                    "-ParentPid", str(os.getpid()), "-ParentStartFileTime", start_ft,
+                    "-KeysafeGrant", str(concurrent_grant), "-KeysafeGrantToken", "correct-token",
+                ]
+                procs = [
+                    subprocess.Popen(concurrent_args, cwd=str(temp), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     creationflags=CREATE_NO_WINDOW, env=env)
+                    for _ in range(2)
+                ]
+                results = [p.communicate(timeout=30) + (p.returncode,) for p in procs]
+                successes = [r for r in results if r[2] == 0]
+                self.assertEqual(len(successes), 1,
+                                 f"exactly one concurrent consumer may use the grant: {results}")
+                self.assertFalse(concurrent_grant.exists(), "the winning consumer deleted the grant")
+                self.assertTrue(marker.exists(), "the one winning consumer ran the override")
+            finally:
+                try:
+                    concurrent_grant.unlink()
+                except OSError:
+                    pass
         finally:
             if grant is not None:
                 try:

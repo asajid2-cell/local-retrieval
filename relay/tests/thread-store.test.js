@@ -297,3 +297,37 @@ test('floating overlap keeps a longer prefix-compatible leading body', async t =
   assert.ok(msgs.some(m => /alpha completed/.test(m.text)), 'longer prefix-compatible body is kept');
   assert.ok(msgs.some(m => /new question/.test(m.text)), 'unseen turn is preserved');
 });
+
+test('floating overlap places unseen leading turns around recorded anchors in order', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ CWORD',
+    '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record with A/B/C/D stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ XWORD',
+    '❯ AWORD',
+    '❯ YWORD',
+    '⏺ BWORD',
+    '❯ CWORD',
+    '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /XWORD/.test(m.text)) && msgs.some(m => /YWORD/.test(m.text)) ? true : null;
+  }, 'leading turns stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0])
+    .filter(Boolean);
+  assert.deepEqual(order.slice(-6), ['XWORD', 'AWORD', 'YWORD', 'BWORD', 'CWORD', 'DWORD']);
+});

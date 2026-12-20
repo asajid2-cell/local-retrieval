@@ -81,13 +81,30 @@ exit $proc.ExitCode
                     $grantOwnerOk = ($recent -and $ownerMatches)
                 }
                 if ($grantParentMatches -and $inTemp -and $grantOwnerOk) {
-                    $grantLines = @(Get-Content -LiteralPath $grantFull -ErrorAction Stop)
-                    if ($grantLines.Count -ge 3 -and
-                        $grantLines[0] -eq ("$ParentPid $ParentStartFileTime") -and
-                        [string]::Equals([IO.Path]::GetFullPath($grantLines[1]), $canonicalOverride, [StringComparison]::OrdinalIgnoreCase) -and
-                        [string]::Equals($grantLines[2], $KeysafeGrantToken, [StringComparison]::Ordinal)) {
-                        $overrideAuthorized = $true
-                        try { Remove-Item -LiteralPath $grantFull -Force -ErrorAction Stop } catch {}
+                    $grantStream = $null
+                    $grantReader = $null
+                    try {
+                        $grantStream = [System.IO.File]::Open(
+                            $grantFull,
+                            [System.IO.FileMode]::Open,
+                            [System.IO.FileAccess]::ReadWrite,
+                            [System.IO.FileShare]::Delete
+                        )
+                        $grantReader = [System.IO.StreamReader]::new($grantStream)
+                        $grantText = $grantReader.ReadToEnd()
+                        $grantLines = @($grantText -split "\r?\n" | Where-Object { $_ -ne "" })
+                        if ($grantLines.Count -ge 3 -and
+                            $grantLines[0] -eq ("$ParentPid $ParentStartFileTime") -and
+                            [string]::Equals([IO.Path]::GetFullPath($grantLines[1]), $canonicalOverride, [StringComparison]::OrdinalIgnoreCase) -and
+                            [string]::Equals($grantLines[2], $KeysafeGrantToken, [StringComparison]::Ordinal)) {
+                            # Consume exclusively before authorizing: the file is deleted while this
+                            # handle denies read/write sharing, so a concurrent consumer cannot reuse it.
+                            [System.IO.File]::Delete($grantFull)
+                            $overrideAuthorized = $true
+                        }
+                    } finally {
+                        if ($grantReader -ne $null) { try { $grantReader.Dispose() } catch {} }
+                        if ($grantStream -ne $null) { try { $grantStream.Dispose() } catch {} }
                     }
                 }
             } catch {
@@ -314,7 +331,11 @@ public static class MuxdDetachedWait {
         $keysafeGrant = Join-Path $env:TEMP ("muxd-keysafe-grant-" + [guid]::NewGuid().ToString("N") + ".txt")
         $keysafeGrantToken = [guid]::NewGuid().ToString("N")
         $canonicalKeysafe = [IO.Path]::GetFullPath($effectiveKeysafe)
-        Set-Content -LiteralPath $keysafeGrant -Value @("$PID $parentStartFileTime", $canonicalKeysafe, $keysafeGrantToken) -Encoding ASCII -ErrorAction Stop
+        [System.IO.File]::WriteAllText(
+            $keysafeGrant,
+            (@("$PID $parentStartFileTime", $canonicalKeysafe, $keysafeGrantToken) -join "`r`n"),
+            [System.Text.UTF8Encoding]::new($false)
+        )
     }
     try {
         $keysafeArg = if ($KeysafeOverride) { " -Keysafe " + (Quote-WinArg $effectiveKeysafe) + " -KeysafeGrant " + (Quote-WinArg $keysafeGrant) + " -KeysafeGrantToken " + (Quote-WinArg $keysafeGrantToken) } else { "" }

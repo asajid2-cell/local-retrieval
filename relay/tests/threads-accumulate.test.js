@@ -347,6 +347,90 @@ test('floating overlap preserves a longer leading body matched by prefix', () =>
   assert.equal(out.filter(m => m.text === 'A').length, 1);
 });
 
+test('floating overlap places unseen leading turns around recorded anchors in order', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+    msg('user', 'C'),
+    msg('assistant', 'D'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'X'),
+    msg('user', 'A'),
+    msg('user', 'Y'),
+    msg('assistant', 'B'),
+    msg('user', 'C'),
+    msg('assistant', 'D'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'A', 'Y', 'B', 'C', 'D']);
+});
+
+test('large-history merge preserves the longer shared run on competing anchors', () => {
+  const s = harness();
+  const prefix = [];
+  for (let i = 0; i < 450; i++) {
+    prefix.push(msg('user', 'prefix user ' + i));
+    prefix.push(msg('assistant', 'prefix assistant ' + i));
+  }
+  const earlier = prefix.concat([
+    msg('user', 'P'), msg('user', 'X'), msg('user', 'Y'),
+    msg('user', 'A'), msg('user', 'B'), msg('user', 'C'),
+  ]);
+  const later = prefix.concat([
+    msg('user', 'A'), msg('user', 'B'), msg('user', 'C'), msg('user', 'P'),
+  ]);
+  const merged = s.mergeSeq(earlier, later);
+  assert.equal(merged.length, prefix.length + 7, 'only P is duplicated; shared A/B/C stay single');
+  assert.equal(merged.filter(m => m.text === 'A').length, 1);
+  assert.equal(merged.filter(m => m.text === 'B').length, 1);
+  assert.equal(merged.filter(m => m.text === 'C').length, 1);
+  assert.equal(merged.filter(m => m.text === 'P').length, 2);
+});
+
+test('floating leading update targets the nearest preceding compatible turn', () => {
+  const s = harness();
+  s.accumulate([
+    msg('assistant', 'Result\nalpha'),
+    msg('user', 'middle'),
+    msg('assistant', 'Result\nalpha'),
+    msg('user', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'B'),
+  ]);
+  const results = Array.from(out, m => m.text).filter((t, i) => out[i].role === 'assistant');
+  assert.deepEqual(results, ['Result\nalpha', 'Result\nalpha completed'],
+    'the older compatible turn stays intact; the nearest preceding one receives the longer body');
+  assert.equal(Array.from(out).filter(m => m.text === 'B').length, 1);
+});
+
+test('large-history hydration keeps earlier prefix ahead of unmatched later leading turn', () => {
+  const s = harness();
+  const early = [msg('user', 'continue')];
+  for (let i = 0; i < 449; i++) {
+    early.push(msg('user', 'early user ' + i));
+    early.push(msg('assistant', 'early assistant ' + i));
+  }
+  early.push(msg('user', 'continue'));
+  const recent = [];
+  for (let i = 0; i < 400; i++) {
+    recent.push(msg('user', 'recent user ' + i));
+    recent.push(msg('assistant', 'recent assistant ' + i));
+  }
+  const earlier = early.concat(recent);
+  const later = [msg('user', 'newlead')].concat(recent);
+  const merged = s.mergeSeq(earlier, later);
+  const order = Array.from(merged, m => m.text);
+  assert.deepEqual(order.slice(0, early.length), Array.from(early, m => m.text),
+    'the stored early prefix (with repeated prompts) stays ahead');
+  assert.equal(order[early.length], 'newlead', 'unmatched later leading turn lands before the overlap');
+  assert.deepEqual(order.slice(early.length + 1), Array.from(recent, m => m.text));
+  assert.equal(order.filter(t => t === 'continue').length, 2, 'early repeated prompts keep multiplicity');
+  assert.equal(order.filter(t => t === 'newlead').length, 1);
+});
+
 test('large-history merge preserves repeated occurrences and interleaved missing turns', () => {
   const s = harness();
   const base = [];
