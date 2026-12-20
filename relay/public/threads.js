@@ -511,26 +511,58 @@
     var rec = Array.isArray(recorded) ? recorded : [];
     var src = Array.isArray(live) ? live : [];
     var pos = Math.max(0, start | 0);
-    var consumed = false;
-    while (pos < src.length) {
+    var pendingMsg = rec.length && rec[rec.length - 1] && rec[rec.length - 1].role === 'user'
+      ? rec[rec.length - 1] : null;
+    var reserveAt = src.length;
+    if (pendingMsg) {
+      var rp = -1;
+      var pk = messageKey(pendingMsg), pt = String(pendingMsg.text || '');
+      for (var ri = start | 0; ri < src.length; ri++) {
+        var rm = src[ri];
+        if (rm && messageKey(rm) === pk && String(rm.text || '') === pt) rp = ri;
+      }
+      if (rp >= 0) reserveAt = rp;
+    }
+    function blockAt(at) {
+      if (at >= reserveAt) return 0;
       var best = 0;
-      var maxK = Math.min(rec.length, src.length - pos);
+      var maxK = Math.min(rec.length, src.length - at, reserveAt - at);
       for (var k = maxK; k >= 2 && !best; k--) {
-        var last = src[pos + k - 1];
+        var last = src[at + k - 1];
         if (last && last.role === 'user') continue;
         for (var j = 0; j + k <= rec.length; j++) {
           var same = true;
           for (var x = 0; x < k; x++) {
-            var r = rec[j + x], m = src[pos + x];
+            var r = rec[j + x], m = src[at + x];
             if (!r || !m || messageKey(r) !== messageKey(m)
               || String(r.text || '') !== String(m.text || '')) { same = false; break; }
           }
           if (same) { best = k; break; }
         }
       }
-      if (!best) break;
-      pos += best;
-      consumed = true;
+      return best;
+    }
+    function knownTurn(m) {
+      if (!m) return false;
+      var mk = messageKey(m), mt = String(m.text || '');
+      for (var r2 = 0; r2 < rec.length; r2++) {
+        var rr = rec[r2];
+        if (rr && messageKey(rr) === mk && String(rr.text || '') === mt) return true;
+      }
+      return false;
+    }
+    var consumed = false;
+    while (pos < src.length) {
+      var best = blockAt(pos);
+      if (best) { pos += best; consumed = true; continue; }
+      var q = pos;
+      var found = -1;
+      while (q < reserveAt && q < src.length && knownTurn(src[q])) {
+        q++;
+        if (q > pos && blockAt(q) > 0) { found = q; break; }
+      }
+      if (found > pos) { pos = found; consumed = true; continue; }
+      break;
     }
     if (consumed) {
       while (pos < src.length) {

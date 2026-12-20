@@ -560,6 +560,76 @@ test('repeated repaint with a pending prompt converges and accepts the response'
   assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'FWORD', 'GWORD']);
 });
 
+test('clipped repaint converges without duplicating pending prompts', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  const clippedLines = ['⏺ DWORD', '❯ AWORD', '⏺ BWORD', '❯ FWORD'];
+  host.sendOutput(SESSION, redraw(clippedLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'FWORD' ? true : null;
+  }, 'first clipped repaint stored');
+  host.sendOutput(SESSION, redraw(clippedLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'FWORD' ? true : null;
+  }, 'second clipped repaint converged');
+  host.sendOutput(SESSION, redraw(clippedLines.concat(['⏺ GWORD', '❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /GWORD/.test(m.text)) ? true : null;
+  }, 'clipped repaint response G stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'FWORD', 'GWORD']);
+});
+
+test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  const pendingLines = [
+    '❯ AWORD', '⏺ BWORD', '❯ CWORD', '⏺ DWORD',
+    '❯ AWORD', '⏺ BWORD', '❯ CWORD',
+  ];
+  host.sendOutput(SESSION, redraw(pendingLines.concat(['❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'CWORD' ? true : null;
+  }, 'pending C prompt stored');
+  host.sendOutput(SESSION, redraw(pendingLines.concat(['⏺ DWORD', '❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 6 && order[5] === 'DWORD' ? true : null;
+  }, 'pending C response D stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'CWORD', 'DWORD']);
+});
+
 test('floating merge reserves overlap occurrences for the caller', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

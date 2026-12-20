@@ -517,6 +517,45 @@ test('repeated repaint with a pending prompt converges and accepts the response'
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F', 'G']);
 });
 
+test('clipped repaint converges without duplicating pending prompts', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const clipped = [
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'),
+  ];
+  let out = s.accumulate(clipped);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  out = s.accumulate(clipped);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  out = s.accumulate(clipped.concat([msg('assistant', 'G')]));
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F', 'G']);
+});
+
+test('duplicate scanning reserves a pending prompt until its response arrives', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const pending = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'),
+  ];
+  let out = s.accumulate(pending);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C']);
+  out = s.accumulate(pending.concat([msg('assistant', 'D')]));
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'D']);
+  out = s.accumulate(pending.concat([msg('assistant', 'D')]));
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'D']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
