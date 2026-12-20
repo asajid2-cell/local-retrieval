@@ -1660,7 +1660,11 @@ function accumulateThreads(live, accKey){
       merged=leading.concat(overlapRec);
     }
   }
-  for(let i=liveStart+overlap;i<liveMain.length;i++){
+  let tailStart=liveStart+overlap;
+  if(window.MuxThreads && MuxThreads.skipDuplicateRepaint){
+    tailStart=MuxThreads.skipDuplicateRepaint(rec, liveMain, tailStart);
+  }
+  for(let i=tailStart;i<liveMain.length;i++){
     const m=liveMain[i];
     if(!m || !String(m.text||'').trim()) continue;
     // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id

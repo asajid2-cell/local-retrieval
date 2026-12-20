@@ -444,7 +444,7 @@
       solve(a0, mid, b0, b0 + bestJ);
       solve(mid, a1, b0 + bestJ, b1);
     }
-    solve(0, n, 0, m);
+    solve(0, n, 0, skipFrom);
     var leadMatch = new Array(m);
     for (var z = 0; z < m; z++) leadMatch[z] = -1;
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
@@ -478,6 +478,32 @@
       out.push(newTurn(leading[li++]));
     }
     return out;
+  }
+
+  // Skip exact repeated blocks at the head of a post-overlap tail (>=2 turns) so a repaint can
+  // repeat earlier history followed by genuinely new turns without duplicating the repeated block.
+  function skipDuplicateRepaint(recorded, live, start) {
+    var rec = Array.isArray(recorded) ? recorded : [];
+    var src = Array.isArray(live) ? live : [];
+    var pos = Math.max(0, start | 0);
+    while (pos < src.length) {
+      var best = 0;
+      var maxK = Math.min(rec.length, src.length - pos);
+      for (var k = maxK; k >= 2 && !best; k--) {
+        for (var j = 0; j + k <= rec.length; j++) {
+          var same = true;
+          for (var x = 0; x < k; x++) {
+            var r = rec[j + x], m = src[pos + x];
+            if (!r || !m || messageKey(r) !== messageKey(m)
+              || String(r.text || '') !== String(m.text || '')) { same = false; break; }
+          }
+          if (same) { best = k; break; }
+        }
+      }
+      if (!best) break;
+      pos += best;
+    }
+    return pos;
   }
 
   // Collapse transient spinner frames in an accumulated list so live animation ticks update one
@@ -916,6 +942,7 @@
     messageKey: messageKey,
     messageCompatible: messageCompatible,
     mergeLeadingTurns: mergeLeadingTurns,
+    skipDuplicateRepaint: skipDuplicateRepaint,
     classify: classify,
     bufferKind: bufferKind,
     blockKind: blockKind,

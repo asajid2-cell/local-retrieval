@@ -431,6 +431,35 @@ test('floating merge suppresses an exact duplicate repaint suffix independently 
   assert.deepEqual(Array.from(out, m => m.text), ['X', 'A', 'Y', 'A', 'B']);
 });
 
+test('suppressed repaint does not mutate recorded history', () => {
+  const s = harness();
+  s.accumulate([
+    msg('assistant', 'Result\nalpha'),
+    msg('assistant', 'Z'),
+    msg('assistant', 'Result\nalpha completed'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('assistant', 'X'),
+    msg('assistant', 'Result\nalpha completed'),
+    msg('assistant', 'Result\nalpha completed'),
+    msg('assistant', 'B'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Result\nalpha', 'Z', 'X', 'Result\nalpha completed', 'B']);
+});
+
+test('exact repeated block followed by a new turn collapses', () => {
+  const s = harness();
+  s.accumulate([msg('user', 'A'), msg('assistant', 'B')]);
+  const out = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

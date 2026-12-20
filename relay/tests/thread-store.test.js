@@ -373,6 +373,74 @@ test('floating leading update targets the nearest preceding compatible turn', as
   assert.ok(msgs.some(m => /new question/.test(m.text)));
 });
 
+test('suppressed repaint does not mutate recorded history', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '⏺ Result',
+    '  alpha',
+    '⏺ ZWORD',
+    '⏺ Result',
+    '  alpha completed',
+    '⏺ BWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /BWORD/.test(m.text)) && msgs.some(m => /alpha completed/.test(m.text)) ? true : null;
+  }, 'record A/Z/A+/B stored');
+  host.sendOutput(SESSION, redraw([
+    '⏺ XWORD',
+    '⏺ Result',
+    '  alpha completed',
+    '⏺ Result',
+    '  alpha completed',
+    '⏺ BWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /XWORD/.test(m.text)) ? true : null;
+  }, 'repaint leading X stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const msgs = body.leaves.flatMap(l => l.messages);
+  const norm = text => /Result[\s\S]*completed/.test(text) ? 'A+'
+    : /Result[\s\S]*alpha/.test(text) ? 'A'
+      : (text.match(/[A-Z]+WORD/) || [''])[0];
+  const seq = msgs.map(m => norm(m.text)).filter(Boolean);
+  assert.deepEqual(seq.slice(-5), ['A', 'ZWORD', 'XWORD', 'A+', 'BWORD']);
+});
+
+test('exact repeated block followed by a new turn collapses', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /BWORD/.test(m.text)) ? true : null;
+  }, 'record A/B stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ CWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /CWORD/.test(m.text)) ? true : null;
+  }, 'new C turn stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order.slice(-3), ['AWORD', 'BWORD', 'CWORD']);
+});
+
 test('floating merge reserves overlap occurrences for the caller', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
