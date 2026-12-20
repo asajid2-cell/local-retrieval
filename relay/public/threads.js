@@ -534,7 +534,12 @@
     }
     var pendingMsg = !noPending && rec.length && rec[rec.length - 1] && rec[rec.length - 1].role === 'user'
       ? rec[rec.length - 1] : null;
-    var pendingCovered = !!(pendingMsg && from > 0 && msgEq(src[from - 1], pendingMsg));
+    var prevConv = null;
+    for (var pi = from - 1; pi >= 0; pi--) {
+      var pr = src[pi] && src[pi].role;
+      if (pr === 'user' || pr === 'assistant') { prevConv = src[pi]; break; }
+    }
+    var pendingCovered = !!(pendingMsg && prevConv && msgEq(prevConv, pendingMsg));
     var reserveAt = -1;
     if (pendingMsg && !pendingCovered) {
       for (var ri = from; ri < src.length; ri++) {
@@ -547,8 +552,12 @@
       if (at >= limit) return 0;
       var maxK = Math.min(rec.length, src.length - at, limit - at);
       for (var k = maxK; k >= 2; k--) {
-        var last = src[at + k - 1];
-        if (last && last.role === 'user') continue;
+        var endOk = false;
+        for (var ei = at + k - 1; ei >= at; ei--) {
+          var erole = src[ei] && src[ei].role;
+          if (erole === 'user' || erole === 'assistant') { endOk = erole === 'assistant'; break; }
+        }
+        if (!endOk) continue;
         for (var j = 0; j + k <= rec.length; j++) {
           if (eqAt(at, j, k)) return k;
         }
@@ -570,7 +579,7 @@
     var out = [];
     var pos = from;
     var emittedNew = false;
-    var expectReply = !!(from > 0 && src[from - 1] && src[from - 1].role === 'user');
+    var expectReply = !!(prevConv && prevConv.role === 'user');
     while (pos < limit) {
       if (expectReply) {
         var rr = src[pos] && src[pos].role;

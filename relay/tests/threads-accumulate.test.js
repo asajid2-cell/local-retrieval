@@ -703,6 +703,33 @@ test('activity row matching history cannot consume the awaited reply in a duplic
   assert.deepEqual(Array.from(out, m => m.text), ['X', 'T', 'B', 'F']);
 });
 
+test('reply protection initializes across a trailing activity row', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'A'), act, msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), act,
+  ];
+  const live = rec.concat([
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'F'),
+  ]);
+  const out = s.MuxThreads.filterRepaintTail(rec, live, rec.length);
+  assert.deepEqual(Array.from(out, m => m.text), ['B', 'F']);
+});
+
+test('duplicate block ending in activity cannot consume a prompt with divergent reply', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'A'), act, msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  const live = rec.concat([msg('user', 'A'), act, msg('assistant', 'Z')]);
+  const out = s.MuxThreads.filterRepaintTail(rec, live, rec.length);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'Z']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
