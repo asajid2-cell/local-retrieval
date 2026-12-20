@@ -1557,6 +1557,26 @@ function threadsAlignOverlap(rec, live, key){
   const recKeys=rec.map(key), liveKeys=live.map(key);
   const transKey='status|\u0000transient';
   const compatible=(ri, li)=>threadsMessageCompatible(rec[ri], live[li], recKeys[ri], liveKeys[li]);
+  const novelPendingReply=(recStart, liveStart, k)=>{
+    let pending=null;
+    for(let p=rec.length-1;p>=0;p--){
+      const pr=rec[p]&&rec[p].role;
+      if(pr==='user'||pr==='assistant'){ if(pr==='user') pending=rec[p]; break; }
+    }
+    if(!pending) return false;
+    for(let x=0;x<k;x++){
+      const lm=live[liveStart+x];
+      const lr=lm&&lm.role;
+      if(lr!=='user'&&lr!=='assistant') continue;
+      if(lr!=='assistant') return false;
+      for(let r=0;r<rec.length;r++){
+        const rr=rec[r];
+        if(rr&&rr.role==='assistant'&&String(rr.text||'')===String(lm.text||'')) return false;
+      }
+      return true;
+    }
+    return false;
+  };
   let prefix=null, floating=null;
   // Prefix-anchored candidate first: the record's suffix continues at the very start of the screen.
   for(let k=maxK; k>0 && !prefix; k--){
@@ -1564,7 +1584,7 @@ function threadsAlignOverlap(rec, live, key){
     for(let x=0;x<k;x++){
       if(!compatible(rec.length-k+x, x)){ ok=false; break; }
     }
-    if(ok) prefix={ overlap:k, liveStart:0, anchored:true };
+    if(ok && !novelPendingReply(rec.length-k, 0, k)) prefix={ overlap:k, liveStart:0, anchored:true };
   }
   // Floating candidate: >=2 turns with a non-wildcard key always trusted. A single non-wildcard
   // match is allowed at an offset only when every row above it is context (never an unseen
@@ -1577,7 +1597,7 @@ function threadsAlignOverlap(rec, live, key){
         if(!compatible(rec.length-k+x, i+x)){ ok=false; break; }
         if(kr!==transKey) strong=true;
       }
-      if(!ok || !strong) continue;
+      if(!ok || !strong || novelPendingReply(rec.length-k, i, k)) continue;
       let conv=0;
       for(let cx=0;cx<k;cx++){
         const cr=live[i+cx] && live[i+cx].role;
@@ -1673,7 +1693,10 @@ function accumulateThreads(live, accKey){
     if(!m || !String(m.text||'').trim()) continue;
     // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id
     // survives a text update, so an open thought block stays open while the message below it streams.
-    merged.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
+    const row={ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' };
+    const anchorIndex=m.__beforeRec ? merged.indexOf(m.__beforeRec) : -1;
+    if(anchorIndex>=0) merged.splice(anchorIndex, 0, row);
+    else merged.push(row);
   }
   // A transient activity row is current only while it is the last row on screen; keep one tail slot
   // and update its clock text, never letting it participate in alignment.

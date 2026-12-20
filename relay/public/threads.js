@@ -575,6 +575,25 @@
     function blockAt(at, lim) {
       if (lim === undefined) lim = limit;
       if (at >= lim) return 0;
+      var remLen0 = lim - at;
+      if (remLen0 > 1) {
+        var exactFull0 = false;
+        for (var ex0 = 0; ex0 + remLen0 <= rec.length; ex0++) {
+          if (eqAt(at, ex0, remLen0)) { exactFull0 = true; break; }
+        }
+        if (!exactFull0) {
+          for (var rj0 = 0; rj0 + remLen0 <= rec.length; rj0++) {
+            var allCompat = true, anyDiff = false;
+            for (var rz0 = 0; rz0 < remLen0; rz0++) {
+              var rA0 = src[at + rz0], rB0 = rec[rj0 + rz0];
+              if (!rA0 || !rB0 || messageKey(rA0) !== messageKey(rB0)
+                || !bodyCompatible(rB0.text, rA0.text)) { allCompat = false; break; }
+              if (String(rA0.text || '') !== String(rB0.text || '')) anyDiff = true;
+            }
+            if (allCompat && anyDiff) return 0;
+          }
+        }
+      }
       var maxK = Math.min(rec.length, src.length - at, lim - at);
       for (var k = maxK; k >= 2; k--) {
         var endOk = false;
@@ -699,7 +718,16 @@
             foundAct = true;
             break;
           }
-          if (!foundAct) novelActs.push(gapLive[na]);
+          if (!foundAct) {
+            if (ng < matchP && recConv[recStartConv + ng]) {
+              var markedAct = {};
+              for (var maKey in gapLive[na]) markedAct[maKey] = gapLive[na][maKey];
+              markedAct.__beforeRec = recConv[recStartConv + ng];
+              novelActs.push(markedAct);
+            } else {
+              novelActs.push(gapLive[na]);
+            }
+          }
         }
       }
       if (matchedEnd >= src.length) return novelActs;
@@ -765,7 +793,8 @@
           for (var sx = 0; sx < sk; sx++) {
             var sr = rec[rec.length - sk + sx], sm = src[pos + sx];
             if (!sr || !sm || messageKey(sr) !== messageKey(sm)
-              || !bodyCompatible(sr.text, sm.text)) { sameS = false; break; }
+              || !bodyCompatible(sr.text, sm.text)
+              || (from !== 0 && String(sr.text || '') !== String(sm.text || ''))) { sameS = false; break; }
             if (String(sm.text || '').length > String(sr.text || '').length) pendingUpdates.push(sr, sm);
           }
           if (!sameS) continue;

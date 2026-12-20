@@ -1564,6 +1564,75 @@ test('store.observe preserves repeated turn with changed body end-to-end', t => 
   store.reset('r34-turn');
 });
 
+test('store.observe protects clipped pending reply without activity end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r35-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C')];
+  assert.equal(store.observe('r35-clip', snap, 80), true, 'initial observation changed');
+  fake = [m('assistant', 'B\nmore'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r35-clip', snap, 80), true, 'clipped observation changed');
+  const texts = () => store.list('r35-clip').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'B\nmore', 'C', 'E']);
+  assert.equal(store.observe('r35-clip', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'B\nmore', 'C', 'E']);
+  store.reset('r35-clip');
+});
+
+test('store.observe preserves repeated full turn with grown reply end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r35b-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r35-turn', snap, 80), true, 'initial observation changed');
+  fake = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E\nmore'),
+  ];
+  assert.equal(store.observe('r35-turn', snap, 80), true, 'repeated turn changed');
+  const texts = () => store.list('r35-turn').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore']);
+  assert.equal(store.observe('r35-turn', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore']);
+  store.reset('r35-turn');
+});
+
+test('store.observe preserves matched-gap novel activity and replay stability end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r35c-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r35-act', snap, 80), true, 'initial observation changed');
+  fake = [m('assistant', 'B'), m('user', 'C'), m('activity', 'T'), m('assistant', 'E')];
+  assert.equal(store.observe('r35-act', snap, 80), true, 'novel activity changed');
+  const texts = () => store.list('r35-act').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'T', 'E']);
+  assert.equal(store.observe('r35-act', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'T', 'E']);
+  store.reset('r35-act');
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

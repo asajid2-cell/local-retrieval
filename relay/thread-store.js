@@ -118,13 +118,33 @@ function createThreadStore(stateDir) {
           || String(rec[ri].text || '') === String(live[li].text || '')
           || String(live[li].text || '').startsWith(String(rec[ri].text || ''))
           || String(rec[ri].text || '').startsWith(String(live[li].text || ''))));
+    const novelPendingReply = (recStart, liveStart, k) => {
+      let pending = null;
+      for (let p = rec.length - 1; p >= 0; p--) {
+        const pr = rec[p] && rec[p].role;
+        if (pr === 'user' || pr === 'assistant') { if (pr === 'user') pending = rec[p]; break; }
+      }
+      if (!pending) return false;
+      for (let x = 0; x < k; x++) {
+        const lm = live[liveStart + x];
+        const lr = lm && lm.role;
+        if (lr !== 'user' && lr !== 'assistant') continue;
+        if (lr !== 'assistant') return false;
+        for (let r = 0; r < rec.length; r++) {
+          const rr = rec[r];
+          if (rr && rr.role === 'assistant' && String(rr.text || '') === String(lm.text || '')) return false;
+        }
+        return true;
+      }
+      return false;
+    };
     let prefix = null, floating = null;
     for (let k = maxK; k > 0 && !prefix; k--) {
       let ok = true;
       for (let x = 0; x < k; x++) {
         if (!compatible(rec.length - k + x, x)) { ok = false; break; }
       }
-      if (ok) prefix = { overlap: k, liveStart: 0, anchored: true };
+      if (ok && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
     // Floating match: >=2 turns with a non-wildcard key always trusted. A single non-wildcard match
     // is allowed at an offset only when every row above it is context (never unseen user/assistant turns).
@@ -137,7 +157,7 @@ function createThreadStore(stateDir) {
           if (!compatible(rec.length - k + x, i + x)) { ok = false; break; }
           if (kr !== transKey) strong = true;
         }
-        if (!ok || !strong) continue;
+        if (!ok || !strong || novelPendingReply(rec.length - k, i, k)) continue;
         let conv = 0;
         for (let cx = 0; cx < k; cx++) {
           const cr = live[i + cx] && live[i + cx].role;
@@ -240,7 +260,10 @@ function createThreadStore(stateDir) {
     }
     for (const m of tailMsgs) {
       if (!m || !String(m.text || '').trim()) continue;
-      merged.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
+      const row = { id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' };
+      const anchorIndex = m.__beforeRec ? merged.indexOf(m.__beforeRec) : -1;
+      if (anchorIndex >= 0) merged.splice(anchorIndex, 0, row);
+      else merged.push(row);
       changed = true;
     }
     if (live.length && msgKey(live[live.length - 1]) === transKey) {
