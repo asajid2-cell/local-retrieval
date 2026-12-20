@@ -902,6 +902,25 @@ test('recorded activity after pending prompt still enables pending-prompt protec
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
+test('floating overlap with one conversational turn plus activity is rejected', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  s.accumulate([
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), act,
+  ]);
+  const live = [
+    msg('assistant', 'D'), msg('user', 'C'), act, msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['C', 'E', 'A', 'B', 'C', 'T', 'D', 'C', 'T', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['C', 'E', 'A', 'B', 'C', 'T', 'D', 'C', 'T', 'E']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

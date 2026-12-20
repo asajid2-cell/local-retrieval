@@ -138,7 +138,12 @@ function createThreadStore(stateDir) {
           if (kr !== transKey) strong = true;
         }
         if (!ok || !strong) continue;
-        if (k === 1) {
+        let conv = 0;
+        for (let cx = 0; cx < k; cx++) {
+          const cr = live[i + cx] && live[i + cx].role;
+          if (cr === 'user' || cr === 'assistant') conv++;
+        }
+        if (k === 1 || conv <= 1) {
           let unseenTurn = false;
           for (let j = 0; j < i; j++) {
             if (live[j] && (live[j].role === 'user' || live[j].role === 'assistant')) { unseenTurn = true; break; }

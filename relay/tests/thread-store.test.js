@@ -1125,6 +1125,34 @@ test('recorded activity after pending prompt still enables pending-prompt protec
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
 });
 
+test('floating overlap with one conversational turn plus activity is rejected in store merge', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-flt-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [
+    m('user', 'C'), m('assistant', 'E'),
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), act,
+  ];
+  assert.equal(store.observe('flt-test', snap, 80), true, 'initial observation changed');
+  const live = [m('assistant', 'D'), m('user', 'C'), act, m('assistant', 'E')];
+  fake = live;
+  assert.equal(store.observe('flt-test', snap, 80), true, 'clipped observation changed');
+  const expected = ['C', 'E', 'A', 'B', 'C', 'T', 'D', 'C', 'T', 'E'];
+  assert.deepEqual(store.list('flt-test').leaves.flatMap(l => l.messages).map(x => x.text), expected);
+  assert.equal(store.observe('flt-test', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(store.list('flt-test').leaves.flatMap(l => l.messages).map(x => x.text), expected);
+  store.reset('flt-test');
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
