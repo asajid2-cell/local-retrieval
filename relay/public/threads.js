@@ -548,7 +548,8 @@
       var pr = src[pi] && src[pi].role;
       if (pr === 'user' || pr === 'assistant') { prevConv = src[pi]; break; }
     }
-    var pendingCovered = !!(pendingMsg && prevConv && msgEq(prevConv, pendingMsg));
+    var pendingCovered = !!(pendingMsg && prevConv
+      && messageCompatible(prevConv, pendingMsg));
     var reserveCandidates = [];
     if (pendingMsg && !pendingCovered) {
       for (var ri = from; ri < src.length; ri++) {
@@ -620,39 +621,67 @@
     limit = reserveAt >= 0 ? reserveAt : src.length;
     var out = [];
     var tailConv = [];
+    var tailConvSrc = [];
     for (var tc = from; tc < src.length; tc++) {
       var tcr = src[tc] && src[tc].role;
-      if (tcr === 'user' || tcr === 'assistant') tailConv.push(src[tc]);
+      if (tcr === 'user' || tcr === 'assistant') { tailConv.push(src[tc]); tailConvSrc.push(tc); }
     }
     var recConv = [];
     for (var rc = 0; rc < rec.length; rc++) {
       var rcr2 = rec[rc] && rec[rc].role;
       if (rcr2 === 'user' || rcr2 === 'assistant') recConv.push(rec[rc]);
     }
-    if (tailConv.length && tailConv.length <= recConv.length) {
+    var matchP = 0;
+    var maxP = Math.min(tailConv.length, recConv.length);
+    for (var mp = maxP; mp >= 1 && !matchP; mp--) {
       var tailSuffix = true;
-      for (var ts = 0; ts < tailConv.length; ts++) {
-        if (!msgEq(tailConv[ts], recConv[recConv.length - tailConv.length + ts])) { tailSuffix = false; break; }
+      for (var ts = 0; ts < mp; ts++) {
+        var tsr = recConv[recConv.length - mp + ts], tsm = tailConv[ts];
+        if (!tsr || !tsm || messageKey(tsr) !== messageKey(tsm)
+          || !bodyCompatible(tsr.text, tsm.text)) { tailSuffix = false; break; }
       }
-      if (tailSuffix) {
-        var liveOther = [];
-        for (var lo = from; lo < src.length; lo++) {
-          var lor = src[lo] && src[lo].role;
-          if (lor !== 'user' && lor !== 'assistant') liveOther.push(src[lo]);
-        }
-        if (!liveOther.length) return [];
-        var recOther = [];
-        for (var ro = 0; ro < rec.length; ro++) {
-          var ror = rec[ro] && rec[ro].role;
-          if (ror !== 'user' && ror !== 'assistant') recOther.push(rec[ro]);
-        }
-        var otherSame = recOther.length >= liveOther.length;
-        for (var os = 0; otherSame && os < liveOther.length; os++) {
-          if (!msgEq(liveOther[os], recOther[recOther.length - liveOther.length + os])) otherSame = false;
-        }
-        if (otherSame) return [];
-        return liveOther;
+      if (tailSuffix) matchP = mp;
+    }
+    if (matchP > 0) {
+      var recStartConv = recConv.length - matchP;
+      var tailUpdates = [];
+      for (var tu0 = 0; tu0 < matchP; tu0++) {
+        var tsr0 = recConv[recStartConv + tu0], tsm0 = tailConv[tu0];
+        if (String(tsm0.text || '').length > String(tsr0.text || '').length) tailUpdates.push(tsr0, tsm0);
       }
+      for (var tu = 0; tu < tailUpdates.length; tu += 2) {
+        var tur = tailUpdates[tu], tum = tailUpdates[tu + 1];
+        tur.text = tum.text;
+        tur.kind = tum.kind || tur.kind;
+        if (typeof onUpdate === 'function') onUpdate(tur, tum);
+      }
+      var matchedEnd = matchP === tailConv.length ? src.length : tailConvSrc[matchP - 1] + 1;
+      var liveActs = [];
+      for (var lg = from; lg < matchedEnd; lg++) {
+        var lgr = src[lg] && src[lg].role;
+        if (lgr !== 'user' && lgr !== 'assistant') liveActs.push(src[lg]);
+      }
+      var recActs = [];
+      var recConvSeen2 = 0;
+      for (var rg = 0; rg < rec.length; rg++) {
+        var rgr = rec[rg] && rec[rg].role;
+        if (rgr === 'user' || rgr === 'assistant') { recConvSeen2++; continue; }
+        if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) recActs.push(rec[rg]);
+      }
+      var skipActs = 0;
+      var maxA = Math.min(liveActs.length, recActs.length);
+      for (var ak = maxA; ak >= 1 && !skipActs; ak--) {
+        for (var rj = 0; rj + ak <= recActs.length; rj++) {
+          var actSame = true;
+          for (var ax = 0; ax < ak; ax++) {
+            if (!msgEq(liveActs[ax], recActs[rj + ax])) { actSame = false; break; }
+          }
+          if (actSame) { skipActs = ak; break; }
+        }
+      }
+      var novelActs = liveActs.slice(skipActs);
+      if (matchedEnd >= src.length) return novelActs;
+      return novelActs.concat(filterRepaintTail(rec, src, matchedEnd, noPending, onUpdate));
     }
     var pos = from;
     var emittedNew = false;
@@ -663,7 +692,7 @@
         if (rcr === 'user' || rcr === 'assistant') { replyPrev = rec[rci]; break; }
       }
     }
-    var expectReply = !!(replyPrev && replyPrev.role === 'user');
+    var expectReply = !!(replyPrev && replyPrev.role === 'user' && reserveAt < 0);
     var afterNovelPendingReply = false;
     var consumedDup = false;
     while (pos < limit) {

@@ -1004,6 +1004,77 @@ test('conversational suffix shortcut preserves novel activity rows', () => {
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
+test('conversational suffix shortcut updates a growing reply in place and persists the update', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), { role: 'activity', text: 'T', lead: '', kind: 'text' },
+    msg('assistant', 'E'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E\nmore'),
+  ];
+  let updates = 0;
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0, false, () => { updates = 1; });
+  assert.deepEqual(Array.from(first, m => m.text), []);
+  assert.equal(updates, 1, 'onUpdate signaled persistence');
+  assert.ok(rec.some(m => m.text === 'E\nmore'), 'recorded E updated in place');
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, live, 0), m => m.text), []);
+});
+
+test('activity sequence reconciliation keeps the longest ordered overlap on extension', () => {
+  const s = harness();
+  let rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), { role: 'activity', text: 'T', lead: '', kind: 'text' },
+    msg('assistant', 'E'),
+  ];
+  const base = [msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E')];
+  const live1 = base.concat([{ role: 'activity', text: 'U', lead: '', kind: 'text' }]);
+  const out1 = s.MuxThreads.filterRepaintTail(rec, live1, 0);
+  assert.deepEqual(Array.from(out1, m => m.text), ['U']);
+  rec = rec.concat(out1);
+  const live2 = base.concat([
+    { role: 'activity', text: 'U', lead: '', kind: 'text' },
+    { role: 'activity', text: 'V', lead: '', kind: 'text' },
+  ]);
+  const out2 = s.MuxThreads.filterRepaintTail(rec, live2, 0);
+  assert.deepEqual(Array.from(out2, m => m.text), ['V']);
+  rec = rec.concat(out2);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, live2, 0), m => m.text), []);
+});
+
+test('clipped context before a new conversational turn is suppressed after activity disappears', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), { role: 'activity', text: 'T', lead: '', kind: 'text' },
+    msg('assistant', 'E'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'), msg('user', 'F'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['F']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('recorded non-trailing activity is not re-emitted when a trailing activity disappears', () => {
+  const s = harness();
+  const act = (t) => ({ role: 'activity', text: t, lead: '', kind: 'text' });
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'), act('T1'),
+    msg('user', 'C'), msg('assistant', 'E'), act('T2'),
+  ];
+  const live = [
+    msg('assistant', 'B'), act('T1'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), []);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, live, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

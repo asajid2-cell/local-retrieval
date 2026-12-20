@@ -1261,6 +1261,88 @@ test('conversational suffix shortcut preserves novel activity rows', () => {
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
 });
 
+test('conversational suffix shortcut updates a growing reply in place and persists the update', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'),
+  ];
+  const live = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'E\nmore')];
+  let updates = 0;
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0, false, () => { updates = 1; });
+  assert.deepEqual(Array.from(first, x => x.text), []);
+  assert.equal(updates, 1, 'onUpdate signaled persistence');
+  assert.ok(rec.some(x => x.text === 'E\nmore'), 'recorded E updated in place');
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, live, 0), x => x.text), []);
+});
+
+test('activity sequence reconciliation keeps the longest ordered overlap on extension', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  let rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'),
+  ];
+  const base = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  const live1 = base.concat([m('activity', 'U')]);
+  const out1 = sb.MuxThreads.filterRepaintTail(rec, live1, 0);
+  assert.deepEqual(Array.from(out1, x => x.text), ['U']);
+  rec = rec.concat(out1);
+  const live2 = base.concat([m('activity', 'U'), m('activity', 'V')]);
+  const out2 = sb.MuxThreads.filterRepaintTail(rec, live2, 0);
+  assert.deepEqual(Array.from(out2, x => x.text), ['V']);
+  rec = rec.concat(out2);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, live2, 0), x => x.text), []);
+});
+
+test('clipped context before a new conversational turn is suppressed after activity disappears', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'), m('user', 'F'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, x => x.text), ['F']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
+test('recorded non-trailing activity is not re-emitted when a trailing activity disappears', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'), m('activity', 'T1'),
+    m('user', 'C'), m('assistant', 'E'), m('activity', 'T2'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('activity', 'T1'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, x => x.text), []);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, live, 0), x => x.text), []);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
