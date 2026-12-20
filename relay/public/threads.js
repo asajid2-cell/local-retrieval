@@ -490,6 +490,8 @@
       var best = 0;
       var maxK = Math.min(rec.length, src.length - pos);
       for (var k = maxK; k >= 2 && !best; k--) {
+        var last = src[pos + k - 1];
+        if (last && last.role === 'user') continue;
         for (var j = 0; j + k <= rec.length; j++) {
           var same = true;
           for (var x = 0; x < k; x++) {

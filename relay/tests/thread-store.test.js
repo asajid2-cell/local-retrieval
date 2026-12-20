@@ -441,6 +441,41 @@ test('exact repeated block followed by a new turn collapses', async t => {
   assert.deepEqual(order.slice(-3), ['AWORD', 'BWORD', 'CWORD']);
 });
 
+test('repeated repaint block preserves a prompt paired with a divergent reply', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ CWORD',
+    '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ CWORD',
+    '⏺ DWORD',
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ CWORD',
+    '⏺ EWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /EWORD/.test(m.text)) ? true : null;
+  }, 'new E reply stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'CWORD', 'EWORD']);
+});
+
 test('floating merge reserves overlap occurrences for the caller', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

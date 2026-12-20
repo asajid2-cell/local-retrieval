@@ -460,6 +460,21 @@ test('exact repeated block followed by a new turn collapses', () => {
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C']);
 });
 
+test('repeated repaint block preserves a prompt paired with a divergent reply', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
