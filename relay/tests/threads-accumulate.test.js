@@ -870,6 +870,38 @@ test('prefix-compatible historical reply is treated as novel before a pending pr
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
+test('afterNovelPendingReply survives intervening activity before the repeated prompt', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+  ];
+  const live = [
+    msg('assistant', 'D'), act, msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['D', 'T', 'C', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('recorded activity after pending prompt still enables pending-prompt protection', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), act,
+  ];
+  const live = [
+    msg('assistant', 'D'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['D', 'C', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

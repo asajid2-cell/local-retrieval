@@ -532,8 +532,17 @@
       for (var x = 0; x < len; x++) if (!msgEq(src[at + x], rec[recAt + x])) return false;
       return true;
     }
-    var pendingMsg = !noPending && rec.length && rec[rec.length - 1] && rec[rec.length - 1].role === 'user'
-      ? rec[rec.length - 1] : null;
+    var pendingMsg = null;
+    var pendingIndex = -1;
+    if (!noPending) {
+      for (var pci = rec.length - 1; pci >= 0; pci--) {
+        var pcr = rec[pci] && rec[pci].role;
+        if (pcr === 'user' || pcr === 'assistant') {
+          if (pcr === 'user') { pendingMsg = rec[pci]; pendingIndex = pci; }
+          break;
+        }
+      }
+    }
     var prevConv = null;
     for (var pi = from - 1; pi >= 0; pi--) {
       var pr = src[pi] && src[pi].role;
@@ -560,7 +569,7 @@
       }
     }
     var limit = reserveAt >= 0 ? reserveAt : src.length;
-    var base = pendingMsg ? rec.slice(0, rec.length - 1) : rec;
+    var base = pendingMsg ? rec.slice(0, pendingIndex) : rec;
     function blockAt(at) {
       if (at >= limit) return 0;
       var maxK = Math.min(rec.length, src.length - at, limit - at);
@@ -628,6 +637,13 @@
           emittedNew = true;
           expectReply = true;
           afterNovelPendingReply = false;
+          continue;
+        }
+        var ar = src[pos] && src[pos].role;
+        if (ar !== 'user' && ar !== 'assistant') {
+          out.push(src[pos]);
+          pos++;
+          emittedNew = true;
           continue;
         }
         afterNovelPendingReply = false;

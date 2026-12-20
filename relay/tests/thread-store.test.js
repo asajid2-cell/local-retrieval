@@ -1083,6 +1083,48 @@ test('prefix-compatible historical reply is treated as novel before a pending pr
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
 });
 
+test('afterNovelPendingReply survives intervening activity before the repeated prompt', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const rec = [
+    m('user', 'C'), m('assistant', 'E'),
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+  ];
+  const live = [
+    m('assistant', 'D'), act, m('user', 'C'), m('assistant', 'E'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, x => x.text), ['D', 'T', 'C', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
+test('recorded activity after pending prompt still enables pending-prompt protection', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const rec = [
+    m('user', 'C'), m('assistant', 'E'),
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), act,
+  ];
+  const live = [
+    m('assistant', 'D'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, x => x.text), ['D', 'C', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
