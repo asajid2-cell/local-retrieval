@@ -634,7 +634,25 @@
       for (var ts = 0; ts < tailConv.length; ts++) {
         if (!msgEq(tailConv[ts], recConv[recConv.length - tailConv.length + ts])) { tailSuffix = false; break; }
       }
-      if (tailSuffix) return [];
+      if (tailSuffix) {
+        var liveOther = [];
+        for (var lo = from; lo < src.length; lo++) {
+          var lor = src[lo] && src[lo].role;
+          if (lor !== 'user' && lor !== 'assistant') liveOther.push(src[lo]);
+        }
+        if (!liveOther.length) return [];
+        var recOther = [];
+        for (var ro = 0; ro < rec.length; ro++) {
+          var ror = rec[ro] && rec[ro].role;
+          if (ror !== 'user' && ror !== 'assistant') recOther.push(rec[ro]);
+        }
+        var otherSame = recOther.length >= liveOther.length;
+        for (var os = 0; otherSame && os < liveOther.length; os++) {
+          if (!msgEq(liveOther[os], recOther[recOther.length - liveOther.length + os])) otherSame = false;
+        }
+        if (otherSame) return [];
+        return liveOther;
+      }
     }
     var pos = from;
     var emittedNew = false;
@@ -664,7 +682,6 @@
         else {
           out.push(src[pos]);
           pos++;
-          emittedNew = true;
           continue;
         }
       }
@@ -682,7 +699,6 @@
         if (ar !== 'user' && ar !== 'assistant') {
           out.push(src[pos]);
           pos++;
-          emittedNew = true;
           continue;
         }
         afterNovelPendingReply = false;
@@ -728,10 +744,9 @@
       }
       out.push(src[pos]);
       var er = src[pos] && src[pos].role;
-      if (er === 'user') { expectReply = true; consumedDup = false; }
-      else if (er === 'assistant') { expectReply = false; consumedDup = false; }
+      if (er === 'user') { expectReply = true; consumedDup = false; emittedNew = true; }
+      else if (er === 'assistant') { expectReply = false; consumedDup = false; emittedNew = true; }
       pos++;
-      emittedNew = true;
     }
     if (reserveAt >= 0) {
       for (var r = reserveAt + 1; r < src.length; r++) out.push(src[r]);

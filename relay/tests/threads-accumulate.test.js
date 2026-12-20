@@ -971,6 +971,39 @@ test('consumedDup resets when a new conversational turn is emitted', () => {
   assert.deepEqual(Array.from(out, m => m.text), ['X', 'Y', 'D']);
 });
 
+test('reservation validation matches execution suppression after an activity row', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'U', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), { role: 'activity', text: 'T', lead: '', kind: 'text' },
+  ];
+  const live = [
+    act, msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['U', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
+test('conversational suffix shortcut preserves novel activity rows', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), { role: 'activity', text: 'T', lead: '', kind: 'text' },
+    msg('assistant', 'E'),
+  ];
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+    { role: 'activity', text: 'U', lead: '', kind: 'text' },
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['U']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

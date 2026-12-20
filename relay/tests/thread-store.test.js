@@ -1221,6 +1221,46 @@ test('consumedDup resets when a new conversational turn is emitted', () => {
   assert.deepEqual(Array.from(out, x => x.text), ['X', 'Y', 'D']);
 });
 
+test('reservation validation matches execution suppression after an activity row', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'),
+  ];
+  const live = [
+    m('activity', 'U'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, x => x.text), ['U', 'E']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
+test('conversational suffix shortcut preserves novel activity rows', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'E'),
+  ];
+  const live = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'), m('activity', 'U'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
+  assert.deepEqual(Array.from(first, x => x.text), ['U']);
+  const rec2 = rec.concat(first);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
