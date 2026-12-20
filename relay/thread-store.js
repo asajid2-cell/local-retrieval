@@ -229,7 +229,9 @@ function createThreadStore(stateDir) {
     }
     let tailMsgs = liveMain.slice(liveStart + overlap);
     if (MuxThreads.filterRepaintTail) {
-      tailMsgs = MuxThreads.filterRepaintTail(rec, liveMain, liveStart + overlap);
+      tailMsgs = MuxThreads.filterRepaintTail(rec, liveMain, liveStart + overlap, false, () => {
+        changed = true;
+      });
     }
     for (const m of tailMsgs) {
       if (!m || !String(m.text || '').trim()) continue;

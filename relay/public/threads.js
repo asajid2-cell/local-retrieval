@@ -520,7 +520,7 @@
   // Reconcile the observed tail against recorded history: remove exact duplicate blocks and
   // clipped recorded-context runs (ordered suffix evidence only), reserve a recorded pending user
   // prompt until its response arrives, and preserve genuinely new turns in order.
-  function filterRepaintTail(recorded, live, start, noPending) {
+  function filterRepaintTail(recorded, live, start, noPending, onUpdate) {
     var rec = Array.isArray(recorded) ? recorded : [];
     var src = Array.isArray(live) ? live : [];
     var from = Math.max(0, start | 0);
@@ -633,6 +633,7 @@
             var rUpd = matchedUpdates[mu], sUpd = matchedUpdates[mu + 1];
             rUpd.text = sUpd.text;
             rUpd.kind = sUpd.kind || rUpd.kind;
+            if (typeof onUpdate === 'function') onUpdate(rUpd, sUpd);
           }
           pos += matchedS;
           continue;

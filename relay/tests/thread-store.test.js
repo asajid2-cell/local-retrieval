@@ -1001,6 +1001,29 @@ test('clipped suffix reconciliation updates a growing assistant reply in place',
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, grown, 0), x => x.text), []);
 });
 
+test('store reports a change when a clipped suffix grows an assistant reply in place', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-grow-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('user', 'X')];
+  assert.equal(store.observe('grow-test', snap, 80), true, 'initial observation changed');
+  fake = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('assistant', 'G')];
+  assert.equal(store.observe('grow-test', snap, 80), true, 'clipped observation changed');
+  fake = [m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('assistant', 'G\nmore')];
+  assert.equal(store.observe('grow-test', snap, 80), true, 'growth-only observation changed');
+  const body = store.list('grow-test');
+  const texts = body.leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts, ['A', 'B', 'C', 'D', 'X', 'B', 'G\nmore']);
+  store.reset('grow-test');
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
