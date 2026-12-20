@@ -518,6 +518,48 @@ test('divergent-reply repaint is idempotent across repeated observations and a f
   assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'CWORD', 'EWORD', 'FWORD']);
 });
 
+test('repeated repaint with a pending prompt converges and accepts the response', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  const repaintLines = [
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ AWORD', '⏺ BWORD',
+    '❯ FWORD',
+  ];
+  const repaint = repaintLines.concat(['❯ ']);
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD', '⏺ BWORD',
+    '❯ CWORD', '⏺ DWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /DWORD/.test(m.text)) ? true : null;
+  }, 'record A/B/C/D stored');
+  host.sendOutput(SESSION, redraw(repaint));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'FWORD' ? true : null;
+  }, 'first pending repaint stored');
+  host.sendOutput(SESSION, redraw(repaint));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    const order = msgs.map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+    return order.length === 5 && order[4] === 'FWORD' ? true : null;
+  }, 'second pending repaint converged');
+  host.sendOutput(SESSION, redraw(repaintLines.concat(['⏺ GWORD', '❯ '])));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /GWORD/.test(m.text)) ? true : null;
+  }, 'assistant response G stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0]).filter(Boolean);
+  assert.deepEqual(order, ['AWORD', 'BWORD', 'CWORD', 'DWORD', 'FWORD', 'GWORD']);
+});
+
 test('floating merge reserves overlap occurrences for the caller', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

@@ -495,6 +495,28 @@ test('divergent-reply repaint is idempotent across repeated observations and a f
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E', 'F']);
 });
 
+test('repeated repaint with a pending prompt converges and accepts the response', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const repaint = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'),
+  ];
+  let out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F']);
+  out = s.accumulate(repaint.concat([msg('assistant', 'G')]));
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F', 'G']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

@@ -511,6 +511,7 @@
     var rec = Array.isArray(recorded) ? recorded : [];
     var src = Array.isArray(live) ? live : [];
     var pos = Math.max(0, start | 0);
+    var consumed = false;
     while (pos < src.length) {
       var best = 0;
       var maxK = Math.min(rec.length, src.length - pos);
@@ -529,6 +530,24 @@
       }
       if (!best) break;
       pos += best;
+      consumed = true;
+    }
+    if (consumed) {
+      while (pos < src.length) {
+        var matched = 0;
+        var maxS = Math.min(rec.length, src.length - pos);
+        for (var sk = maxS; sk >= 1 && !matched; sk--) {
+          var sameS = true;
+          for (var sx = 0; sx < sk; sx++) {
+            var rs = rec[rec.length - sk + sx], ms = src[pos + sx];
+            if (!rs || !ms || messageKey(rs) !== messageKey(ms)
+              || String(rs.text || '') !== String(ms.text || '')) { sameS = false; break; }
+          }
+          if (sameS) matched = sk;
+        }
+        if (!matched) break;
+        pos += matched;
+      }
     }
     return pos;
   }
