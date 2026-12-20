@@ -582,6 +582,12 @@
           continue;
         }
         if (rr === 'user') expectReply = false;
+        else {
+          out.push(src[pos]);
+          pos++;
+          emittedNew = true;
+          continue;
+        }
       }
       var b = blockAt(pos);
       if (b) { pos += b; continue; }

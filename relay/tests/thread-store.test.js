@@ -820,6 +820,29 @@ test('reply protection survives intervening activity rows', () => {
   assert.deepEqual(Array.from(out, x => x.text), ['X', 'T', 'B', 'F']);
 });
 
+test('activity row matching history cannot consume the awaited reply in a duplicate block', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const act = m('activity', 'T');
+  const rec = [
+    m('user', 'A'), act, m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+  ];
+  const live = [
+    m('user', 'A'), act, m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'), act, m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'F'),
+  ];
+  const out = sb.MuxThreads.filterRepaintTail(rec, live, 5);
+  assert.deepEqual(Array.from(out, x => x.text), ['X', 'T', 'B', 'F']);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

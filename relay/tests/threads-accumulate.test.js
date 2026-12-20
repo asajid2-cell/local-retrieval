@@ -685,6 +685,24 @@ test('reply protection survives intervening activity rows', () => {
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'T', 'B', 'F']);
 });
 
+test('activity row matching history cannot consume the awaited reply in a duplicate block', () => {
+  const s = harness();
+  const act = { role: 'activity', text: 'T', lead: '', kind: 'text' };
+  const rec = [
+    msg('user', 'A'), act, msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  const live = [
+    msg('user', 'A'), act, msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), act, msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'),
+  ];
+  const out = s.MuxThreads.filterRepaintTail(rec, live, 5);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'T', 'B', 'F']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
