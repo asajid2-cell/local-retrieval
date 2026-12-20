@@ -3540,6 +3540,39 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(owner.pinned_kill_tree, tree)
         self.assertFalse(owner.dead)
 
+    async def test_await_shielded_propagates_cancelled_underlying_future(self):
+        fut = asyncio.get_running_loop().create_future()
+        fut.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(muxd._await_shielded(fut), timeout=0.5)
+
+    async def test_owner_underlying_sweep_cancellation_restores_retained_tree(self):
+        class Owner:
+            name = "owner-underlying-cancel"
+            owner = True
+            owner_exit_confirmed = True
+            dead = False
+            child_pid = 4244
+
+            def __init__(self):
+                self._launch_claim = None
+                self.claim_paths = []
+
+            def kill(self, by_user=True):
+                pass
+
+        owner = Owner()
+        tree = mock.MagicMock()
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(tree, "")
+        ), mock.patch.object(
+            muxd, "_await_shielded", side_effect=asyncio.CancelledError
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await muxd.terminate_session_off_loop(owner, timeout=1)
+        self.assertIs(owner.pinned_kill_tree, tree)
+        self.assertFalse(owner.dead)
+
     def test_real_terminate_child_tree_retains_surviving_descendant_for_retry(self):
         import muxrun
 

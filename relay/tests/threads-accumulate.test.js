@@ -366,6 +366,37 @@ test('floating overlap places unseen leading turns around recorded anchors in or
   assert.deepEqual(Array.from(out, m => m.text), ['X', 'A', 'Y', 'B', 'C', 'D']);
 });
 
+test('floating overlap keeps a legitimate repeated turn separated from the overlap', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('assistant', 'X'),
+    msg('user', 'A'),
+    msg('assistant', 'Y'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['X', 'A', 'Y', 'A', 'B']);
+});
+
+test('floating overlap preserves a longer repeated leading body without mutating the overlap', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('user', 'A longer'),
+    msg('assistant', 'Y'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  assert.deepEqual(Array.from(out, m => m.text), ['A longer', 'Y', 'A', 'B']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
@@ -394,16 +425,43 @@ test('floating leading update targets the nearest preceding compatible turn', ()
     msg('assistant', 'Result\nalpha'),
     msg('user', 'middle'),
     msg('assistant', 'Result\nalpha'),
-    msg('user', 'B'),
+    msg('user', 'C'),
+    msg('assistant', 'D'),
   ]);
   const out = s.accumulate([
     msg('assistant', 'Result\nalpha completed'),
-    msg('user', 'B'),
+    msg('user', 'new question'),
+    msg('user', 'C'),
+    msg('assistant', 'D'),
   ]);
   const results = Array.from(out, m => m.text).filter((t, i) => out[i].role === 'assistant');
-  assert.deepEqual(results, ['Result\nalpha', 'Result\nalpha completed'],
+  assert.deepEqual(results, ['Result\nalpha', 'Result\nalpha completed', 'D'],
     'the older compatible turn stays intact; the nearest preceding one receives the longer body');
-  assert.equal(Array.from(out).filter(m => m.text === 'B').length, 1);
+  assert.equal(Array.from(out).filter(m => m.text === 'new question').length, 1);
+});
+
+test('floating leading turns are emitted after the remaining recorded prefix', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'T0'), msg('user', 'T1'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const zeroAnchor = s.accumulate([
+    msg('user', 'T_new'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  assert.deepEqual(Array.from(zeroAnchor, m => m.text), ['T0', 'T1', 'T_new', 'C', 'D']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'Q'),
+    msg('user', 'B'), msg('assistant', 'C'),
+  ]);
+  const postAnchor = s2.accumulate([
+    msg('user', 'A'), msg('user', 'X'),
+    msg('user', 'B'), msg('assistant', 'C'),
+  ]);
+  assert.deepEqual(Array.from(postAnchor, m => m.text), ['A', 'Q', 'X', 'B', 'C']);
 });
 
 test('large-history hydration keeps earlier prefix ahead of unmatched later leading turn', () => {

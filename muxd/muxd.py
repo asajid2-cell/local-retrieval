@@ -890,6 +890,8 @@ async def _await_shielded(future):
             result = await asyncio.shield(future)
             return result, cancelled
         except asyncio.CancelledError:
+            if future.cancelled():
+                raise
             # A second cancellation must not skip result handling/restoration; keep waiting for the
             # bounded worker future after recording that cancellation was requested.
             cancelled = True
@@ -5651,7 +5653,11 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                     owner_tree, timeout=sweep_timeout, retain_on_failure=True
                 ),
             )
-            (tree_ok, tree_detail), cancelled = await _await_shielded(sweep_future)
+            try:
+                (tree_ok, tree_detail), cancelled = await _await_shielded(sweep_future)
+            except BaseException:
+                _store_pinned_kill_tree(s, owner_tree)
+                raise
             if not tree_ok:
                 _store_pinned_kill_tree(s, owner_tree)
                 if cancelled:

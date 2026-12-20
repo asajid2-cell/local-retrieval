@@ -331,3 +331,75 @@ test('floating overlap places unseen leading turns around recorded anchors in or
     .filter(Boolean);
   assert.deepEqual(order.slice(-6), ['XWORD', 'AWORD', 'YWORD', 'BWORD', 'CWORD', 'DWORD']);
 });
+
+test('floating leading update targets the nearest preceding compatible turn', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ A',
+    '⏺ Result',
+    '  alpha',
+    '❯ middle',
+    '⏺ Result',
+    '  alpha',
+    '❯ C',
+    '⏺ D',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /D/.test(m.text)) && msgs.filter(m => /Result/.test(m.text)).length >= 2 ? true : null;
+  }, 'record with two alpha turns stored');
+  host.sendOutput(SESSION, redraw([
+    '⏺ Result',
+    '  alpha completed',
+    '❯ new question',
+    '❯ C',
+    '⏺ D',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /alpha completed/.test(m.text)) && msgs.some(m => /new question/.test(m.text)) ? true : null;
+  }, 'longer leading body and unseen question stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const msgs = body.leaves.flatMap(l => l.messages);
+  const assistants = msgs.filter(m => m.role === 'assistant').map(m => {
+    if (/Result[\s\S]*completed/.test(m.text)) return 'result-completed';
+    if (/Result[\s\S]*alpha/.test(m.text)) return 'result-alpha';
+    return 'D';
+  });
+  assert.deepEqual(assistants, ['result-alpha', 'result-completed', 'D']);
+  assert.ok(msgs.some(m => /new question/.test(m.text)));
+});
+
+test('floating overlap keeps a legitimate repeated turn separated from the overlap', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /BWORD/.test(m.text)) ? true : null;
+  }, 'record A/B stored');
+  host.sendOutput(SESSION, redraw([
+    '❯ XWORD',
+    '❯ AWORD',
+    '⏺ YWORD',
+    '❯ AWORD',
+    '⏺ BWORD',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /XWORD/.test(m.text)) && msgs.some(m => /YWORD/.test(m.text)) ? true : null;
+  }, 'leading turns stored');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const order = body.leaves.flatMap(l => l.messages)
+    .map(m => (m.text.match(/[A-Z]+WORD/) || [''])[0])
+    .filter(Boolean);
+  assert.deepEqual(order.slice(-5), ['XWORD', 'AWORD', 'YWORD', 'AWORD', 'BWORD']);
+});

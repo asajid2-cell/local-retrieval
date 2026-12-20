@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -496,15 +495,29 @@ function Stop-Process {
             self.assertTrue(marker.exists(), "the keysafe override ran after grant validation")
             self.assertFalse(grant.exists(), "a valid grant is one-time and consumed immediately")
             marker.unlink()
-            readonly_grant = Path(tempfile.gettempdir()) / f"muxd-keysafe-grant-ro-{os.getpid()}-{time.time_ns()}.txt"
-            readonly_grant.write_text(
+            blocked_grant = Path(tempfile.gettempdir()) / f"muxd-keysafe-grant-ro-{os.getpid()}-{time.time_ns()}.txt"
+            blocked_grant.write_text(
                 f"{os.getpid()} {start_ft}\n{fake_keysafe.resolve()}\ncorrect-token\n",
                 encoding="ascii",
             )
-            os.chmod(readonly_grant, stat.S_IREAD)
+            # Hold DELETE access without sharing it: the child can still open for read/write because
+            # this handle shares READ|WRITE and the child shares DELETE, but File.Delete is refused
+            # by this handle's missing delete sharing. This reaches deletion after successful validation.
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            holder = kernel32.CreateFileW(
+                str(blocked_grant), 0x00010000, 0x00000003, None, 3, 0x80, None
+            )
+            if not holder or holder == ctypes.c_void_p(-1).value:
+                raise OSError(ctypes.get_last_error(), "could not hold delete access on grant")
             try:
                 failed_delete = subprocess.run(
-                    [str(readonly_grant) if x == str(grant) else x for x in base_args]
+                    [str(blocked_grant) if x == str(grant) else x for x in base_args]
                     + ["-KeysafeGrantToken", "correct-token"],
                     cwd=str(temp), stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -514,12 +527,12 @@ function Stop-Process {
                                     "a grant whose exclusive consumption fails must not authorize")
                 self.assertIn("Keysafe override is disabled",
                               (failed_delete.stdout + failed_delete.stderr).decode(errors="replace"))
-                self.assertTrue(readonly_grant.exists(), "the unconsumed grant remains on disk")
+                self.assertTrue(blocked_grant.exists(), "the unconsumed grant remains on disk")
                 self.assertFalse(marker.exists(), "the override must not run when deletion fails")
             finally:
+                kernel32.CloseHandle(holder)
                 try:
-                    os.chmod(readonly_grant, stat.S_IWRITE | stat.S_IREAD)
-                    readonly_grant.unlink()
+                    blocked_grant.unlink()
                 except OSError:
                     pass
             concurrent_grant = Path(tempfile.gettempdir()) / f"muxd-keysafe-grant-race-{os.getpid()}-{time.time_ns()}.txt"

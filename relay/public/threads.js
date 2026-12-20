@@ -386,7 +386,20 @@
     var out = [];
     if (!n) { for (var a = 0; a < m; a++) out.push(newTurn(leading[a])); return out; }
     if (!m) return recorded.slice();
-    var recKeys = recorded.map(messageKey);
+    var skipFrom = m;
+    if (overlapRec && overlapRec.length && m) {
+      var maxD = Math.min(m, overlapRec.length);
+      for (var dlen = maxD; dlen >= 1; dlen--) {
+        var dup = true;
+        for (var d = 0; d < dlen; d++) {
+          var lmd = leading[m - dlen + d], rmd = overlapRec[d];
+          if (!lmd || !rmd || messageKey(lmd) !== messageKey(rmd)
+            || String(lmd.text || '') !== String(rmd.text || '')) { dup = false; break; }
+        }
+        if (dup) { skipFrom = m - dlen; break; }
+      }
+    }
+    var recKeys = full.map(messageKey);
     var liveKeys = leading.map(messageKey);
     var same = function (i, j) {
       return messageCompatible(full[i], leading[j], recKeys[i], liveKeys[j]);
@@ -432,28 +445,39 @@
     var leadMatch = new Array(m);
     for (var z = 0; z < m; z++) leadMatch[z] = -1;
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
+    function updateRecorded(idx, lm) {
+      var r = full[idx];
+      if (!r || !lm) return;
+      if (String(lm.text || '').length > String(r.text || '').length) {
+        r.text = lm.text; r.kind = lm.kind || r.kind;
+        if (typeof onUpdate === 'function') onUpdate(r, lm);
+      }
+    }
     var ri = 0, li = 0;
     for (var x = 0; x < anchors.length; x++) {
       var ai = anchors[x][0], bj = anchors[x][1];
       if (ai >= prefixLen) break;   // overlap anchors are emitted by the caller
       while (ri < ai) out.push(recorded[ri++]);
       while (li < bj) {
-        if (leadMatch[li] >= 0) { li++; continue; }
+        var matchIdx = leadMatch[li];
+        if (matchIdx >= prefixLen && li >= skipFrom) updateRecorded(matchIdx, leading[li]);
+        if (li >= skipFrom && matchIdx >= 0) { li++; continue; }
+        if (matchIdx >= 0 && matchIdx < prefixLen) { li++; continue; }
         out.push(newTurn(leading[li++]));
       }
       var r = recorded[ri], lm = leading[li];
-      if (String(lm.text || '').length > String(r.text || '').length) {
-        r.text = lm.text; r.kind = lm.kind || r.kind;
-        if (typeof onUpdate === 'function') onUpdate(r, lm);
-      }
+      updateRecorded(ri, lm);
       out.push(r);
       ri++; li++;
     }
+    while (ri < prefixLen) out.push(recorded[ri++]);
     while (li < m) {
-      if (leadMatch[li] >= 0) { li++; continue; }
+      var matchIdx2 = leadMatch[li];
+      if (matchIdx2 >= prefixLen && li >= skipFrom) updateRecorded(matchIdx2, leading[li]);
+      if (li >= skipFrom && matchIdx2 >= 0) { li++; continue; }
+      if (matchIdx2 >= 0 && matchIdx2 < prefixLen) { li++; continue; }
       out.push(newTurn(leading[li++]));
     }
-    while (ri < prefixLen) out.push(recorded[ri++]);
     return out;
   }
 
