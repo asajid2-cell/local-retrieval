@@ -1681,6 +1681,103 @@ test('floating activity matching is monotonic and preserves order before next ma
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'U', 'V', 'T', 'U', 'B', 'C', 'E']);
 });
 
+test('replayed activity after an unmatched recorded conversational row stays single', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'X'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('activity', 'T'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'X', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'X', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'X', 'T', 'C', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'X'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live2 = [
+    msg('user', 'A'), msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'X', 'T', 'B', 'C', 'E']);
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'X', 'T', 'B', 'C', 'E']);
+});
+
+test('activity before an overlap-duplicate suffix stays single across replay', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('activity', 'T'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('activity', 'T'),
+    msg('user', 'C'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'C', 'E']);
+});
+
+test('zero-anchor trailing floating activities order novel before matched', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('status', 'U'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('status', 'T'), msg('status', 'U'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'C', 'E']);
+});
+
+test('trailing floating span orders novel activity before matched activity', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('activity', 'U'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('activity', 'T'), msg('activity', 'U'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'B', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'B', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'U', 'B', 'C', 'E']);
+});
+
+test('mixed shortening and growth on distinct keys allows unambiguous floating overlap', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C\nmore'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('user', 'C'), msg('assistant', 'E\nmore'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C\nmore', 'E\nmore']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C\nmore', 'E\nmore']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

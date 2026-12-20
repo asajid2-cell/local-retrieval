@@ -154,17 +154,20 @@ function createThreadStore(stateDir) {
       for (let i = live.length - k; i >= 1; i--) {
         let ok = true;
         let strong = false;
-        let anyShort = false, anyLong = false;
+        const shortKeys = new Set(), longKeys = new Set();
         for (let x = 0; x < k; x++) {
           const kr = recKeys[rec.length - k + x];
           if (!compatible(rec.length - k + x, i + x)) { ok = false; break; }
-          const rlen = String((rec[rec.length - k + x] && rec[rec.length - k + x].text) || '').length;
-          const llen = String((live[i + x] && live[i + x].text) || '').length;
-          if (llen < rlen) anyShort = true;
-          if (llen > rlen) anyLong = true;
+          const rrow = rec[rec.length - k + x], lrow = live[i + x];
+          const rlen = String((rrow && rrow.text) || '').length;
+          const llen = String((lrow && lrow.text) || '').length;
+          if (llen < rlen) shortKeys.add(kr);
+          if (llen > rlen) longKeys.add(kr);
           if (kr !== transKey) strong = true;
         }
-        if (!ok || !strong || (anyShort && anyLong) || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
+        let ambiguous = false;
+        for (const sk of shortKeys) { if (longKeys.has(sk)) { ambiguous = true; break; } }
+        if (!ok || !strong || ambiguous || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
         let conv = 0;
         for (let cx = 0; cx < k; cx++) {
           const cr = live[i + cx] && live[i + cx].role;

@@ -1992,6 +1992,65 @@ test('store.observe matches blockAt greedy guard and floating activity boundarie
   store.reset('r38f');
 });
 
+test('store.observe orders trailing floating activities and allows mixed shrink/growth end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r39-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  const texts = key => store.list(key).leaves.flatMap(l => l.messages).map(x => x.text);
+
+  fake = [m('user', 'A'), m('activity', 'U'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39a', snap, 80), true);
+  fake = [m('user', 'A'), m('activity', 'T'), m('activity', 'U'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39a', snap, 80), true);
+  assert.deepEqual(texts('r39a'), ['A', 'T', 'U', 'B', 'C', 'E']);
+  assert.equal(store.observe('r39a', snap, 80), false);
+  assert.deepEqual(texts('r39a'), ['A', 'T', 'U', 'B', 'C', 'E']);
+  store.reset('r39a');
+
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C\nmore'), m('assistant', 'E')];
+  assert.equal(store.observe('r39b', snap, 80), true);
+  fake = [m('user', 'A'), m('user', 'C'), m('assistant', 'E\nmore')];
+  assert.equal(store.observe('r39b', snap, 80), true);
+  assert.deepEqual(texts('r39b'), ['A', 'B', 'C\nmore', 'E\nmore']);
+  assert.equal(store.observe('r39b', snap, 80), false);
+  assert.deepEqual(texts('r39b'), ['A', 'B', 'C\nmore', 'E\nmore']);
+  store.reset('r39b');
+
+  fake = [m('user', 'A'), m('assistant', 'X'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39c', snap, 80), true);
+  fake = [m('user', 'A'), m('activity', 'T'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39c', snap, 80), true);
+  assert.deepEqual(texts('r39c'), ['A', 'X', 'T', 'C', 'E']);
+  assert.equal(store.observe('r39c', snap, 80), false);
+  assert.deepEqual(texts('r39c'), ['A', 'X', 'T', 'C', 'E']);
+  store.reset('r39c');
+
+  fake = [m('user', 'A'), m('activity', 'T'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39d', snap, 80), true);
+  fake = [m('user', 'A'), m('activity', 'T'), m('user', 'C'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39d', snap, 80), false);
+  assert.deepEqual(texts('r39d'), ['A', 'T', 'C', 'E']);
+  assert.equal(store.observe('r39d', snap, 80), false);
+  assert.deepEqual(texts('r39d'), ['A', 'T', 'C', 'E']);
+  store.reset('r39d');
+
+  fake = [m('user', 'A'), m('status', 'U'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39e', snap, 80), true);
+  fake = [m('status', 'T'), m('status', 'U'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r39e', snap, 80), true);
+  assert.deepEqual(texts('r39e'), ['A', 'T', 'U', 'C', 'E']);
+  assert.equal(store.observe('r39e', snap, 80), false);
+  assert.deepEqual(texts('r39e'), ['A', 'T', 'U', 'C', 'E']);
+  store.reset('r39e');
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

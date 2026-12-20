@@ -463,25 +463,22 @@
         var plr = leading[pl] && leading[pl].role;
         if (plr === 'user' || plr === 'assistant') { prevLeadConv = pl; break; }
       }
-      for (var nl = az + 1; nl < m; nl++) {
+      for (var nl = az + 1; nl < skipFrom; nl++) {
         var nlr = leading[nl] && leading[nl].role;
         if (nlr === 'user' || nlr === 'assistant') { nextLeadConv = nl; break; }
       }
       if (prevLeadConv !== null && leadMatch[prevLeadConv] < 0) continue;
       if (nextLeadConv !== null && leadMatch[nextLeadConv] < 0) continue;
       var hiRec = nextLeadConv !== null ? leadMatch[nextLeadConv] : prefixLen;
-      var loRec = 0;
+      var loRec;
       if (prevLeadConv !== null) {
         loRec = leadMatch[prevLeadConv] + 1;
       } else {
+        loRec = 0;
         for (var pb = hiRec - 1; pb >= 0; pb--) {
           var pbr = full[pb] && full[pb].role;
           if (pbr === 'user' || pbr === 'assistant') { loRec = pb + 1; break; }
         }
-      }
-      for (var rc0 = loRec; rc0 < hiRec; rc0++) {
-        var rr0 = full[rc0] && full[rc0].role;
-        if (rr0 === 'user' || rr0 === 'assistant') { hiRec = rc0; break; }
       }
       var gapKey = (prevLeadConv !== null ? leadMatch[prevLeadConv] : -1)
         + ':' + (nextLeadConv !== null ? leadMatch[nextLeadConv] : prefixLen)
@@ -569,10 +566,7 @@
         if (lm2 >= skipFrom) continue;
         var lrow2 = leading[lm2];
         if (!lrow2) continue;
-        if (lrow2.role === 'user' || lrow2.role === 'assistant') {
-          if (leadMatch[lm2] < 0) out.push(newTurn(lrow2));
-          continue;
-        }
+        if (lrow2.role === 'user' || lrow2.role === 'assistant') continue;
         if (leadMatch[lm2] >= 0) {
           var ar2 = leadMatch[lm2];
           while (rc < ar2) out.push(recorded[rc++]);
@@ -619,11 +613,10 @@
     }
     var trailingLimit = skipFrom;
     if (trailingLimit > li) trailingLimit = trimTrailingDup(li, trailingLimit);
-    while (ri < prefixLen) out.push(recorded[ri++]);
-    while (li < m) {
-      if (li >= trailingLimit) { li++; continue; }
-      if (leadMatch[li] >= 0) { li++; continue; }
-      out.push(newTurn(leading[li++]));
+    if (trailingLimit > li) {
+      emitGap(ri, prefixLen, li, trailingLimit);
+    } else {
+      while (ri < prefixLen) out.push(recorded[ri++]);
     }
     return out;
   }
