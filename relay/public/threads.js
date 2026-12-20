@@ -456,6 +456,29 @@
         if (typeof onUpdate === 'function') onUpdate(r, lm);
       }
     }
+    function trimTrailingDup(from, end) {
+      var pos = end;
+      while (pos - from >= 2) {
+        var best = 0;
+        var maxK2 = Math.min(recorded.length, pos - from);
+        for (var k2 = maxK2; k2 >= 2 && !best; k2--) {
+          var last2 = leading[pos - 1];
+          if (last2 && last2.role === 'user') continue;
+          for (var j2 = 0; j2 + k2 <= recorded.length; j2++) {
+            var same2 = true;
+            for (var x2 = 0; x2 < k2; x2++) {
+              var r2 = recorded[j2 + x2], m2 = leading[pos - k2 + x2];
+              if (!r2 || !m2 || messageKey(r2) !== messageKey(m2)
+                || String(r2.text || '') !== String(m2.text || '')) { same2 = false; break; }
+            }
+            if (same2) { best = k2; break; }
+          }
+        }
+        if (!best) break;
+        pos -= best;
+      }
+      return pos;
+    }
     var ri = 0, li = 0;
     for (var x = 0; x < anchors.length; x++) {
       var ai = anchors[x][0], bj = anchors[x][1];
@@ -471,9 +494,11 @@
       out.push(r);
       ri++; li++;
     }
+    var trailingLimit = skipFrom;
+    if (trailingLimit > li) trailingLimit = trimTrailingDup(li, trailingLimit);
     while (ri < prefixLen) out.push(recorded[ri++]);
     while (li < m) {
-      if (li >= skipFrom) { li++; continue; }
+      if (li >= trailingLimit) { li++; continue; }
       if (leadMatch[li] >= 0) { li++; continue; }
       out.push(newTurn(leading[li++]));
     }

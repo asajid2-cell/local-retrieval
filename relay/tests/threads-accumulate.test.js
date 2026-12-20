@@ -475,6 +475,26 @@ test('repeated repaint block preserves a prompt paired with a divergent reply', 
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E']);
 });
 
+test('divergent-reply repaint is idempotent across repeated observations and a fresh turn', () => {
+  const s = harness();
+  const repaint = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  let out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E']);
+  out = s.accumulate(repaint);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E']);
+  out = s.accumulate(repaint.concat([msg('user', 'F')]));
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'C', 'E', 'F']);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];
