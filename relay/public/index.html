@@ -1552,9 +1552,10 @@ function threadsAlignOverlap(rec, live, key){
     }
     if(ok) prefix={ overlap:k, liveStart:0, anchored:true };
   }
-  // Floating candidate: strong evidence only (>=2 turns, at least one non-wildcard key). A single
-  // wildcard transient status at an offset must never swallow unseen user/assistant turns.
-  for(let k=maxK; k>=2 && !floating; k--){
+  // Floating candidate: >=2 turns with a non-wildcard key always trusted. A single non-wildcard
+  // match is allowed at an offset only when every row above it is context (never an unseen
+  // user/assistant turn), so a leading stale-context row cannot duplicate the real reply.
+  for(let k=maxK; k>=1 && !floating; k--){
     for(let i=live.length-k; i>=1; i--){
       let ok=true, strong=false;
       for(let x=0;x<k;x++){
@@ -1562,7 +1563,16 @@ function threadsAlignOverlap(rec, live, key){
         if(kr!==kl){ ok=false; break; }
         if(kr!=='status|\u0000transient') strong=true;
       }
-      if(ok && strong){ floating={ overlap:k, liveStart:i, anchored:false }; break; }
+      if(!ok || !strong) continue;
+      if(k===1){
+        let unseenTurn=false;
+        for(let j=0;j<i;j++){
+          if(live[j] && (live[j].role==='user' || live[j].role==='assistant')){ unseenTurn=true; break; }
+        }
+        if(unseenTurn) continue;
+      }
+      floating={ overlap:k, liveStart:i, anchored:false };
+      break;
     }
   }
   if(prefix){
@@ -1607,8 +1617,7 @@ function accumulateThreads(live, accKey){
     const r=overlapRec[i];
     const m=liveMain[liveStart+i];
     if(!r || !m) continue;
-    r.text=m.text;
-    r.kind=m.kind||r.kind;
+    if(String(m.text||'').length>=String(r.text||'').length){ r.text=m.text; r.kind=m.kind||r.kind; }
   }
   let merged=rec;
   // A floating match may skip newly-seen distinct turns above the matched tail; insert those rather

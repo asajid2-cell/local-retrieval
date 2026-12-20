@@ -115,8 +115,9 @@ function createThreadStore(stateDir) {
       }
       if (ok) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
-    // Floating match only with strong evidence: >=2 turns and at least one non-wildcard key.
-    for (let k = maxK; k >= 2 && !floating; k--) {
+    // Floating match: >=2 turns with a non-wildcard key always trusted. A single non-wildcard match
+    // is allowed at an offset only when every row above it is context (never unseen user/assistant turns).
+    for (let k = maxK; k >= 1 && !floating; k--) {
       for (let i = live.length - k; i >= 1; i--) {
         let ok = true;
         let strong = false;
@@ -126,7 +127,16 @@ function createThreadStore(stateDir) {
           if (kr !== kl) { ok = false; break; }
           if (kr !== 'status|\u0000transient') strong = true;
         }
-        if (ok && strong) { floating = { overlap: k, liveStart: i, anchored: false }; break; }
+        if (!ok || !strong) continue;
+        if (k === 1) {
+          let unseenTurn = false;
+          for (let j = 0; j < i; j++) {
+            if (live[j] && (live[j].role === 'user' || live[j].role === 'assistant')) { unseenTurn = true; break; }
+          }
+          if (unseenTurn) continue;
+        }
+        floating = { overlap: k, liveStart: i, anchored: false };
+        break;
       }
     }
     if (prefix) {
@@ -163,7 +173,10 @@ function createThreadStore(stateDir) {
       const r = overlapRec[i];
       const m = liveMain[liveStart + i];
       if (!r || !m) continue;
-      if (r.text !== m.text || (m.kind && r.kind !== m.kind)) { r.text = m.text; r.kind = m.kind || r.kind; changed = true; }
+      if (String(m.text || '').length >= String(r.text || '').length
+        && (r.text !== m.text || (m.kind && r.kind !== m.kind))) {
+        r.text = m.text; r.kind = m.kind || r.kind; changed = true;
+      }
     }
     let merged = rec;
     // Preserve distinct newly-seen turns skipped by a floating match instead of dropping them.
