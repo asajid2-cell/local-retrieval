@@ -803,6 +803,29 @@ test('extended assistant-ending clipped observation suppresses prior reply and k
   assert.deepEqual(Array.from(out, m => m.text), ['H', 'I']);
 });
 
+test('clipped suffix reconciliation updates a growing assistant reply in place', () => {
+  const s = harness();
+  let rec = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ];
+  const base = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('assistant', 'G'),
+  ];
+  const first = s.MuxThreads.filterRepaintTail(rec, base, 0);
+  assert.deepEqual(Array.from(first, m => m.text), ['B', 'G']);
+  rec = rec.concat(first);
+  const grown = base.slice(0, 3).concat([
+    msg('assistant', 'G\nmore'), msg('user', 'H'), msg('assistant', 'I'),
+  ]);
+  const out = s.MuxThreads.filterRepaintTail(rec, grown, 0);
+  assert.deepEqual(Array.from(out, m => m.text), ['H', 'I']);
+  assert.ok(rec.some(m => m.text === 'G\nmore'), 'recorded G body updated to the growing body');
+  rec = rec.concat(out);
+  assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec, grown, 0), m => m.text), []);
+});
+
 test('large-history merge preserves the longer shared run on competing anchors', () => {
   const s = harness();
   const prefix = [];

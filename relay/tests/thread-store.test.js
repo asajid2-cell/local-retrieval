@@ -973,6 +973,34 @@ test('extended assistant-ending clipped observation suppresses prior reply and k
   assert.deepEqual(Array.from(out, x => x.text), ['H', 'I']);
 });
 
+test('clipped suffix reconciliation updates a growing assistant reply in place', () => {
+  const vm = require('node:vm');
+  const sb = { window: {} };
+  sb.window = sb;
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sb);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  let rec = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'),
+  ];
+  const base = [
+    m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('assistant', 'G'),
+  ];
+  const first = sb.MuxThreads.filterRepaintTail(rec, base, 0);
+  assert.deepEqual(Array.from(first, x => x.text), ['B', 'G']);
+  rec = rec.concat(first);
+  const grown = base.slice(0, 3).concat([
+    m('assistant', 'G\nmore'), m('user', 'H'), m('assistant', 'I'),
+  ]);
+  const out = sb.MuxThreads.filterRepaintTail(rec, grown, 0);
+  assert.deepEqual(Array.from(out, x => x.text), ['H', 'I']);
+  assert.ok(rec.some(x => x.text === 'G\nmore'), 'recorded G body updated to the growing body');
+  rec = rec.concat(out);
+  assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec, grown, 0), x => x.text), []);
+});
+
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {
   const { h, host } = await boot(t);
   const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';

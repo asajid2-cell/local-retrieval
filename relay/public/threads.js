@@ -610,10 +610,15 @@
         var remLen = limit - pos;
         var maxS = Math.min(remLen, rec.length);
         var matchedS = 0;
+        var matchedUpdates = null;
         for (var sk = maxS; sk >= 1 && !matchedS; sk--) {
           var sameS = true;
+          var pendingUpdates = [];
           for (var sx = 0; sx < sk; sx++) {
-            if (!msgEq(src[pos + sx], rec[rec.length - sk + sx])) { sameS = false; break; }
+            var sr = rec[rec.length - sk + sx], sm = src[pos + sx];
+            if (!sr || !sm || messageKey(sr) !== messageKey(sm)
+              || !bodyCompatible(sr.text, sm.text)) { sameS = false; break; }
+            if (String(sm.text || '').length > String(sr.text || '').length) pendingUpdates.push(sr, sm);
           }
           if (!sameS) continue;
           var endAss = false;
@@ -621,9 +626,17 @@
             var srole = src[se] && src[se].role;
             if (srole === 'user' || srole === 'assistant') { endAss = srole === 'assistant'; break; }
           }
-          if (endAss) matchedS = sk;
+          if (endAss) { matchedS = sk; matchedUpdates = pendingUpdates; }
         }
-        if (matchedS) { pos += matchedS; continue; }
+        if (matchedS) {
+          for (var mu = 0; matchedUpdates && mu < matchedUpdates.length; mu += 2) {
+            var rUpd = matchedUpdates[mu], sUpd = matchedUpdates[mu + 1];
+            rUpd.text = sUpd.text;
+            rUpd.kind = sUpd.kind || rUpd.kind;
+          }
+          pos += matchedS;
+          continue;
+        }
       }
       var b = blockAt(pos);
       if (b) { pos += b; consumedDup = true; continue; }
