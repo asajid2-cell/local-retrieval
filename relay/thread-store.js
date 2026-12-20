@@ -138,13 +138,15 @@ function createThreadStore(stateDir) {
       }
       return false;
     };
+    let liveNovelPending = false;
+    if (novelPendingReply(rec.length, 0, live.length)) liveNovelPending = true;
     let prefix = null, floating = null;
     for (let k = maxK; k > 0 && !prefix; k--) {
       let ok = true;
       for (let x = 0; x < k; x++) {
         if (!compatible(rec.length - k + x, x)) { ok = false; break; }
       }
-      if (ok && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
+      if (ok && !liveNovelPending && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
     // Floating match: >=2 turns with a non-wildcard key always trusted. A single non-wildcard match
     // is allowed at an offset only when every row above it is context (never unseen user/assistant turns).
@@ -157,7 +159,7 @@ function createThreadStore(stateDir) {
           if (!compatible(rec.length - k + x, i + x)) { ok = false; break; }
           if (kr !== transKey) strong = true;
         }
-        if (!ok || !strong || novelPendingReply(rec.length - k, i, k)) continue;
+        if (!ok || !strong || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
         let conv = 0;
         for (let cx = 0; cx < k; cx++) {
           const cr = live[i + cx] && live[i + cx].role;
@@ -221,7 +223,7 @@ function createThreadStore(stateDir) {
       for (let i = 0; i < liveStart; i++) {
         const m = liveMain[i];
         if (!m || !String(m.text || '').trim()) continue;
-        if (m.role !== 'user' && m.role !== 'assistant') continue;
+        if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'activity') continue;
         liveLeading.push(m);
       }
       if (MuxThreads.mergeLeadingTurns) {

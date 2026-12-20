@@ -1237,7 +1237,13 @@ test('reservation validation matches execution suppression after an activity row
   ];
   const first = sb.MuxThreads.filterRepaintTail(rec, live, 0);
   assert.deepEqual(Array.from(first, x => x.text), ['U', 'E']);
-  const rec2 = rec.concat(first);
+  const rec2 = rec.slice();
+  for (const x of first) {
+    const ai = x.__beforeRec ? rec2.indexOf(x.__beforeRec) : -1;
+    if (ai >= 0) rec2.splice(ai, 0, x);
+    else rec2.push(x);
+  }
+  assert.deepEqual(Array.from(rec2, x => x.text), ['A', 'U', 'B', 'C', 'T', 'E']);
   assert.deepEqual(Array.from(sb.MuxThreads.filterRepaintTail(rec2, live, 0), x => x.text), []);
 });
 
@@ -1631,6 +1637,126 @@ test('store.observe preserves matched-gap novel activity and replay stability en
   assert.equal(store.observe('r35-act', snap, 80), false, 'identical replay unchanged');
   assert.deepEqual(texts(), ['A', 'B', 'C', 'T', 'E']);
   store.reset('r35-act');
+});
+
+test('store.observe preserves growing repeated turn followed by novel prompt end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r36a-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r36a', snap, 80), true, 'initial observation changed');
+  fake = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E'),
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E\nmore'),
+    m('user', 'F'),
+  ];
+  assert.equal(store.observe('r36a', snap, 80), true, 'repeated turn changed');
+  const texts = () => store.list('r36a').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'F']);
+  assert.equal(store.observe('r36a', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'F']);
+  store.reset('r36a');
+});
+
+test('store.observe preserves floating leading novel activity end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r36b-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r36b', snap, 80), true, 'initial observation changed');
+  fake = [m('user', 'A'), m('assistant', 'B'), m('activity', 'T'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r36b', snap, 80), true, 'floating activity changed');
+  const texts = () => store.list('r36b').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'T', 'C', 'E']);
+  assert.equal(store.observe('r36b', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'T', 'C', 'E']);
+  store.reset('r36b');
+});
+
+test('store.observe orders novel activity before known activity in same gap end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r36c-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('activity', 'U'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r36c', snap, 80), true, 'initial observation changed');
+  fake = [
+    m('assistant', 'B'), m('user', 'C'),
+    m('activity', 'T'), m('activity', 'U'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r36c', snap, 80), true, 'ordered activity changed');
+  const texts = () => store.list('r36c').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'T', 'U', 'E']);
+  assert.equal(store.observe('r36c', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'T', 'U', 'E']);
+  store.reset('r36c');
+});
+
+test('store.observe blocks floating pending-overlap mutation end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r36d-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'), m('user', 'X')];
+  assert.equal(store.observe('r36d', snap, 80), true, 'initial observation changed');
+  fake = [m('assistant', 'B\nmore'), m('user', 'C'), m('assistant', 'D'), m('user', 'X'), m('assistant', 'E')];
+  assert.equal(store.observe('r36d', snap, 80), true, 'clipped pending observation changed');
+  const texts = () => store.list('r36d').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  assert.equal(store.observe('r36d', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  store.reset('r36d');
+});
+
+test('store.observe keeps gap-0 novel activity separate from later-gap activity end-to-end', t => {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-r36e-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(m => ({ ...m })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; });
+  const store = createThreadStore(tmp);
+  const m = (role, text) => ({ role, text, lead: '', kind: 'text' });
+  const snap = { rows: ['x'], type: 'text' };
+  fake = [m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('activity', 'T'), m('assistant', 'E')];
+  assert.equal(store.observe('r36e', snap, 80), true, 'initial observation changed');
+  fake = [m('activity', 'T'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'E')];
+  assert.equal(store.observe('r36e', snap, 80), true, 'gap-0 activity changed');
+  const texts = () => store.list('r36e').leaves.flatMap(l => l.messages).map(x => x.text);
+  assert.deepEqual(texts(), ['A', 'T', 'B', 'C', 'T', 'E']);
+  assert.equal(store.observe('r36e', snap, 80), false, 'identical replay unchanged');
+  assert.deepEqual(texts(), ['A', 'T', 'B', 'C', 'T', 'E']);
+  store.reset('r36e');
 });
 
 test('duplicate scanning reserves a pending prompt until its response arrives', async t => {

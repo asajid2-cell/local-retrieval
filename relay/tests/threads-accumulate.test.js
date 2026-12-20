@@ -983,7 +983,13 @@ test('reservation validation matches execution suppression after an activity row
   ];
   const first = s.MuxThreads.filterRepaintTail(rec, live, 0);
   assert.deepEqual(Array.from(first, m => m.text), ['U', 'E']);
-  const rec2 = rec.concat(first);
+  const rec2 = rec.slice();
+  for (const x of first) {
+    const ai = x.__beforeRec ? rec2.indexOf(x.__beforeRec) : -1;
+    if (ai >= 0) rec2.splice(ai, 0, x);
+    else rec2.push(x);
+  }
+  assert.deepEqual(Array.from(rec2, m => m.text), ['A', 'U', 'B', 'C', 'T', 'E']);
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
@@ -1270,6 +1276,130 @@ test('novel inter-turn activity keeps matched-gap position and replay is stable'
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
   out = s.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
+});
+
+test('growing repeated turn followed by a novel prompt preserves the whole repeat', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E\nmore'),
+    msg('user', 'F'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'F']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'F']);
+});
+
+test('floating overlap preserves a novel activity in the leading span', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('activity', 'T'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'T', 'C', 'E']);
+});
+
+test('novel activity anchors before a known activity in the same matched gap', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('activity', 'U'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'),
+    msg('activity', 'T'), msg('activity', 'U'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'U', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'U', 'E']);
+});
+
+test('floating overlap cannot bypass pending-reply protection and mutate historical body', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'D'), msg('user', 'X'),
+  ]);
+  const live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+});
+
+test('gap-0 novel activity is not consumed by a later recorded gap activity', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('activity', 'T'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('activity', 'T'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'B', 'C', 'T', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'B', 'C', 'T', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('activity', 'T0'),
+    msg('user', 'C'), msg('activity', 'T'), msg('activity', 'T1'),
+    msg('assistant', 'E'),
+  ]);
+  let out2 = s2.accumulate([
+    msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('activity', 'T'), msg('assistant', 'E'),
+  ]);
+  assert.deepEqual(Array.from(out2, m => m.text),
+    ['A', 'T', 'B', 'T0', 'C', 'T', 'T1', 'E']);
+  out2 = s2.accumulate([
+    msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('activity', 'T'), msg('assistant', 'E'),
+  ]);
+  assert.deepEqual(Array.from(out2, m => m.text),
+    ['A', 'T', 'B', 'T0', 'C', 'T', 'T1', 'E']);
+});
+
+test('growing repeated turn followed by trailing activity preserves the whole repeat', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E\nmore'),
+    msg('activity', 'T'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'T']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'T']);
 });
 
 test('large-history merge preserves the longer shared run on competing anchors', () => {

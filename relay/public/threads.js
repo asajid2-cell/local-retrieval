@@ -451,7 +451,14 @@
     function updateRecorded(idx, lm) {
       var r = full[idx];
       if (!r || !lm) return;
-      if (String(lm.text || '').length > String(r.text || '').length) {
+      var exactLater = false;
+      for (var er = 0; er < full.length; er++) {
+        if (er === idx) continue;
+        var em = full[er];
+        if (em && em.role === lm.role && messageKey(em) === messageKey(lm)
+          && String(em.text || '') === String(lm.text || '')) { exactLater = true; break; }
+      }
+      if (!exactLater && String(lm.text || '').length > String(r.text || '').length) {
         r.text = lm.text; r.kind = lm.kind || r.kind;
         if (typeof onUpdate === 'function') onUpdate(r, lm);
       }
@@ -582,13 +589,18 @@
           if (eqAt(at, ex0, remLen0)) { exactFull0 = true; break; }
         }
         if (!exactFull0) {
-          for (var rj0 = 0; rj0 + remLen0 <= rec.length; rj0++) {
-            var allCompat = true, anyDiff = false;
-            for (var rz0 = 0; rz0 < remLen0; rz0++) {
+          for (var rj0 = 0; rj0 < rec.length; rj0++) {
+            var allCompat = true, anyDiff = false, compLen = 0;
+            for (var rz0 = 0; rz0 < remLen0 && rj0 + rz0 < rec.length; rz0++) {
               var rA0 = src[at + rz0], rB0 = rec[rj0 + rz0];
               if (!rA0 || !rB0 || messageKey(rA0) !== messageKey(rB0)
                 || !bodyCompatible(rB0.text, rA0.text)) { allCompat = false; break; }
               if (String(rA0.text || '') !== String(rB0.text || '')) anyDiff = true;
+              compLen++;
+            }
+            if (!allCompat && compLen >= 2 && anyDiff) {
+              var lastCompRole = src[at + compLen - 1] && src[at + compLen - 1].role;
+              if (lastCompRole === 'assistant') return 0;
             }
             if (allCompat && anyDiff) return 0;
           }
@@ -708,25 +720,32 @@
       var novelActs = [];
       for (var ng = 0; ng <= matchP; ng++) {
         var gapLive = liveGaps[ng];
+        var matchedForLive = [];
+        for (var na0 = 0; na0 < gapLive.length; na0++) matchedForLive.push(null);
         for (var na = 0; na < gapLive.length; na++) {
-          var foundAct = false;
           for (var ra = 0; ra < recActsAll.length; ra++) {
             if (recActUsed[ra] || !msgEq(gapLive[na], recActsAll[ra])) continue;
             var raGap = recActGaps[ra];
-            if (ng !== 0 && raGap !== ng) continue;
+            if (raGap !== ng) continue;
             recActUsed[ra] = true;
-            foundAct = true;
+            matchedForLive[na] = recActsAll[ra];
             break;
           }
-          if (!foundAct) {
-            if (ng < matchP && recConv[recStartConv + ng]) {
-              var markedAct = {};
-              for (var maKey in gapLive[na]) markedAct[maKey] = gapLive[na][maKey];
-              markedAct.__beforeRec = recConv[recStartConv + ng];
-              novelActs.push(markedAct);
-            } else {
-              novelActs.push(gapLive[na]);
-            }
+        }
+        for (var na2 = 0; na2 < gapLive.length; na2++) {
+          if (matchedForLive[na2]) continue;
+          var anchorAct = null;
+          for (var nb = na2 + 1; nb < gapLive.length; nb++) {
+            if (matchedForLive[nb]) { anchorAct = matchedForLive[nb]; break; }
+          }
+          var anchorRec = anchorAct || (ng < matchP ? recConv[recStartConv + ng] : null);
+          if (anchorRec) {
+            var markedAct = {};
+            for (var maKey in gapLive[na2]) markedAct[maKey] = gapLive[na2][maKey];
+            markedAct.__beforeRec = anchorRec;
+            novelActs.push(markedAct);
+          } else {
+            novelActs.push(gapLive[na2]);
           }
         }
       }
