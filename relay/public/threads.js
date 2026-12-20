@@ -405,6 +405,8 @@
     var recKeys = full.map(messageKey);
     var liveKeys = leading.map(messageKey);
     var same = function (i, j) {
+      var rr = full[i] && full[i].role, lr = leading[j] && leading[j].role;
+      if ((rr !== 'user' && rr !== 'assistant') || (lr !== 'user' && lr !== 'assistant')) return false;
       return messageCompatible(full[i], leading[j], recKeys[i], liveKeys[j]);
     };
     var anchors = [];
@@ -448,12 +450,34 @@
     var leadMatch = new Array(m);
     for (var z = 0; z < m; z++) leadMatch[z] = -1;
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
+    var actUsedRec = {};
+    for (var az = 0; az < m; az++) {
+      var al = leading[az];
+      if (!al || al.role === 'user' || al.role === 'assistant') continue;
+      if (az >= skipFrom) continue;
+      var prevAn = null, nextAn = null;
+      for (var aq = 0; aq < anchors.length; aq++) {
+        if (anchors[aq][1] < az) prevAn = anchors[aq];
+        else if (anchors[aq][1] > az && !nextAn) nextAn = anchors[aq];
+      }
+      var loRec = prevAn ? prevAn[0] + 1 : 0;
+      var hiRec = nextAn ? nextAn[0] : prefixLen;
+      for (var ar = loRec; ar < hiRec; ar++) {
+        var arm = full[ar];
+        if (!arm || arm.role === 'user' || arm.role === 'assistant') continue;
+        if (actUsedRec[ar]) continue;
+        if (messageKey(arm) === messageKey(al) && String(arm.text || '') === String(al.text || '')) {
+          actUsedRec[ar] = true;
+          leadMatch[az] = ar;
+          break;
+        }
+      }
+    }
     function updateRecorded(idx, lm) {
       var r = full[idx];
       if (!r || !lm) return;
       var exactLater = false;
-      for (var er = 0; er < full.length; er++) {
-        if (er === idx) continue;
+      for (var er = idx + 1; er < full.length; er++) {
         var em = full[er];
         if (em && em.role === lm.role && messageKey(em) === messageKey(lm)
           && String(em.text || '') === String(lm.text || '')) { exactLater = true; break; }
@@ -469,10 +493,18 @@
         var best = 0;
         var maxK2 = Math.min(recorded.length, pos - from);
         for (var k2 = maxK2; k2 >= 2 && !best; k2--) {
-          var last2 = leading[pos - 1];
-          if (last2 && last2.role === 'user') continue;
-          var pre2 = (pos - k2) > 0 ? leading[pos - k2 - 1] : null;
-          if (pre2 && pre2.role === 'user') continue;
+          var lastConv2 = null;
+          for (var q2 = pos - 1; q2 >= pos - k2; q2--) {
+            var q2r = leading[q2] && leading[q2].role;
+            if (q2r === 'user' || q2r === 'assistant') { lastConv2 = leading[q2]; break; }
+          }
+          if (!lastConv2 || lastConv2.role !== 'assistant') continue;
+          var preConv2 = null;
+          for (var q3 = pos - k2 - 1; q3 >= 0; q3--) {
+            var q3r = leading[q3] && leading[q3].role;
+            if (q3r === 'user' || q3r === 'assistant') { preConv2 = leading[q3]; break; }
+          }
+          if (preConv2 && preConv2.role === 'user') continue;
           for (var j2 = 0; j2 + k2 <= recorded.length; j2++) {
             var same2 = true;
             for (var x2 = 0; x2 < k2; x2++) {
@@ -498,6 +530,7 @@
         for (var ct = 0; ct < bj; ct++) {
           var cl = leading[ct], cr = recorded[prefixLen - bj + ct];
           if (leadMatch[ct] >= 0 || !cl || !cr
+            || (cl.role !== 'user' && cl.role !== 'assistant')
             || messageKey(cl) !== messageKey(cr)
             || String(cl.text || '') !== String(cr.text || '')) { clipSuffix = false; break; }
         }
@@ -589,20 +622,39 @@
           if (eqAt(at, ex0, remLen0)) { exactFull0 = true; break; }
         }
         if (!exactFull0) {
+          var liveConvSeq0 = [];
+          for (var lc0 = at; lc0 < lim; lc0++) {
+            var lcr0 = src[lc0] && src[lc0].role;
+            if (lcr0 === 'user' || lcr0 === 'assistant') liveConvSeq0.push({ row: src[lc0], idx: lc0 });
+          }
           for (var rj0 = 0; rj0 < rec.length; rj0++) {
-            var allCompat = true, anyDiff = false, compLen = 0;
-            for (var rz0 = 0; rz0 < remLen0 && rj0 + rz0 < rec.length; rz0++) {
-              var rA0 = src[at + rz0], rB0 = rec[rj0 + rz0];
-              if (!rA0 || !rB0 || messageKey(rA0) !== messageKey(rB0)
-                || !bodyCompatible(rB0.text, rA0.text)) { allCompat = false; break; }
-              if (String(rA0.text || '') !== String(rB0.text || '')) anyDiff = true;
-              compLen++;
+            var rjr0 = rec[rj0] && rec[rj0].role;
+            if (rjr0 !== 'user' && rjr0 !== 'assistant') continue;
+            var ri0 = rj0, matched0 = 0, anyDiff0 = false, lastRole0 = null, lastLiveIdx0 = -1;
+            for (var lv0 = 0; lv0 < liveConvSeq0.length && ri0 < rec.length; lv0++) {
+              while (ri0 < rec.length) {
+                var rr0 = rec[ri0] && rec[ri0].role;
+                if (rr0 === 'user' || rr0 === 'assistant') break;
+                ri0++;
+              }
+              if (ri0 >= rec.length) break;
+              var lr0 = liveConvSeq0[lv0].row, rrRow0 = rec[ri0];
+              if (!lr0 || messageKey(lr0) !== messageKey(rrRow0)
+                || !bodyCompatible(rrRow0.text, lr0.text)) break;
+              if (String(lr0.text || '') !== String(rrRow0.text || '')) anyDiff0 = true;
+              matched0++;
+              lastRole0 = lr0.role;
+              lastLiveIdx0 = liveConvSeq0[lv0].idx;
+              ri0++;
             }
-            if (!allCompat && compLen >= 2 && anyDiff) {
-              var lastCompRole = src[at + compLen - 1] && src[at + compLen - 1].role;
-              if (lastCompRole === 'assistant') return 0;
+            if (matched0 >= 2 && anyDiff0 && lastRole0 === 'assistant') {
+              var spanLen0 = lastLiveIdx0 - at + 1;
+              var exactComp0 = false;
+              for (var ex1 = 0; ex1 + spanLen0 <= rec.length; ex1++) {
+                if (eqAt(at, ex1, spanLen0)) { exactComp0 = true; break; }
+              }
+              if (!exactComp0) return 0;
             }
-            if (allCompat && anyDiff) return 0;
           }
         }
       }
@@ -703,13 +755,14 @@
         var lgEnd = lg < matchP ? tailConvSrc[lg] : matchedEnd;
         for (var lgi = lgStart; lgi < lgEnd; lgi++) {
           var lgr = src[lgi] && src[lgi].role;
-          if (lgr !== 'user' && lgr !== 'assistant') liveGaps[lg].push(src[lgi]);
+          if (lgr === 'activity') liveGaps[lg].push(src[lgi]);
         }
       }
       var recConvSeen2 = 0;
       for (var rg = 0; rg < rec.length; rg++) {
         var rgr = rec[rg] && rec[rg].role;
         if (rgr === 'user' || rgr === 'assistant') { recConvSeen2++; continue; }
+        if (rgr !== 'activity') continue;
         if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) {
           recActsAll.push(rec[rg]);
           recActGaps.push(recConvSeen2 - recStartConv);
@@ -720,15 +773,20 @@
       var novelActs = [];
       for (var ng = 0; ng <= matchP; ng++) {
         var gapLive = liveGaps[ng];
+        var gapRecIdx = [];
+        for (var gr0 = 0; gr0 < recActsAll.length; gr0++) {
+          if (recActGaps[gr0] === ng) gapRecIdx.push(gr0);
+        }
+        var matchCursor = 0;
         var matchedForLive = [];
         for (var na0 = 0; na0 < gapLive.length; na0++) matchedForLive.push(null);
         for (var na = 0; na < gapLive.length; na++) {
-          for (var ra = 0; ra < recActsAll.length; ra++) {
+          for (var gj = matchCursor; gj < gapRecIdx.length; gj++) {
+            var ra = gapRecIdx[gj];
             if (recActUsed[ra] || !msgEq(gapLive[na], recActsAll[ra])) continue;
-            var raGap = recActGaps[ra];
-            if (raGap !== ng) continue;
             recActUsed[ra] = true;
             matchedForLive[na] = recActsAll[ra];
+            matchCursor = gj + 1;
             break;
           }
         }

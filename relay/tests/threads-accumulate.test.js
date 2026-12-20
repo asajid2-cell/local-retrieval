@@ -1125,7 +1125,13 @@ test('activity LCS reconciliation keeps a novel row preceding a known row', () =
   ];
   const out = s.MuxThreads.filterRepaintTail(rec, live, 0);
   assert.deepEqual(Array.from(out, m => m.text), ['V']);
-  const rec2 = rec.concat(out);
+  const rec2 = rec.slice();
+  for (const x of out) {
+    const ai = x.__beforeRec ? rec2.indexOf(x.__beforeRec) : -1;
+    if (ai >= 0) rec2.splice(ai, 0, x);
+    else rec2.push(x);
+  }
+  assert.deepEqual(Array.from(rec2, m => m.text), ['A', 'B', 'C', 'T', 'E', 'V', 'U']);
   assert.deepEqual(Array.from(s.MuxThreads.filterRepaintTail(rec2, live, 0), m => m.text), []);
 });
 
@@ -1400,6 +1406,161 @@ test('growing repeated turn followed by trailing activity preserves the whole re
   out = s.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text),
     ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'T']);
+});
+
+test('growing repeated turn with intervening activity and trailing prompt preserves the repeat', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('activity', 'T'),
+    msg('assistant', 'E\nmore'), msg('user', 'F'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'T', 'E\nmore', 'F']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'T', 'E\nmore', 'F']);
+});
+
+test('floating merge keeps novel leading activity and does not duplicate historical assistant', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('activity', 'T'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'B', 'T', 'C', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'T', 'B', 'T', 'C', 'E']);
+});
+
+test('blockAt keeps exact duplicate suppression beside a grown tail', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'D'), msg('user', 'E'), msg('assistant', 'B\nmore'),
+  ];
+  s.accumulate(rec);
+  const live = rec.concat([
+    msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'F'),
+  ]);
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'E', 'B\nmore', 'F']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'E', 'B\nmore', 'F']);
+
+  const s2 = harness();
+  const rec2 = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'D'), msg('user', 'A\nmore'),
+  ];
+  s2.accumulate(rec2);
+  const live2 = rec2.concat([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'F'),
+  ]);
+  assert.deepEqual(Array.from(s2.accumulate(live2), m => m.text),
+    ['A', 'B', 'C', 'D', 'A\nmore', 'F']);
+});
+
+test('blockAt suppresses an exact duplicate repaint after a recorded grown repeat', () => {
+  const s = harness();
+  const rec = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'),
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E\nmore'),
+  ];
+  s.accumulate(rec);
+  const live = rec.concat([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'E'), msg('user', 'F'),
+  ]);
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'F']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'E', 'A', 'B', 'C', 'E\nmore', 'F']);
+});
+
+test('floating trailing trim respects conversational boundary beside activity rows', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'), msg('user', 'G'), msg('assistant', 'H'),
+  ]);
+  const live = [
+    msg('user', 'A'), msg('activity', 'T'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'),
+    msg('activity', 'T'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('assistant', 'D'), msg('user', 'G'), msg('assistant', 'H'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'T', 'B', 'C', 'D', 'X', 'T', 'B', 'C', 'D', 'G', 'H']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'T', 'B', 'C', 'D', 'X', 'T', 'B', 'C', 'D', 'G', 'H']);
+});
+
+test('floating merge updates a later repeated turn to a matching earlier body', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ]);
+  const live = [
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'new'), msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'new', 'C', 'D']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'new', 'C', 'D']);
+});
+
+test('activity matching within a gap is monotonic and preserves novel order', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('activity', 'U'), msg('activity', 'V'), msg('activity', 'U'),
+    msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('assistant', 'B'), msg('user', 'C'), msg('activity', 'V'),
+    msg('activity', 'T'), msg('activity', 'U'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'U', 'V', 'T', 'U', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'U', 'V', 'T', 'U', 'E']);
+});
+
+test('suffix shortcut ignores stale text context rows', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('activity', 'T'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('text', 'stale context'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'E']);
 });
 
 test('large-history merge preserves the longer shared run on competing anchors', () => {

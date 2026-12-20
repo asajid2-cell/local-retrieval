@@ -157,6 +157,7 @@ function createThreadStore(stateDir) {
         for (let x = 0; x < k; x++) {
           const kr = recKeys[rec.length - k + x];
           if (!compatible(rec.length - k + x, i + x)) { ok = false; break; }
+          if (String((live[i + x] && live[i + x].text) || '').length < String((rec[rec.length - k + x] && rec[rec.length - k + x].text) || '').length) { ok = false; break; }
           if (kr !== transKey) strong = true;
         }
         if (!ok || !strong || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
