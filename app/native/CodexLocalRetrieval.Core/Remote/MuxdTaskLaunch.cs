@@ -52,10 +52,8 @@ public static class MuxdTaskLaunch
         action = null;
         if (!TryReadExec(taskXml, out var command, out var arguments)) return false;
         if (CommandLineTokens(arguments).Any(token =>
-                string.Equals(token, "-Keysafe", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(token, "-KeysafeOverride", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(token, "-KeysafeAuthorized", StringComparison.OrdinalIgnoreCase)
-                || token.StartsWith("-Keysafe:", StringComparison.OrdinalIgnoreCase)))
+                token.StartsWith("-Key", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-TaskChild", StringComparison.OrdinalIgnoreCase)))
             return false;
 
         var image = Path.GetFileName(command);

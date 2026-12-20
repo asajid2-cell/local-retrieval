@@ -232,3 +232,35 @@ test('changed multiline turns with the same first line do not overwrite stored h
   assert.ok(assistants.some(m => /alpha/.test(m.text)), 'the first body is not overwritten');
   assert.ok(assistants.some(m => /bravo/.test(m.text)), 'the changed body is preserved as a new turn');
 });
+
+test('floating overlap keeps a divergent leading body when later turns match history', async t => {
+  const { h, host } = await boot(t);
+  const redraw = lines => '\x1b[2J\x1b[H' + lines.join('\r\n') + '\r\n';
+  host.sendOutput(SESSION, redraw([
+    '❯ q',
+    '⏺ Result',
+    '  alpha',
+    '❯ A',
+    '⏺ B',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages);
+    return msgs.some(m => /Result[\s\S]*alpha/.test(m.text)) && msgs.some(m => /B/.test(m.text)) ? true : null;
+  }, 'record with alpha, A and B stored');
+  host.sendOutput(SESSION, redraw([
+    '⏺ Result',
+    '  bravo',
+    '❯ A',
+    '⏺ B',
+    '❯ ',
+  ]));
+  await waitThreads(h, d => {
+    const msgs = (d.leaves || []).flatMap(l => l.messages).filter(m => m.role === 'assistant');
+    return msgs.some(m => /alpha/.test(m.text)) && msgs.some(m => /bravo/.test(m.text)) ? true : null;
+  }, 'leading divergent body preserved beside recorded history');
+  const body = await h.json('GET', `/api/threads/${SESSION}`);
+  const assistants = body.leaves.flatMap(l => l.messages).filter(m => m.role === 'assistant');
+  assert.ok(assistants.some(m => /alpha/.test(m.text)), 'recorded first body survives');
+  assert.ok(assistants.some(m => /bravo/.test(m.text)), 'floating-overlap divergent body is not dropped');
+});

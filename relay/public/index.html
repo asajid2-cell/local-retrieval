@@ -1637,15 +1637,15 @@ function accumulateThreads(live, accKey){
   // A floating match may skip newly-seen distinct turns above the matched tail; insert those rather
   // than dropping them. Only keys not already anywhere in the record are treated as distinct.
   if(overlap>0 && !align.anchored){
-    const known=new Set(rec.map(key));
+    const recEntries=rec.map(r=>({ m:r, k:key(r) }));
     const unmatched=[];
     for(let i=0;i<liveStart;i++){
       const m=liveMain[i];
       if(!m || !String(m.text||'').trim()) continue;
       if(m.role!=='user' && m.role!=='assistant') continue;
       const k=key(m);
-      if(known.has(k)) continue;
-      known.add(k);
+      if(recEntries.some(e=>threadsMessageCompatible(e.m, m, e.k, k))) continue;
+      if(unmatched.some(r=>threadsMessageCompatible(r, m, key(r), k))) continue;
       unmatched.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
     }
     if(unmatched.length) merged=rec.slice(0, prefixLen).concat(unmatched, overlapRec);

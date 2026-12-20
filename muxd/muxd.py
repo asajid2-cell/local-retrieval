@@ -792,7 +792,7 @@ def _capture_error_kind(error):
         return "PIN_FAILED"
     return "CAPTURE_FAILED"
 
-def _sweep_captured_tree(child, timeout=8, job=None):
+def _sweep_captured_tree(child, timeout=8, job=None, retain_on_failure=False):
     """Terminate the pinned tree (and optional Windows job) and report only verified-empty."""
     if child is None and job is None:
         return False, "no captured process tree"
@@ -838,7 +838,7 @@ def _sweep_captured_tree(child, timeout=8, job=None):
         except Exception as error:
             stopped = False
             detail = f"session job verification failed: {error}"
-    if child is not None:
+    if child is not None and (stopped or not retain_on_failure):
         try:
             child.close()
         except Exception:
@@ -846,6 +846,30 @@ def _sweep_captured_tree(child, timeout=8, job=None):
     if stopped:
         return True, "process tree exited"
     return False, detail or "one or more process descendants remained alive"
+
+def _take_pinned_kill_tree(session):
+    lock = getattr(session, "_kill_tree_lock", None)
+    if lock is not None:
+        with lock:
+            tree = getattr(session, "pinned_kill_tree", None)
+            session.pinned_kill_tree = None
+            return tree
+    tree = getattr(session, "pinned_kill_tree", None)
+    try:
+        session.pinned_kill_tree = None
+    except Exception:
+        pass
+    return tree
+
+def _store_pinned_kill_tree(session, tree):
+    if tree is None:
+        return
+    lock = getattr(session, "_kill_tree_lock", None)
+    if lock is not None:
+        with lock:
+            session.pinned_kill_tree = tree
+    else:
+        session.pinned_kill_tree = tree
 
 def _release_pty_resources(pty, deadline=None):
     """Close pywinpty transport and release the native pseudoconsole handle."""
@@ -3500,6 +3524,8 @@ class Session:
         self.child_pid = 0
         self.pty_job = None
         self._pty_job_lock = threading.Lock()
+        self.pinned_kill_tree = None
+        self._kill_tree_lock = threading.Lock()
         self.pty_containment = "none"
         self.child_start_token = ""
         # The child app's own tab title (OSC 0/1/2, reported by the tee). Display only: `name` stays the
@@ -4065,6 +4091,8 @@ class OwnerSession:
         self.child_pid = 0
         self.pty_job = None
         self._pty_job_lock = threading.Lock()
+        self.pinned_kill_tree = None
+        self._kill_tree_lock = threading.Lock()
         self.pty_containment = "none"
         self.child_start_token = ""
         # The child app's own tab title (OSC 0/1/2, reported by the tee). Display only: `name` stays the
@@ -5515,9 +5543,13 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
         # failed capture is NOT proof of containment, so do not kill or ack success in that case.
         owner_pid = int(getattr(s, "child_pid", 0) or 0)
         owner_token = str(getattr(s, "child_start_token", "") or "")
-        owner_tree, capture_error = await asyncio.get_running_loop().run_in_executor(
-            None, _capture_process_tree, owner_pid, owner_token
-        )
+        retained_tree = _take_pinned_kill_tree(s)
+        if retained_tree is not None:
+            owner_tree, capture_error = retained_tree, ""
+        else:
+            owner_tree, capture_error = await asyncio.get_running_loop().run_in_executor(
+                None, _capture_process_tree, owner_pid, owner_token
+            )
         if capture_error:
             log(f"[{getattr(s, 'name', '?')}] owner tree capture failed: {capture_error}")
             kind = _capture_error_kind(capture_error)
@@ -5550,10 +5582,19 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                     release_session_claim(s)
                 return True, "owner confirmed exit; descendants_unverified (no process id was captured)"
             return False, "visible local owner process tree could not be verified: " + capture_error
+        sweep_started = False
         try:
             try:
                 s.kill(by_user=by_user)
             except Exception as e:
+                if retained_tree is not None:
+                    _store_pinned_kill_tree(s, owner_tree)
+                else:
+                    try:
+                        owner_tree.close()
+                    except Exception:
+                        pass
+                owner_tree = None
                 return False, f"owner stop request failed: {e}"
             deadline = time.monotonic() + max(0.1, timeout)
             owner_error = ""
@@ -5567,24 +5608,43 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                     break
                 await asyncio.sleep(0.05)
             sweep_timeout = max(0.1, min(2.0, float(timeout)))
-            tree_ok, tree_detail = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: _sweep_captured_tree(owner_tree, timeout=sweep_timeout)
+            sweep_started = True
+            sweep_future = asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: _sweep_captured_tree(
+                    owner_tree, timeout=sweep_timeout, retain_on_failure=True
+                ),
             )
+            cancelled = False
+            try:
+                tree_ok, tree_detail = await asyncio.shield(sweep_future)
+            except asyncio.CancelledError:
+                cancelled = True
+                tree_ok, tree_detail = await sweep_future
             if not tree_ok:
+                _store_pinned_kill_tree(s, owner_tree)
+                if cancelled:
+                    raise asyncio.CancelledError
                 if owner_error:
                     return False, owner_error + "; process tree cleanup failed: " + tree_detail
                 return False, "visible local owner left child processes alive: " + tree_detail
             s.dead = True
             if release_claim_on_success:
                 release_session_claim(s)
+            if cancelled:
+                raise asyncio.CancelledError
             if owner_error:
                 return True, owner_error + "; forced process-tree cleanup verified gone"
             return True, "owner exited; process tree verified gone"
         finally:
-            try:
-                owner_tree.close()
-            except Exception:
-                pass
+            if not sweep_started and owner_tree is not None:
+                if retained_tree is not None:
+                    _store_pinned_kill_tree(s, owner_tree)
+                else:
+                    try:
+                        owner_tree.close()
+                    except Exception:
+                        pass
 
     pty = getattr(s, "pty", None)
     pid = int(getattr(pty, "pid", 0) or 0) if pty is not None else 0
@@ -5616,6 +5676,7 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             job = getattr(s, "pty_job", None)
             s.pty_job = None
     containment = str(getattr(s, "pty_containment", "job" if job is not None else "none") or "none")
+    retained_tree = _take_pinned_kill_tree(s)
     child_token = str(getattr(s, "child_start_token", "") or "")
 
     def terminate_and_verify():
@@ -5624,12 +5685,20 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
         # Snapshot the whole tree BEFORE pty.terminate kills the root and reparents its children.
         # Fail closed: without a pinned tree or job we cannot prove descendants are gone, so do not
         # kill the root and later acknowledge a potentially orphaned child.
-        captured_tree, capture_error = _capture_process_tree(pid, child_token)
+        captured_tree = retained_tree
+        if captured_tree is not None:
+            capture_error = ""
+        else:
+            captured_tree, capture_error = _capture_process_tree(pid, child_token)
         if capture_error:
             log(f"[{getattr(s, 'name', '?')}] PTY tree capture failed: {capture_error}")
             kind = _capture_error_kind(capture_error)
             if job is None:
-                if kind in ("ROOT_GONE", "NO_PID"):
+                if kind == "NO_PID":
+                    return False, (
+                        "PTY process root id is unavailable; cannot verify exit: " + capture_error
+                    ), True, None
+                if kind == "ROOT_GONE":
                     # The root is already gone and no job exists to verify descendants. Finish the
                     # teardown with an explicit unverified-descendants warning rather than wedging
                     # the row forever.
@@ -5640,13 +5709,24 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                     _release_pty_resources(pty, deadline=deadline)
                     cleanup_timeout = max(1.0, deadline - time.monotonic())
                     if not _release_pty_conhosts(pty, getattr(s, "name", "?"), timeout=cleanup_timeout):
-                        return False, "ConPTY host process is still alive after termination", False
+                        return False, "ConPTY host process is still alive after termination", False, None
                     return True, (
                         "PTY process root already gone; descendants_unverified "
                         f"(pty_containment={containment}): " + capture_error
-                    ), False
-                return False, "PTY process tree could not be verified: " + capture_error, True
-            # A job exists: it remains the containment handle even when the pinned tree failed.
+                    ), False, None
+                return False, "PTY process tree could not be verified: " + capture_error, True, None
+            # A job exists. Root-gone can still sweep the job, but any capture failure that leaves
+            # descendants outside the job unverifiable must fail closed rather than returning a
+            # job-only success while a pre-assignment child could still be running.
+            if kind == "NO_PID":
+                return False, (
+                    "PTY process root id is unavailable; cannot verify exit: " + capture_error
+                ) + f" (pty_containment={containment})", True, None
+            if kind in ("PIN_FAILED", "CAPTURE_FAILED", "IDENTITY_MISMATCH", "IDENTITY_UNVERIFIED"):
+                return False, (
+                    "PTY process tree could not be verified (capture failed before containment): "
+                    + capture_error
+                ) + f" (pty_containment={containment})", True, None
             try:
                 pty.terminate(force=True)
             except Exception as e:
@@ -5656,7 +5736,7 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             if not stopped:
                 return False, (
                     detail or ("PTY process tree could not be verified: " + capture_error)
-                ) + f" (pty_containment={containment})", True
+                ) + f" (pty_containment={containment})", True, None
         else:
             try:
                 pty.terminate(force=True)
@@ -5664,23 +5744,33 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                 terminate_error = e
             remaining = deadline - time.monotonic()
             stopped, detail = _sweep_captured_tree(
-                captured_tree, timeout=max(0.1, remaining), job=job
+                captured_tree,
+                timeout=max(0.1, remaining),
+                job=job,
+                retain_on_failure=True,
             )
             if not stopped:
-                return False, detail, True
+                return False, detail, True, captured_tree
         if terminate_error is not None and pid <= 0:
-            return False, f"PTY termination failed: {terminate_error}", True
+            return False, f"PTY termination failed: {terminate_error}", True, None
         _release_pty_resources(pty, deadline=deadline)
         cleanup_timeout = max(1.0, deadline - time.monotonic())
         if not _release_pty_conhosts(pty, getattr(s, "name", "?"), timeout=cleanup_timeout):
-            return False, "ConPTY host process is still alive after termination", False
-        return True, "process exited", False
+            return False, "ConPTY host process is still alive after termination", False, None
+        return True, "process exited", False, None
 
-    result = await asyncio.get_running_loop().run_in_executor(
+    result_future = asyncio.get_running_loop().run_in_executor(
         None,
         terminate_and_verify,
     )
-    if result[0]:
+    cancelled = False
+    try:
+        result = await asyncio.shield(result_future)
+    except asyncio.CancelledError:
+        cancelled = True
+        result = await result_future
+    ok, detail, retryable, retained_after = result
+    if ok:
         if s.pty is pty:
             s.pty = None
         if job is not None:
@@ -5695,8 +5785,10 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
             log(f"[{getattr(s, 'name', '?')}] input writer did not stop after process exit")
         if release_claim_on_success:
             release_session_claim(s)
-    elif result[2] and s.pty is pty:
+    elif retryable and s.pty is pty:
         s.dead = False
+        if retained_after is not None:
+            _store_pinned_kill_tree(s, retained_after)
         if job is not None and getattr(job, "handle", None) is not None:
             lock = getattr(s, "_pty_job_lock", None)
             if lock is not None:
@@ -5705,12 +5797,17 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
                         s.pty_job = job
             elif getattr(s, "pty_job", None) is None:
                 s.pty_job = job
-    elif job is not None:
-        try:
-            job.close()
-        except Exception:
-            pass
-    return result[0], result[1]
+    else:
+        if retained_after is not None:
+            _store_pinned_kill_tree(s, retained_after)
+        if job is not None:
+            try:
+                job.close()
+            except Exception:
+                pass
+    if cancelled:
+        raise asyncio.CancelledError
+    return ok, detail
 
 
 async def main():

@@ -296,6 +296,7 @@
         detail: outcome.detail,
         tookOver: tookOver,
       };
+      if (outcome.attach && typeof outcome.attach === 'object') result.attach = outcome.attach;
       if (outcome.status === 'done') {
         result.state = 'done';
         result.detail = (outcome.detail || 'mux session started')

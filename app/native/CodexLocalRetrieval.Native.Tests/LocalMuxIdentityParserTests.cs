@@ -44,6 +44,29 @@ public class LocalMuxIdentityParserTests
     }
 
     [TestMethod]
+    public void AliasesAreCheckedEvenWhenRowCarriesADifferentConcreteSessionId()
+    {
+        var rotated = "{\"list\":[{\"name\":\"demo\",\"alive\":true,\"sessionId\":\"sid-new\",\"aliases\":[\"sid-old\"]}]}";
+        Assert.AreEqual(LocalMuxIdentity.Live,
+            LocalMuxIdentityParser.Classify(rotated, "demo", "sid-old"));
+        Assert.AreEqual(LocalMuxIdentity.Live,
+            LocalMuxIdentityParser.Classify(rotated, "demo", "sid-other", new[] { "sid-old" }));
+    }
+
+    [TestMethod]
+    public void ExpectedAliasesWithoutAPrimaryIdStillClassify()
+    {
+        var row = "{\"list\":[{\"name\":\"demo\",\"alive\":true,\"sessionId\":\"sid-1\",\"aliases\":[\"alias-a\"]}]}";
+        Assert.AreEqual(LocalMuxIdentity.Live,
+            LocalMuxIdentityParser.Classify(row, "demo", null, new[] { "alias-a" }));
+        Assert.AreEqual(LocalMuxIdentity.Mismatch,
+            LocalMuxIdentityParser.Classify(row, "demo", null, new[] { "alias-z" }));
+        var noId = "{\"list\":[{\"name\":\"demo\",\"alive\":true,\"aliases\":[\"alias-a\"]}]}";
+        Assert.AreEqual(LocalMuxIdentity.Unverifiable,
+            LocalMuxIdentityParser.Classify(noId, "demo", null, new[] { "alias-z" }));
+    }
+
+    [TestMethod]
     public void LiveRowWithoutConcreteIdOrOverlappingAliasIsUnverifiableNotMismatch()
     {
         var noId = "{\"list\":[{\"name\":\"demo\",\"alive\":true,\"aliases\":[\"alias-a\"]}]}";

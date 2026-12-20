@@ -2329,7 +2329,7 @@ class MuxdAsyncTests(unittest.IsolatedAsyncioTestCase):
         sess._launch_claim = claim
         sess.claim_paths = ["claim.json"]
 
-        def slow_sweep(_tree, timeout, job=None):
+        def slow_sweep(_tree, timeout, job=None, retain_on_failure=False):
             time.sleep(0.2)
             return False, "still alive"
 
@@ -3148,6 +3148,273 @@ class ProcessTreeContainmentFailClosedTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("descendants_unverified", detail)
         self.assertTrue(owner.dead)
         self.assertTrue(claim.released)
+
+    async def test_pty_missing_pid_without_job_is_retryable_not_confirmed_exit(self):
+        class Pty:
+            pid = 0
+
+            def terminate(self, force=True):
+                raise AssertionError("missing PID must not be treated as a confirmed root exit")
+
+        pty = Pty()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "no-pid-pty"
+        sess.pty = pty
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        sess.stop_input_writer = lambda: True
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(None, "NO_PID: no root process id to capture")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(sess, timeout=0.2)
+        self.assertFalse(ok)
+        self.assertIn("id is unavailable", detail)
+        self.assertIs(sess.pty, pty)
+        self.assertFalse(sess.dead)
+
+    async def test_pty_capture_failure_with_job_fails_closed_without_job_only_success(self):
+        class FakeJob:
+            def __init__(self):
+                self.handle = 1234
+                self.terminated = False
+                self.closed = False
+
+            def terminate(self):
+                self.terminated = True
+
+            def active_processes(self):
+                return 0
+
+            def close(self):
+                self.closed = True
+
+        class Pty:
+            pid = 4242
+
+            def terminate(self, force=True):
+                raise AssertionError("a failed capture must not fall through to a job-only success")
+
+        pty = Pty()
+        job = FakeJob()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "capture-fail-job"
+        sess.pty = pty
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        sess.pty_job = job
+        sess.pty_containment = "job"
+        sess.stop_input_writer = lambda: True
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(None, "PIN_FAILED: could not pin descendants")
+        ):
+            ok, detail = await muxd.terminate_session_off_loop(sess, timeout=0.2)
+        self.assertFalse(ok)
+        self.assertIn("could not be verified", detail)
+        self.assertFalse(job.terminated)
+        self.assertFalse(job.closed)
+        self.assertIs(sess.pty, pty)
+        self.assertIs(sess.pty_job, job)
+        self.assertFalse(sess.dead)
+
+    async def test_owner_retry_after_failed_sweep_keeps_pinned_tree_and_finishes(self):
+        class Owner:
+            name = "owner-retry-tree"
+            owner = True
+            owner_exit_confirmed = True
+            dead = False
+            child_pid = 4242
+
+            def __init__(self):
+                self._launch_claim = None
+                self.claim_paths = []
+
+            def kill(self, by_user=True):
+                pass
+
+        owner = Owner()
+        tree = mock.MagicMock()
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(tree, "")
+        ) as capture, mock.patch.object(
+            muxd,
+            "_sweep_captured_tree",
+            side_effect=[(False, "descendant still alive"), (True, "process tree exited")],
+        ) as sweep:
+            ok1, detail1 = await muxd.terminate_session_off_loop(owner, timeout=0.1)
+            self.assertFalse(ok1)
+            self.assertIn("descendant still alive", detail1)
+            self.assertFalse(owner.dead)
+            self.assertIs(owner.pinned_kill_tree, tree)
+            ok2, detail2 = await muxd.terminate_session_off_loop(owner, timeout=0.1)
+        self.assertTrue(ok2, detail2)
+        self.assertTrue(owner.dead)
+        self.assertEqual(capture.call_count, 1, "retry must use the pinned tree instead of recapturing a gone root")
+        self.assertEqual(sweep.call_count, 2)
+        self.assertIs(sweep.call_args_list[0].args[0], tree)
+        self.assertIs(sweep.call_args_list[1].args[0], tree)
+        self.assertTrue(sweep.call_args_list[0].kwargs.get("retain_on_failure"))
+
+    async def test_jobless_pty_retry_after_failed_sweep_keeps_pinned_tree_and_finishes(self):
+        class Pty:
+            pid = 4242
+
+            def terminate(self, force=True):
+                return
+
+        pty = Pty()
+        tree = mock.MagicMock()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "pty-retry-tree"
+        sess.pty = pty
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        sess.pty_containment = "none"
+        sess.stop_input_writer = lambda: True
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(tree, "")
+        ) as capture, mock.patch.object(
+            muxd,
+            "_sweep_captured_tree",
+            side_effect=[(False, "descendant still alive"), (True, "process tree exited")],
+        ) as sweep, mock.patch.object(muxd, "_release_pty_resources"), mock.patch.object(
+            muxd, "_release_pty_conhosts", return_value=True
+        ):
+            ok1, detail1 = await muxd.terminate_session_off_loop(sess, timeout=0.1)
+            self.assertFalse(ok1)
+            self.assertIn("descendant still alive", detail1)
+            self.assertFalse(sess.dead)
+            self.assertIs(sess.pinned_kill_tree, tree)
+            ok2, detail2 = await muxd.terminate_session_off_loop(sess, timeout=0.1)
+        self.assertTrue(ok2, detail2)
+        self.assertTrue(sess.dead)
+        self.assertIsNone(sess.pty)
+        self.assertEqual(capture.call_count, 1, "retry must reuse the pinned tree, not hit ROOT_GONE")
+        self.assertEqual(sweep.call_count, 2)
+        self.assertIs(sweep.call_args_list[0].args[0], tree)
+        self.assertIs(sweep.call_args_list[1].args[0], tree)
+
+    def test_sweep_retain_on_failure_keeps_handles_for_retry(self):
+        import muxrun
+
+        class Tree:
+            tree_stop_error = "descendant still alive"
+
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        tree = Tree()
+        with mock.patch.object(muxrun, "terminate_child_tree", return_value=False):
+            ok, detail = muxd._sweep_captured_tree(
+                tree, timeout=0.1, retain_on_failure=True
+            )
+        self.assertFalse(ok)
+        self.assertIn("descendant still alive", detail)
+        self.assertEqual(tree.closed, 0, "a retryable failure must keep the pinned handles open")
+        tree2 = Tree()
+        with mock.patch.object(muxrun, "terminate_child_tree", return_value=False):
+            ok2, _ = muxd._sweep_captured_tree(tree2, timeout=0.1, retain_on_failure=False)
+        self.assertFalse(ok2)
+        self.assertEqual(tree2.closed, 1, "non-retaining sweeps still close their handles")
+
+    async def test_owner_cancellation_during_sweep_does_not_close_worker_handle(self):
+        class Owner:
+            name = "owner-cancel-sweep"
+            owner = True
+            owner_exit_confirmed = True
+            dead = False
+            child_pid = 4242
+
+            def __init__(self):
+                self._launch_claim = None
+                self.claim_paths = []
+
+            def kill(self, by_user=True):
+                pass
+
+        owner = Owner()
+        tree = mock.MagicMock()
+
+        def slow_sweep(_tree, timeout, job=None, retain_on_failure=False):
+            time.sleep(0.2)
+            return False, "still alive"
+
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(tree, "")
+        ), mock.patch.object(muxd, "_sweep_captured_tree", side_effect=slow_sweep):
+            task = asyncio.create_task(muxd.terminate_session_off_loop(owner, timeout=1))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        tree.close.assert_not_called()
+        self.assertIs(owner.pinned_kill_tree, tree)
+        self.assertFalse(owner.dead)
+
+    async def test_pty_cancellation_restores_session_and_retains_job_and_tree(self):
+        class FakeJob:
+            def __init__(self):
+                self.handle = 1234
+                self.closed = False
+
+            def terminate(self):
+                return True
+
+            def active_processes(self):
+                return 0
+
+            def close(self):
+                self.closed = True
+
+        class Pty:
+            pid = 4242
+
+            def terminate(self, force=True):
+                return
+
+        pty = Pty()
+        job = FakeJob()
+        tree = mock.MagicMock()
+        sess = muxd.Session.__new__(muxd.Session)
+        sess.name = "pty-cancel-sweep"
+        sess.pty = pty
+        sess.dead = False
+        sess.user_killed = False
+        sess.wq = queue.Queue()
+        sess._launch_claim = None
+        sess.claim_paths = []
+        sess.pty_job = job
+        sess.pty_containment = "job"
+        sess.stop_input_writer = lambda: True
+
+        def slow_sweep(_tree, timeout, job=None, retain_on_failure=False):
+            time.sleep(0.2)
+            return False, "still alive"
+
+        with mock.patch.object(
+            muxd, "_capture_process_tree", return_value=(tree, "")
+        ), mock.patch.object(muxd, "_sweep_captured_tree", side_effect=slow_sweep):
+            task = asyncio.create_task(muxd.terminate_session_off_loop(sess, timeout=1))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIs(sess.pty, pty)
+        self.assertFalse(sess.dead)
+        self.assertIs(sess.pty_job, job)
+        self.assertIs(sess.pinned_kill_tree, tree)
+        self.assertFalse(job.closed)
 
 
 if __name__ == "__main__":

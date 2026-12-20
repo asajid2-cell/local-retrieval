@@ -191,15 +191,22 @@ function createThreadStore(stateDir) {
     let merged = rec;
     // Preserve distinct newly-seen turns skipped by a floating match instead of dropping them.
     if (overlap > 0 && !align.anchored) {
-      const known = new Set(rec.map(msgKey));
+      const recEntries = rec.map(r => ({ m: r, k: msgKey(r) }));
+      const compatibleWith = (entries, m, k) => entries.some(r => MuxThreads.messageCompatible
+        ? MuxThreads.messageCompatible(r.m, m, r.k, k)
+        : (r.k === k
+          && (r.k === transKey
+            || String(r.m.text || '') === String(m.text || '')
+            || String(m.text || '').startsWith(String(r.m.text || ''))
+            || String(r.m.text || '').startsWith(String(m.text || '')))));
       const unmatched = [];
       for (let i = 0; i < liveStart; i++) {
         const m = liveMain[i];
         if (!m || !String(m.text || '').trim()) continue;
         if (m.role !== 'user' && m.role !== 'assistant') continue;
         const k = msgKey(m);
-        if (known.has(k)) continue;
-        known.add(k);
+        if (compatibleWith(recEntries, m, k)) continue;
+        if (compatibleWith(unmatched.map(r => ({ m: r, k: msgKey(r) })), m, k)) continue;
         unmatched.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
       }
       if (unmatched.length) {

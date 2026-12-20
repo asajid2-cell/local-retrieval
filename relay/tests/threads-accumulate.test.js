@@ -309,6 +309,24 @@ test('floating alignment preserves distinct unseen user/assistant turns', () => 
   assert.equal(out.filter(m => m.text === 'old one').length, 1, 'old turn is not duplicated');
 });
 
+test('floating overlap preserves a divergent multiline turn sharing a first line with history', () => {
+  const s = harness();
+  s.accumulate([
+    msg('assistant', 'Result\nalpha'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const out = s.accumulate([
+    msg('assistant', 'Result\nbravo'),
+    msg('user', 'A'),
+    msg('assistant', 'B'),
+  ]);
+  const bodies = out.filter(m => m.role === 'assistant').map(m => m.text);
+  assert.ok(bodies.some(t => /alpha/.test(t)), 'recorded divergent body survives');
+  assert.ok(bodies.some(t => /bravo/.test(t)), 'leading divergent body repeated in floating overlap is preserved');
+  assert.equal(out.filter(m => m.text === 'A').length, 1, 'overlap turn is not duplicated');
+});
+
 test('history SCS merge keeps the longer text of a matched turn', () => {
   const s = harness();
   const earlier = [{ ...msg('assistant', 'Working on it\n\nHalf'), id: 's1' }];

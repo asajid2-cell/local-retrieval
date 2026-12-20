@@ -9,6 +9,7 @@ outside that job and that the task wrapper stays alive for the leaf's lifetime.
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -118,9 +119,16 @@ class LaunchScriptContractTests(unittest.TestCase):
         self.assertIn("-ParentStartFileTime", source)
         self.assertIn("MUXD_ALLOW_KEYSAFE_OVERRIDE", source)
         self.assertIn("Get-TargetDescendants", source)
+        self.assertIn("CreationDate", source)
+        self.assertIn("tracked", source)
         self.assertIn("Stop-Process", source)
         self.assertNotIn("taskkill.exe /PID $targetPid /T /F", source)
         self.assertIn("Quote-WinArg", source)
+        self.assertIn("-KeysafeGrant", source)
+        self.assertIn("-StartupHandshake", source)
+        self.assertIn("unchecked((int)code)", source)
+        self.assertNotIn("-KeysafeAuthorized", source)
+        self.assertNotIn("KeysafeAuthorized", source)
 
 
 @unittest.skipUnless(os.name == "nt" and POWERSHELL.exists() and PYTHONW.exists(),
@@ -260,6 +268,108 @@ class BreakawayIntegrationTests(unittest.TestCase):
             output = (result.stdout + result.stderr).decode(errors="replace")
             self.assertNotEqual(result.returncode, 0, "override without gate must fail")
             self.assertIn("Keysafe override is disabled", output)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_watchdog_retains_a_leaf_after_its_parent_is_gone(self):
+        source = LAUNCH_SCRIPT.read_text(encoding="utf-8")
+        match = re.search(r"\$watchBody = @'\r?\n(?P<body>.*?)\r?\n'@", source, re.S)
+        self.assertIsNotNone(match, "watchBody here-string is missing")
+        temp = Path(tempfile.mkdtemp(prefix="muxd-watchdog-"))
+        try:
+            (temp / "watch.ps1").write_text(match.group("body"), encoding="utf-8")
+            wrapper = r"""
+$global:attemptsPath = Join-Path $PSScriptRoot 'attempts.log'
+Remove-Item $global:attemptsPath -ErrorAction SilentlyContinue
+$global:stopCount = @{}
+function Get-Process {
+    [CmdletBinding()]
+    param([int]$Id)
+    if ($Id -eq 999) { return $null }
+    return [pscustomobject]@{ Id = $Id }
+}
+$global:snapshots = @(
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' },
+        [pscustomobject]@{ ProcessId = 200; ParentProcessId = 100; CreationDate = [datetime]'2026-01-01T00:00:11' },
+        [pscustomobject]@{ ProcessId = 300; ParentProcessId = 200; CreationDate = [datetime]'2026-01-01T00:00:12' }
+    ),
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' },
+        [pscustomobject]@{ ProcessId = 300; ParentProcessId = 200; CreationDate = [datetime]'2026-01-01T00:00:12' }
+    ),
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' }
+    ),
+    @(
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = [datetime]'2026-01-01T00:00:10' }
+    )
+)
+$global:snapIndex = 0
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([string]$ClassName)
+    $i = [Math]::Min($global:snapIndex, $global:snapshots.Count - 1)
+    $global:snapIndex++
+    return $global:snapshots[$i]
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int]$Id, [switch]$Force)
+    Add-Content -Path $global:attemptsPath -Value ([string]$Id)
+    $n = 0
+    if ($global:stopCount.ContainsKey($Id)) { $n = $global:stopCount[$Id] }
+    $global:stopCount[$Id] = $n + 1
+    if ($Id -eq 300 -and $n -eq 0) { throw 'simulated leaf kill failure' }
+}
+& (Join-Path $PSScriptRoot 'watch.ps1') 999 123 100
+"""
+            (temp / "wrapper.ps1").write_text(wrapper, encoding="utf-8")
+            result = subprocess.run(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(temp / "wrapper.ps1"),
+                ],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, timeout=30,
+            )
+            stderr = result.stderr.decode(errors="replace")
+            stdout = result.stdout.decode(errors="replace")
+            attempts_path = temp / "attempts.log"
+            self.assertTrue(attempts_path.exists(),
+                            f"watchdog never attempted a kill: rc={result.returncode} stdout={stdout} stderr={stderr}")
+            log = attempts_path.read_text(encoding="utf-8").split()
+            self.assertGreaterEqual(log.count("300"), 2,
+                                    f"retained leaf must be retried after its parent is gone; attempts={log} stderr={stderr}")
+            self.assertIn("200", log, "parent is killed on the first pass")
+            self.assertNotIn("descendants still alive", stderr)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_keysafe_authorized_switch_cannot_bypass_the_environment_gate(self):
+        temp = Path(tempfile.mkdtemp(prefix="muxd-keysafe-auth-"))
+        try:
+            ops = temp / "ops"
+            ops.mkdir()
+            shutil.copy2(LAUNCH_SCRIPT, ops / "launch_muxd.ps1")
+            (temp / "muxd.py").write_text("import time\ntime.sleep(1)\n", encoding="utf-8")
+            (temp / "fake-keysafe.ps1").write_text("exit 0\n", encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("MUXD_ALLOW_KEYSAFE_OVERRIDE", None)
+            result = subprocess.run(
+                [
+                    str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ops / "launch_muxd.ps1"), "-Profile", "production",
+                    "-RuntimeRoot", str(temp), "-Keysafe", str(temp / "fake-keysafe.ps1"),
+                    "-KeysafeAuthorized",
+                ],
+                cwd=str(temp), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, env=env, timeout=30,
+            )
+            output = (result.stdout + result.stderr).decode(errors="replace")
+            self.assertNotEqual(result.returncode, 0, "-KeysafeAuthorized must not exist as a gate bypass")
         finally:
             shutil.rmtree(temp, ignore_errors=True)
 

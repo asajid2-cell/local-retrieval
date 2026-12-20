@@ -31,6 +31,7 @@ public static class LocalMuxIdentityParser
                     if (trimmed.Length > 0) expectedAliasSet.Add(trimmed);
                 }
             }
+            var expectedIdentity = expected.Length > 0 || expectedAliasSet.Count > 0;
             foreach (var s in list.EnumerateArray())
             {
                 if (!s.TryGetProperty("name", out var sessionName)
@@ -39,17 +40,10 @@ public static class LocalMuxIdentityParser
                     continue;
                 var alive = s.TryGetProperty("alive", out var aliveValue) && aliveValue.ValueKind == JsonValueKind.True;
                 if (!alive) return LocalMuxIdentity.Absent;
-                if (expected.Length == 0) return LocalMuxIdentity.Live;
+                if (!expectedIdentity) return LocalMuxIdentity.Live;
                 var rowSessionId = s.TryGetProperty("sessionId", out var sid) && sid.ValueKind == JsonValueKind.String
                     ? (sid.GetString() ?? "").Trim()
                     : "";
-                if (rowSessionId.Length > 0)
-                {
-                    if (string.Equals(rowSessionId, expected, StringComparison.OrdinalIgnoreCase)
-                        || expectedAliasSet.Contains(rowSessionId))
-                        return LocalMuxIdentity.Live;
-                    return LocalMuxIdentity.Mismatch;
-                }
                 var rowAliases = new List<string>();
                 if (s.TryGetProperty("aliases", out var aliasArray) && aliasArray.ValueKind == JsonValueKind.Array)
                 {
@@ -60,10 +54,14 @@ public static class LocalMuxIdentityParser
                         if (trimmed.Length > 0) rowAliases.Add(trimmed);
                     }
                 }
-                if (rowAliases.Any(alias =>
+                var matched = (rowSessionId.Length > 0
+                        && (string.Equals(rowSessionId, expected, StringComparison.OrdinalIgnoreCase)
+                            || expectedAliasSet.Contains(rowSessionId)))
+                    || rowAliases.Any(alias =>
                         string.Equals(alias, expected, StringComparison.OrdinalIgnoreCase)
-                        || expectedAliasSet.Contains(alias)))
-                    return LocalMuxIdentity.Live;
+                        || expectedAliasSet.Contains(alias));
+                if (matched) return LocalMuxIdentity.Live;
+                if (rowSessionId.Length > 0) return LocalMuxIdentity.Mismatch;
                 return LocalMuxIdentity.Unverifiable;
             }
             return LocalMuxIdentity.Absent;
