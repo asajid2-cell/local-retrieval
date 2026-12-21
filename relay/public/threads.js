@@ -411,14 +411,12 @@
       if (rr === 'assistant') {
         var rp = -1, lp = -1;
         for (var pi = i - 1; pi >= 0; pi--) {
-          var pr = full[pi] && full[pi].role;
-          if (pr === 'user' || pr === 'assistant') { rp = pi; break; }
+          if (full[pi] && full[pi].role === 'user') { rp = pi; break; }
         }
         for (var pj = j - 1; pj >= 0; pj--) {
-          var pl = leading[pj] && leading[pj].role;
-          if (pl === 'user' || pl === 'assistant') { lp = pj; break; }
+          if (leading[pj] && leading[pj].role === 'user') { lp = pj; break; }
         }
-        if (rp >= 0 && lp >= 0 && full[rp].role === 'user' && leading[lp].role === 'user'
+        if (rp >= 0 && lp >= 0
           && !messageCompatible(full[rp], leading[lp], recKeys[rp], liveKeys[lp])) return false;
       }
       return true;
@@ -460,7 +458,20 @@
       solve(a0, mid, b0, b0 + bestJ);
       solve(mid, a1, b0 + bestJ, b1);
     }
-    solve(0, n, 0, skipFrom);
+    var forcedR = -1;
+    if (m && leading[0] && leading[0].role === 'assistant' && skipFrom > 0) {
+      for (var fi = n - 1; fi >= 0; fi--) {
+        if (full[fi] && full[fi].role === 'assistant' && same(fi, 0)
+          && String(full[fi].text || '') !== String(leading[0].text || '')) { forcedR = fi; break; }
+      }
+    }
+    if (forcedR >= 0) {
+      anchors.push([forcedR, 0]);
+      solve(0, forcedR, 0, 0);
+      solve(forcedR + 1, n, 1, skipFrom);
+    } else {
+      solve(0, n, 0, skipFrom);
+    }
     var leadMatch = new Array(m);
     for (var z = 0; z < m; z++) leadMatch[z] = -1;
     for (var q = 0; q < anchors.length; q++) leadMatch[anchors[q][1]] = anchors[q][0];
@@ -571,7 +582,19 @@
               var dqr = leading[dq] && leading[dq].role;
               if (dqr === 'activity' || dqr === 'thought' || dqr === 'status') { hasDurable2 = true; break; }
             }
-            if (hasDurable2) break;
+            if (hasDurable2) {
+              var blockMatches2 = false;
+              for (var jb = 0; jb + k2 <= recorded.length && !blockMatches2; jb++) {
+                var sameB = true;
+                for (var xb = 0; xb < k2; xb++) {
+                  var rb = recorded[jb + xb], mb = leading[pos - k2 + xb];
+                  if (!rb || !mb || messageKey(rb) !== messageKey(mb)
+                    || String(rb.text || '') !== String(mb.text || '')) { sameB = false; break; }
+                }
+                if (sameB) blockMatches2 = true;
+              }
+              if (blockMatches2) break;
+            }
             continue;
           }
           for (var j2 = 0; j2 + k2 <= recorded.length; j2++) {

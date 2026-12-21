@@ -2278,6 +2278,117 @@ test('store.observe orders trailing floating activities and allows mixed shrink/
   store.reset('r42e');
 
   fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r43a', snap, 80), true);
+  const r43Ids = new Map(store.list('r43a').leaves[0].messages.map(x => [x.text, x.id]));
+  fake = [
+    m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q1'), m('assistant', 'Result\nalpha new'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r43a', snap, 80), true);
+  r42Rows = store.list('r43a').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['Q1', 'Result\nalpha completed', 'Q1', 'Result\nalpha new', 'Q4', 'D']);
+  assert.equal(r42Rows[0].id, r43Ids.get('Q1'));
+  assert.equal(r42Rows[1].id, r43Ids.get('Result\nalpha'));
+  assert.notEqual(r42Rows[2].id, r43Ids.get('Q1'));
+  assert.notEqual(r42Rows[3].id, r43Ids.get('Result\nalpha'));
+  assert.equal(store.observe('r43a', snap, 80), false);
+  assert.deepEqual(store.list('r43a').leaves[0].messages.map(x => x.text),
+    ['Q1', 'Result\nalpha completed', 'Q1', 'Result\nalpha new', 'Q4', 'D']);
+  store.reset('r43a');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha v1'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r43b', snap, 80), true);
+  const r43Ids2 = new Map(store.list('r43b').leaves[0].messages.map(x => [x.text, x.id]));
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Other'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r43b', snap, 80), true);
+  r42Rows = store.list('r43b').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['Q1', 'Result\nalpha v1', 'Other', 'Q2', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(r42Rows[0].id, r43Ids2.get('Q1'));
+  assert.equal(r42Rows[1].id, r43Ids2.get('Result\nalpha v1'));
+  assert.notEqual(r42Rows[2].id, r43Ids2.get('Result\nalpha v1'));
+  assert.equal(store.observe('r43b', snap, 80), false);
+  store.reset('r43b');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha v1'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r43c', snap, 80), true);
+  const r43Ids3 = new Map(store.list('r43c').leaves[0].messages.map(x => [x.text, x.id]));
+  fake = [
+    m('user', 'Q2'), m('assistant', 'Other'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r43c', snap, 80), true);
+  r42Rows = store.list('r43c').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['Q1', 'Result\nalpha v1', 'Q2', 'Other', 'Result\nalpha', 'Q4', 'D']);
+  assert.equal(r42Rows[1].id, r43Ids3.get('Result\nalpha v1'));
+  assert.equal(store.observe('r43c', snap, 80), false);
+  store.reset('r43c');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha completed'),
+  ];
+  assert.equal(store.observe('r43d', snap, 80), true);
+  fake = [
+    m('assistant', 'Result\nalpha'), m('user', 'X'), m('assistant', 'Y'),
+    m('user', 'Q2'), m('assistant', 'Result\nalpha completed'),
+  ];
+  assert.equal(store.observe('r43d', snap, 80), true);
+  assert.deepEqual(texts('r43d'),
+    ['Q1', 'Result\nalpha', 'X', 'Y', 'Q2', 'Result\nalpha completed']);
+  assert.equal(store.observe('r43d', snap, 80), false);
+  store.reset('r43d');
+
+  fake = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'),
+    m('assistant', 'D'), m('user', 'G'), m('assistant', 'H'),
+  ];
+  assert.equal(store.observe('r43e', snap, 80), true);
+  fake = [
+    m('user', 'A'), m('assistant', 'B'), m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'), m('activity', 'T'), m('assistant', 'Y'),
+    m('user', 'C'), m('assistant', 'D'), m('user', 'G'), m('assistant', 'H'),
+  ];
+  assert.equal(store.observe('r43e', snap, 80), true);
+  assert.deepEqual(texts('r43e'), ['A', 'B', 'C', 'D', 'X', 'T', 'Y', 'G', 'H']);
+  assert.equal(store.observe('r43e', snap, 80), false);
+  store.reset('r43e');
+
+  fake = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'D'),
+    m('user', 'G'), m('assistant', 'H'),
+  ];
+  assert.equal(store.observe('r43f', snap, 80), true);
+  fake = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'D'),
+    m('user', 'X'), m('assistant', 'Y'),
+    m('user', 'C'), m('activity', 'T'), m('assistant', 'D'),
+    m('user', 'G'), m('assistant', 'H'),
+  ];
+  assert.equal(store.observe('r43f', snap, 80), true);
+  assert.deepEqual(texts('r43f'), ['A', 'B', 'C', 'T', 'D', 'X', 'Y', 'G', 'H']);
+  assert.equal(store.observe('r43f', snap, 80), false);
+  store.reset('r43f');
+
+  fake = [
     m('user', 'X'), m('assistant', 'B'),
     m('user', 'A1'), m('assistant', 'A2'),
     m('activity', 'T'),

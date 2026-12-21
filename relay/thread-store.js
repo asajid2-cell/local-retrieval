@@ -118,7 +118,7 @@ function createThreadStore(stateDir) {
           || String(rec[ri].text || '') === String(live[li].text || '')
           || String(live[li].text || '').startsWith(String(rec[ri].text || ''))
           || String(rec[ri].text || '').startsWith(String(live[li].text || ''))));
-    const earlierHistoricalReply = (ri, i, li) => {
+    const earlierHistoricalReply = (ri, i, recStart) => {
       const rr = rec[ri];
       if (!rr || rr.role !== 'assistant') return false;
       let prevRecIdx = -1;
@@ -135,7 +135,19 @@ function createThreadStore(stateDir) {
           const lr2 = live[pj] && live[pj].role;
           if (lr2 === 'user' || lr2 === 'assistant') { prevLiveIdx = pj; break; }
         }
-        if (prevLiveIdx < 0 || compatible(prevRecIdx, prevLiveIdx)) return true;
+        if (prevLiveIdx < 0) {
+          if (prevRecIdx >= recStart) {
+            let knownEarlier = false;
+            for (let rj = 0; rj < recStart; rj++) {
+              const rrow = rec[rj];
+              if (rrow && rrow.role === 'assistant' && recKeys[rj] === liveKeys[j]
+                && String(rrow.text || '') === String(lj.text || '')) { knownEarlier = true; break; }
+            }
+            if (knownEarlier) continue;
+          }
+          return true;
+        }
+        if (compatible(prevRecIdx, prevLiveIdx)) return true;
       }
       return false;
     };
@@ -159,25 +171,25 @@ function createThreadStore(stateDir) {
       }
       return false;
     };
+    const owningUser = (arr, idx) => {
+      for (let p = idx - 1; p >= 0; p--) {
+        const r = arr[p] && arr[p].role;
+        if (r === 'user') return p;
+      }
+      return -1;
+    };
     const precedingMismatch = (ri, li) => {
       const rr = rec[ri];
       if (!rr || rr.role !== 'assistant') return false;
-      let prevRecIdx = -1;
-      for (let p = ri - 1; p >= 0; p--) {
-        const pr = rec[p] && rec[p].role;
-        if (pr === 'user' || pr === 'assistant') { prevRecIdx = p; break; }
-      }
-      if (prevRecIdx < 0 || rec[prevRecIdx].role !== 'user') return false;
-      let prevLiveIdx = -1;
-      for (let pj = li - 1; pj >= 0; pj--) {
-        const lr = live[pj] && live[pj].role;
-        if (lr === 'user' || lr === 'assistant') { prevLiveIdx = pj; break; }
-      }
-      if (prevLiveIdx < 0 || live[prevLiveIdx].role !== 'user') return false;
+      const prevRecIdx = owningUser(rec, ri);
+      if (prevRecIdx < 0) return false;
+      const prevLiveIdx = owningUser(live, li);
+      if (prevLiveIdx < 0) return false;
       if (compatible(prevRecIdx, prevLiveIdx)) return false;
-      for (let pj = 0; pj < prevLiveIdx; pj++) {
-        const lj = live[pj];
-        if (lj && lj.role === 'user' && compatible(prevRecIdx, pj)) return false;
+      for (let pj = prevLiveIdx - 1; pj >= 0; pj--) {
+        const lj = live[pj]; const lr = lj && lj.role;
+        if (lr === 'assistant') break;
+        if (lr === 'user' && compatible(prevRecIdx, pj)) return false;
       }
       return true;
     };
@@ -188,6 +200,16 @@ function createThreadStore(stateDir) {
       let ok = true;
       for (let x = 0; x < k; x++) {
         if (!compatible(rec.length - k + x, x)) { ok = false; break; }
+        const rrow = rec[rec.length - k + x], lrow = live[x];
+        if (rrow && lrow && rrow.role === 'assistant' && lrow.role === 'assistant'
+          && String(rrow.text || '') !== String(lrow.text || '')) {
+          for (let rj = 0; rj < rec.length - k + x; rj++) {
+            const erj = rec[rj];
+            if (erj && erj.role === 'assistant' && recKeys[rj] === liveKeys[x]
+              && String(erj.text || '') === String(lrow.text || '')) { ok = false; break; }
+          }
+          if (!ok) break;
+        }
       }
       if (ok && !liveNovelPending && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
@@ -214,7 +236,7 @@ function createThreadStore(stateDir) {
         if (ok) {
           for (let x = 0; x < k; x++) {
             const ri = rec.length - k + x;
-            if (precedingMismatch(ri, i + x) || earlierHistoricalReply(ri, i, i + x)) { earlierConflict = true; break; }
+            if (precedingMismatch(ri, i + x) || earlierHistoricalReply(ri, i, rec.length - k)) { earlierConflict = true; break; }
           }
         }
         if (!ok || earlierConflict || !strong || ambiguous || liveNovelPending || novelPendingReply(rec.length - k, i, k)) continue;
