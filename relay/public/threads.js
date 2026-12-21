@@ -587,6 +587,7 @@
     if (trailingLimit > liAfterAnchors) trailingLimit = trimTrailingDup(liAfterAnchors, trailingLimit);
     var actUsedRec = {};
     var actCursor = {};
+    var grewDurable = false;
     function durableRole(r) { return r === 'activity' || r === 'thought' || r === 'status'; }
     for (var az = 0; az < m; az++) {
       var al = leading[az];
@@ -623,11 +624,34 @@
         var arm = full[ar];
         if (!arm || !durableRole(arm.role)) continue;
         if (actUsedRec[ar]) continue;
-        if (messageKey(arm) === messageKey(al) && String(arm.text || '') === String(al.text || '')) {
+        if (messageKey(arm) === messageKey(al) && bodyCompatible(arm.text, al.text)) {
+          if (String(al.text || '').length > String(arm.text || '').length) {
+            arm.text = al.text;
+            arm.kind = al.kind || arm.kind;
+            if (typeof onUpdate === 'function') onUpdate(arm, al);
+          }
           actUsedRec[ar] = true;
           leadMatch[az] = ar;
           actCursor[gapKey] = ar + 1;
           break;
+        }
+      }
+      if (leadMatch[az] < 0) {
+        for (var far = 0; far < n; far++) {
+          var farm = full[far];
+          if (!farm || !durableRole(farm.role) || actUsedRec[far]) continue;
+          if (messageKey(farm) === messageKey(al) && bodyCompatible(farm.text, al.text)
+            && String(al.text || '').length > String(farm.text || '').length) {
+            if (true) {
+              farm.text = al.text;
+              farm.kind = al.kind || farm.kind;
+              grewDurable = true;
+              if (typeof onUpdate === 'function') onUpdate(farm, al);
+            }
+            actUsedRec[far] = true;
+            leadMatch[az] = far;
+            break;
+          }
         }
       }
     }
@@ -742,7 +766,8 @@
       var hasMatchedAct = false;
       for (var mg = liStart; mg < liEnd; mg++) {
         var mgr = leading[mg] && leading[mg].role;
-        if (mg < skipFrom && mgr !== 'user' && mgr !== 'assistant' && leadMatch[mg] >= 0) {
+        if (mg < skipFrom && mgr !== 'user' && mgr !== 'assistant'
+          && leadMatch[mg] >= 0 && leadMatch[mg] < riEnd) {
           hasMatchedAct = true;
           break;
         }
@@ -752,7 +777,17 @@
         while (rr0 < riEnd) out.push(recorded[rr0++]);
         for (var lr0 = liStart; lr0 < liEnd; lr0++) {
           if (lr0 >= skipFrom || leadMatch[lr0] >= 0) continue;
-          if (leading[lr0]) out.push(newTurn(leading[lr0]));
+          var lr0row = leading[lr0];
+          if (grewDurable && lr0row && (lr0row.role === 'user' || lr0row.role === 'assistant')) {
+            var lr0dup = false;
+            for (var lr0r = 0; lr0r < riStart; lr0r++) {
+              var lr0rec = recorded[lr0r];
+              if (lr0rec && lr0rec.role === lr0row.role && messageKey(lr0rec) === messageKey(lr0row)
+                && bodyCompatible(lr0rec.text, lr0row.text)) { lr0dup = true; break; }
+            }
+            if (lr0dup) continue;
+          }
+          if (lr0row) out.push(newTurn(lr0row));
         }
         return;
       }
@@ -954,42 +989,49 @@
     function skipBeforeDuplicateSuffix(at, lim, updateSink, boundaryOk) {
       if (lim === undefined) lim = limit;
       var tgt = base;
-      var maxLen = Math.min(lim - at - 1, tgt.length);
+      var maxLen = Math.min(lim - at - (boundaryOk ? 1 : 0), tgt.length);
       function noteUpdate(updates, rrow, srow) {
         if (String(srow.text || '').length > String(rrow.text || '').length
           && bodyCompatible(rrow.text, srow.text)) updates.push(rrow, srow);
       }
       for (var len = 1; len <= maxLen; len++) {
         var q = at + len;
-        for (var recStart = 0; recStart + len <= tgt.length; recStart++) {
-          var preOk = true, preUpdates = [];
+        for (var recStart = 0; recStart < tgt.length; recStart++) {
+          var preOk = true, preUpdates = [], recPosP = recStart, skippedDurPre = false;
           for (var px = 0; px < len; px++) {
-            var pr = tgt[recStart + px], pm = src[at + px];
+            while (recPosP < tgt.length) {
+              var durP = tgt[recPosP];
+              if (durP && durP.role !== 'user' && durP.role !== 'assistant') {
+                recPosP++; skippedDurPre = true;
+              } else break;
+            }
+            var pr = recPosP < tgt.length ? tgt[recPosP] : null, pm = src[at + px];
             if (!pr || !pm || messageKey(pr) !== messageKey(pm)
               || !bodyCompatible(pr.text, pm.text)
               || (from !== 0 && String(pr.text || '') !== String(pm.text || ''))) { preOk = false; break; }
             if (from === 0) noteUpdate(preUpdates, pr, pm);
+            recPosP++;
           }
           if (!preOk) continue;
           var memo = {};
-          function walkMatch(walk, recPos, sawBlock) {
+          function walkMatch(walk, recPos, sawBlock, skippedDur) {
             if (recPos >= tgt.length) {
-              if (sawBlock || (boundaryOk && walk >= lim) || blockAt(walk, lim) > 0) return { updates: [] };
+              if (sawBlock || (from === 0 && skippedDur) || (boundaryOk && walk >= lim) || blockAt(walk, lim) > 0) return { updates: [] };
               return null;
             }
-            var mk = walk + ':' + recPos + ':' + (sawBlock ? 1 : 0);
+            var mk = walk + ':' + recPos + ':' + (sawBlock ? 1 : 0) + ':' + (skippedDur ? 1 : 0);
             if (Object.prototype.hasOwnProperty.call(memo, mk)) return memo[mk];
             var tr2 = tgt[recPos], tm2 = walk < lim ? src[walk] : null;
             var tr2Durable = tr2 && tr2.role !== 'user' && tr2.role !== 'assistant';
             if (tr2Durable) {
-              var skipSub = walkMatch(walk, recPos + 1, sawBlock);
+              var skipSub = walkMatch(walk, recPos + 1, sawBlock, true);
               if (skipSub) { memo[mk] = skipSub; return skipSub; }
             }
             if (walk >= lim) { memo[mk] = null; return null; }
             if (tr2 && tm2 && messageKey(tr2) === messageKey(tm2)
               && bodyCompatible(tr2.text, tm2.text)
               && (from === 0 || String(tr2.text || '') === String(tm2.text || ''))) {
-              var sub = walkMatch(walk + 1, recPos + 1, sawBlock);
+              var sub = walkMatch(walk + 1, recPos + 1, sawBlock, skippedDur);
               if (sub) {
                 var nextU = sub.updates.slice();
                 if (from === 0) noteUpdate(nextU, tr2, tm2);
@@ -1000,13 +1042,13 @@
             var bk2 = blockAt(walk, lim);
             for (var bl = bk2; bl >= 2; bl--) {
               if (blockAt(walk, walk + bl) !== bl) continue;
-              var sub2 = walkMatch(walk + bl, recPos, true);
+              var sub2 = walkMatch(walk + bl, recPos, true, skippedDur);
               if (sub2) { memo[mk] = sub2; return sub2; }
             }
             memo[mk] = null;
             return null;
           }
-          var result = walkMatch(q, recStart + len, false);
+          var result = walkMatch(q, recPosP, false, skippedDurPre);
           if (result) {
             var allUpdates = preUpdates.concat(result.updates);
             if (updateSink) {
@@ -1291,12 +1333,35 @@
       }
       var emitRow = src[pos];
       var er = emitRow && emitRow.role;
+      if (reserveAt < 0 && er !== 'user' && er !== 'assistant') {
+        var dupDur = null;
+        for (var ddi = 0; ddi < rec.length; ddi++) {
+          var rdd = rec[ddi];
+          if (rdd && rdd.role === er && messageKey(rdd) === messageKey(emitRow)
+            && bodyCompatible(rdd.text, emitRow.text)) { dupDur = rdd; break; }
+        }
+        if (dupDur) {
+          if (String(emitRow.text || '').length > String(dupDur.text || '').length) {
+            dupDur.text = emitRow.text;
+            dupDur.kind = emitRow.kind || dupDur.kind;
+            if (typeof onUpdate === 'function') onUpdate(dupDur, emitRow);
+          }
+          consumedDup = false; pos++; continue;
+        }
+      }
       if (reserveAt >= 0 && pendingMsg && pos < reserveAt && er !== 'user' && er !== 'assistant') {
         var alreadyRecorded = false;
         for (var ar0 = 0; ar0 < rec.length; ar0++) {
           var r0 = rec[ar0];
           if (r0 && r0.role === er && messageKey(r0) === messageKey(emitRow)
-            && String(r0.text || '') === String(emitRow.text || '')) { alreadyRecorded = true; break; }
+            && bodyCompatible(r0.text, emitRow.text)) {
+            if (String(emitRow.text || '').length > String(r0.text || '').length) {
+              r0.text = emitRow.text;
+              r0.kind = emitRow.kind || r0.kind;
+              if (typeof onUpdate === 'function') onUpdate(r0, emitRow);
+            }
+            alreadyRecorded = true; break;
+          }
         }
         if (alreadyRecorded) { consumedDup = false; pos++; continue; }
         var anchored = {};

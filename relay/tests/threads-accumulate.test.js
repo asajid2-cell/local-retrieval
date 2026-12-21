@@ -3213,6 +3213,26 @@ test('round 55 Gemini consumedDup and trailing durable before pending prefix', (
   assert.deepEqual(Array.from(out5, m => m.text), ['A', 'B\nmore', 'C', 'D', 'T', 'X', 'E']);
 });
 
+test('round 56 completed replay converges and reserved durable row grows in place', () => {
+  const s1 = harness();
+  s1.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'), msg('activity', 'T')]);
+  const live1 = [msg('user', 'A'), msg('assistant', 'B'), msg('activity', 'T'), msg('assistant', 'D'), msg('user', 'X'), msg('assistant', 'E')];
+  for (let r = 0; r < 3; r++) {
+    const out = s1.accumulate(live1);
+    assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'T', 'E']);
+  }
+
+  const s2 = harness();
+  s2.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X')]);
+  const out0 = s2.accumulate([msg('activity', 'T'), msg('assistant', 'D'), msg('user', 'A'), msg('assistant', 'B'), msg('user', 'X'), msg('assistant', 'E')]);
+  assert.deepEqual(Array.from(out0, m => m.text), ['A', 'B', 'C', 'D', 'T', 'X', 'E']);
+  const live2 = [msg('activity', 'T\nmore'), msg('assistant', 'D'), msg('user', 'A'), msg('assistant', 'B'), msg('user', 'X'), msg('assistant', 'E')];
+  for (let r = 0; r < 2; r++) {
+    const out = s2.accumulate(live2);
+    assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'T\nmore', 'X', 'E']);
+  }
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([
