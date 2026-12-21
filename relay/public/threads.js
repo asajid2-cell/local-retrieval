@@ -458,7 +458,7 @@
       solve(a0, mid, b0, b0 + bestJ);
       solve(mid, a1, b0 + bestJ, b1);
     }
-    var forcedR = -1, forcedLead = -1;
+    var forcedR = -1, forcedLead = -1, chosenAnchors = null;
     var firstConvIdx = -1;
     for (var lc = 0; lc < skipFrom; lc++) {
       var lcr = leading[lc] && leading[lc].role;
@@ -466,34 +466,76 @@
     }
     if (firstConvIdx >= 0 && leading[firstConvIdx].role === 'assistant' && skipFrom > 0) {
       var liveFirstText = String(leading[firstConvIdx].text || '');
-      var cands = [], exactCands = [];
+      var cands = [];
       for (var fi = n - 1; fi >= 0; fi--) {
         var fr = full[fi];
         if (!fr || fr.role !== 'assistant' || !same(fi, firstConvIdx)) continue;
         var recFirstText = String(fr.text || '');
         if (liveFirstText.indexOf(recFirstText) !== 0) continue;
-        var cand = { fi: fi, exact: liveFirstText === recFirstText };
-        cands.push(cand);
-        if (cand.exact) exactCands.push(cand);
+        cands.push({ fi: fi, exact: liveFirstText === recFirstText });
       }
-      var useCands = exactCands.length ? exactCands : cands;
-      var bestScore = -1;
-      for (var ci = 0; ci < useCands.length; ci++) {
-        var candR = useCands[ci].fi;
-        var savedAnchors = anchors;
-        anchors = [];
-        solve(0, candR, 0, firstConvIdx);
-        solve(candR + 1, n, firstConvIdx + 1, skipFrom);
-        var score = anchors.length;
-        anchors = savedAnchors;
-        if (score > bestScore) { bestScore = score; forcedR = candR; forcedLead = firstConvIdx; }
+      if (cands.length) {
+        var bStart = firstConvIdx + 1;
+        var ml = skipFrom - bStart;
+        if (ml < 0) ml = 0;
+        var scoreByR = new Int32Array(n);
+        var nextRow = new Uint16Array(ml + 1);
+        var curRow = new Uint16Array(ml + 1);
+        for (var r = n - 1; r >= 0; r--) {
+          scoreByR[r] = nextRow[0];
+          if (ml > 0) {
+            curRow[ml] = 0;
+            for (var c = ml - 1; c >= 0; c--) {
+              curRow[c] = same(r, bStart + c)
+                ? nextRow[c + 1] + 1
+                : Math.max(nextRow[c], curRow[c + 1]);
+            }
+            var swapRow = nextRow; nextRow = curRow; curRow = swapRow;
+          }
+        }
+        var bestScore = -1, bestExact = false;
+        for (var ci = 0; ci < cands.length; ci++) {
+          var cand = cands[ci];
+          var score = scoreByR[cand.fi];
+          if (score > bestScore || (score === bestScore && cand.exact && !bestExact)) {
+            bestScore = score; bestExact = cand.exact;
+            forcedR = cand.fi; forcedLead = firstConvIdx;
+          }
+        }
+        if (forcedR >= 0 && !bestExact) {
+          anchors = [];
+          solve(0, n, 0, skipFrom);
+          var unforcedAnchors = anchors;
+          var recPrompt = -1;
+          for (var pp = forcedR - 1; pp >= 0; pp--) {
+            if (full[pp] && full[pp].role === 'user') { recPrompt = pp; break; }
+          }
+          var unforcedExact = false;
+          if (unforcedAnchors.length > bestScore + 1) {
+            for (var ua = 0; ua < unforcedAnchors.length; ua++) {
+              if (unforcedAnchors[ua][0] !== forcedR) continue;
+              var uLead = unforcedAnchors[ua][1];
+              if (String(leading[uLead].text || '') !== String(full[forcedR].text || '')) continue;
+              if (recPrompt < 0) { unforcedExact = true; break; }
+              for (var up = 0; up < unforcedAnchors.length; up++) {
+                if (unforcedAnchors[up][0] === recPrompt) { unforcedExact = true; break; }
+              }
+              if (unforcedExact) break;
+            }
+          }
+          if (unforcedExact) chosenAnchors = unforcedAnchors;
+          else anchors = [];
+        }
       }
     }
-    if (forcedR >= 0) {
-      solve(0, forcedR, 0, forcedLead);
+    if (chosenAnchors) {
+      anchors = chosenAnchors;
+    } else if (forcedR >= 0) {
+      anchors = [];
       anchors.push([forcedR, forcedLead]);
       solve(forcedR + 1, n, forcedLead + 1, skipFrom);
     } else {
+      anchors = [];
       solve(0, n, 0, skipFrom);
     }
     var leadMatch = new Array(m);

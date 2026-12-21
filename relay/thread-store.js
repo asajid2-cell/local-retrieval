@@ -142,7 +142,7 @@ function createThreadStore(stateDir) {
             for (let rj = 0; rj < recStart; rj++) {
               const rrow = rec[rj];
               if (rrow && rrow.role === 'assistant' && recKeys[rj] === liveKeys[j]
-                && compatible(rj, j)) { knownEarlier = true; break; }
+                && String(lj.text || '').startsWith(String(rrow.text || ''))) { knownEarlier = true; break; }
             }
             if (knownEarlier) continue;
           }
@@ -198,12 +198,16 @@ function createThreadStore(stateDir) {
     if (novelPendingReply(rec.length, 0, live.length)) liveNovelPending = true;
     let prefix = null, floating = null;
     for (let k = maxK; k > 0 && !prefix; k--) {
-      let ok = true;
+      let ok = true, seenConv = false;
       for (let x = 0; x < k; x++) {
         if (!compatible(rec.length - k + x, x)) { ok = false; break; }
         const rrow = rec[rec.length - k + x], lrow = live[x];
-        if (x === 0 && rrow && lrow && rrow.role === 'assistant' && lrow.role === 'assistant'
-          && String(lrow.text || '').length < String(rrow.text || '').length) { ok = false; break; }
+        const rrRole = rrow && rrow.role, lrRole = lrow && lrow.role;
+        if (!seenConv && (rrRole === 'user' || rrRole === 'assistant' || lrRole === 'user' || lrRole === 'assistant')) {
+          seenConv = true;
+          if (rrRole === 'assistant' && lrRole === 'assistant'
+            && String(lrow.text || '').length < String(rrow.text || '').length) { ok = false; break; }
+        }
       }
       if (ok && !liveNovelPending && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
