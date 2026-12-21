@@ -458,17 +458,41 @@
       solve(a0, mid, b0, b0 + bestJ);
       solve(mid, a1, b0 + bestJ, b1);
     }
-    var forcedR = -1;
-    if (m && leading[0] && leading[0].role === 'assistant' && skipFrom > 0) {
+    var forcedR = -1, forcedLead = -1;
+    var firstConvIdx = -1;
+    for (var lc = 0; lc < skipFrom; lc++) {
+      var lcr = leading[lc] && leading[lc].role;
+      if (lcr === 'user' || lcr === 'assistant') { firstConvIdx = lc; break; }
+    }
+    if (firstConvIdx >= 0 && leading[firstConvIdx].role === 'assistant' && skipFrom > 0) {
+      var liveFirstText = String(leading[firstConvIdx].text || '');
+      var cands = [], exactCands = [];
       for (var fi = n - 1; fi >= 0; fi--) {
-        if (full[fi] && full[fi].role === 'assistant' && same(fi, 0)
-          && String(full[fi].text || '') !== String(leading[0].text || '')) { forcedR = fi; break; }
+        var fr = full[fi];
+        if (!fr || fr.role !== 'assistant' || !same(fi, firstConvIdx)) continue;
+        var recFirstText = String(fr.text || '');
+        if (liveFirstText.indexOf(recFirstText) !== 0) continue;
+        var cand = { fi: fi, exact: liveFirstText === recFirstText };
+        cands.push(cand);
+        if (cand.exact) exactCands.push(cand);
+      }
+      var useCands = exactCands.length ? exactCands : cands;
+      var bestScore = -1;
+      for (var ci = 0; ci < useCands.length; ci++) {
+        var candR = useCands[ci].fi;
+        var savedAnchors = anchors;
+        anchors = [];
+        solve(0, candR, 0, firstConvIdx);
+        solve(candR + 1, n, firstConvIdx + 1, skipFrom);
+        var score = anchors.length;
+        anchors = savedAnchors;
+        if (score > bestScore) { bestScore = score; forcedR = candR; forcedLead = firstConvIdx; }
       }
     }
     if (forcedR >= 0) {
-      anchors.push([forcedR, 0]);
-      solve(0, forcedR, 0, 0);
-      solve(forcedR + 1, n, 1, skipFrom);
+      solve(0, forcedR, 0, forcedLead);
+      anchors.push([forcedR, forcedLead]);
+      solve(forcedR + 1, n, forcedLead + 1, skipFrom);
     } else {
       solve(0, n, 0, skipFrom);
     }
@@ -571,14 +595,20 @@
             if (q2r === 'user' || q2r === 'assistant') { lastConv2 = leading[q2]; break; }
           }
           if (!lastConv2 || lastConv2.role !== 'assistant') continue;
-          var preConv2 = null;
+          var preConv2 = null, preConv2Idx = -1;
           for (var q3 = pos - k2 - 1; q3 >= 0; q3--) {
             var q3r = leading[q3] && leading[q3].role;
-            if (q3r === 'user' || q3r === 'assistant') { preConv2 = leading[q3]; break; }
+            if (q3r === 'user' || q3r === 'assistant') { preConv2 = leading[q3]; preConv2Idx = q3; break; }
           }
           if (preConv2 && preConv2.role === 'user') {
+            var firstConvWin = -1;
+            for (var qw = pos - k2; qw < pos; qw++) {
+              var qwr = leading[qw] && leading[qw].role;
+              if (qwr === 'user' || qwr === 'assistant') { firstConvWin = qw; break; }
+            }
+            var durableEnd = firstConvWin >= 0 ? firstConvWin : pos;
             var hasDurable2 = false;
-            for (var dq = pos - k2; dq < pos; dq++) {
+            for (var dq = preConv2Idx + 1; dq < durableEnd; dq++) {
               var dqr = leading[dq] && leading[dq].role;
               if (dqr === 'activity' || dqr === 'thought' || dqr === 'status') { hasDurable2 = true; break; }
             }

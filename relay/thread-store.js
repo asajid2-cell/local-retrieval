@@ -137,11 +137,12 @@ function createThreadStore(stateDir) {
         }
         if (prevLiveIdx < 0) {
           if (prevRecIdx >= recStart) {
+            if (String(lj.text || '').length < String(rr.text || '').length) continue;
             let knownEarlier = false;
             for (let rj = 0; rj < recStart; rj++) {
               const rrow = rec[rj];
               if (rrow && rrow.role === 'assistant' && recKeys[rj] === liveKeys[j]
-                && String(rrow.text || '') === String(lj.text || '')) { knownEarlier = true; break; }
+                && compatible(rj, j)) { knownEarlier = true; break; }
             }
             if (knownEarlier) continue;
           }
@@ -201,15 +202,8 @@ function createThreadStore(stateDir) {
       for (let x = 0; x < k; x++) {
         if (!compatible(rec.length - k + x, x)) { ok = false; break; }
         const rrow = rec[rec.length - k + x], lrow = live[x];
-        if (rrow && lrow && rrow.role === 'assistant' && lrow.role === 'assistant'
-          && String(rrow.text || '') !== String(lrow.text || '')) {
-          for (let rj = 0; rj < rec.length - k + x; rj++) {
-            const erj = rec[rj];
-            if (erj && erj.role === 'assistant' && recKeys[rj] === liveKeys[x]
-              && String(erj.text || '') === String(lrow.text || '')) { ok = false; break; }
-          }
-          if (!ok) break;
-        }
+        if (x === 0 && rrow && lrow && rrow.role === 'assistant' && lrow.role === 'assistant'
+          && String(lrow.text || '').length < String(rrow.text || '').length) { ok = false; break; }
       }
       if (ok && !liveNovelPending && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
     }

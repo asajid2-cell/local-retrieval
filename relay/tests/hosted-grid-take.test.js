@@ -146,7 +146,8 @@ test('HAR-48 a late commit after a refusal clears the stale gridFail', async t =
   assert.equal(got.last().gridEpoch, retryEpoch);
 });
 
-test('HAR-48 a take with the PC link down says so and keeps the pin for the re-pin', async t => {  const { h, host } = await boot(t, [tabOf()]);
+test('HAR-48 a take with the PC link down says so and keeps the pin for the re-pin', async t => {
+  const { h, host } = await boot(t, [tabOf()]);
   const { ws, got } = await attach(t, h, 'grid-tab', 100, 30);
   host.close();
   await sleep(250);
