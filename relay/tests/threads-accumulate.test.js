@@ -3046,6 +3046,114 @@ test('round 54 pending prefix growth and reserved durable occurrence matching', 
   ]);
   assert.deepEqual(Array.from(outExact, m => m.text),
     ['A', 'B', 'C', 'D', 'F', 'T', 'T\nmore']);
+
+  const s4 = harness();
+  s4.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'T'), msg('activity', 'U'),
+    msg('activity', 'T\nmore'), msg('activity', 'V'),
+  ]);
+  let liveSeq = [
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('activity', 'T\nmore'), msg('activity', 'U'),
+    msg('activity', 'T\nmore'),
+  ];
+  let outSeq = s4.accumulate(liveSeq);
+  assert.deepEqual(Array.from(outSeq, m => m.text),
+    ['A', 'B', 'C', 'D', 'F', 'T\nmore', 'U', 'T\nmore', 'V']);
+  outSeq = s4.accumulate(liveSeq);
+  assert.deepEqual(Array.from(outSeq, m => m.text),
+    ['A', 'B', 'C', 'D', 'F', 'T\nmore', 'U', 'T\nmore', 'V']);
+});
+
+test('round 55 repeated prompt, trailing durable, reserved durable prefix, and grown pre-pending', () => {
+  const s1 = harness();
+  s1.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('activity', 'T'), msg('assistant', 'D'),
+  ]);
+  let live1 = [
+    msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'),
+    msg('activity', 'T'), msg('assistant', 'D'),
+    msg('user', 'C'), msg('assistant', 'D'),
+  ];
+  let out1 = s1.accumulate(live1);
+  assert.deepEqual(Array.from(out1, m => m.text),
+    ['A', 'B', 'C', 'T', 'D', 'C', 'D']);
+  out1 = s1.accumulate(live1);
+  assert.deepEqual(Array.from(out1, m => m.text),
+    ['A', 'B', 'C', 'T', 'D', 'C', 'D']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'),
+  ]);
+  s2.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'), msg('activity', 'T'),
+  ]);
+  let live2 = [msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'), msg('assistant', 'G')];
+  let out2 = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out2, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'T']);
+  let live2b = [
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'), msg('user', 'H'), msg('assistant', 'I'),
+  ];
+  out2 = s2.accumulate(live2b);
+  assert.deepEqual(Array.from(out2, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'T', 'H', 'I']);
+
+  const s3 = harness();
+  s3.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'),
+  ]);
+  s3.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G1'), msg('activity', 'T'), msg('assistant', 'G2'),
+  ]);
+  let live3 = [
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G1'), msg('assistant', 'G2'),
+    msg('user', 'H'), msg('assistant', 'I'),
+  ];
+  let out3 = s3.accumulate(live3);
+  assert.deepEqual(Array.from(out3, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G1', 'T', 'G2', 'H', 'I']);
+
+  const s4 = harness();
+  s4.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'),
+  ]);
+  let live4 = [
+    msg('activity', 'U'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'X'), msg('assistant', 'E'),
+  ];
+  let out4 = s4.accumulate(live4);
+  assert.deepEqual(Array.from(out4, m => m.text),
+    ['A', 'B', 'C', 'D', 'U', 'X', 'E']);
+
+  const s5 = harness();
+  s5.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'),
+  ]);
+  let live5 = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D\nmore'),
+    msg('user', 'X'), msg('assistant', 'E'),
+  ];
+  let out5 = s5.accumulate(live5);
+  assert.deepEqual(Array.from(out5, m => m.text),
+    ['A', 'B\nmore', 'C', 'D\nmore', 'X', 'E']);
+  out5 = s5.accumulate(live5);
+  assert.deepEqual(Array.from(out5, m => m.text),
+    ['A', 'B\nmore', 'C', 'D\nmore', 'X', 'E']);
 });
 
 test('trailing duplicate of a just-grown turn stays suppressed', () => {

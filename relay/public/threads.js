@@ -933,7 +933,7 @@
         if (typeof onUpdate === 'function') onUpdate(ur, us);
       }
     }
-    function skipBeforeDuplicateSuffix(at, lim, updateSink) {
+    function skipBeforeDuplicateSuffix(at, lim, updateSink, boundaryOk) {
       if (lim === undefined) lim = limit;
       var tgt = base;
       var maxLen = Math.min(lim - at - 1, tgt.length);
@@ -956,7 +956,7 @@
           var memo = {};
           function walkMatch(walk, recPos, sawBlock) {
             if (recPos >= tgt.length) {
-              if (sawBlock || walk >= lim || blockAt(walk, lim) > 0) return { updates: [] };
+              if (sawBlock || (boundaryOk && walk >= lim) || blockAt(walk, lim) > 0) return { updates: [] };
               return null;
             }
             var mk = walk + ':' + recPos + ':' + (sawBlock ? 1 : 0);
@@ -1005,11 +1005,22 @@
     function prefixClean(ri) {
       var pr = from, sink = [];
       while (pr < ri) {
+        if (from === 0 && pr === ri - 1 && pr > from && base.length) {
+          var lastBase = base[base.length - 1], lastLive = src[pr];
+          if (lastBase && lastLive && messageKey(lastBase) === messageKey(lastLive)
+            && bodyCompatible(lastBase.text, lastLive.text)) {
+            if (String(lastLive.text || '').length > String(lastBase.text || '').length) {
+              sink.push(lastBase, lastLive);
+            }
+            pr = ri;
+            continue;
+          }
+        }
         var pb = blockAt(pr, ri);
         if (pb) { pr += pb; continue; }
         var pce = clippedEnd(pr, ri, true);
         if (pce > pr) { pr = pce; continue; }
-        var pskip = skipBeforeDuplicateSuffix(pr, ri, sink);
+        var pskip = skipBeforeDuplicateSuffix(pr, ri, sink, true);
         if (pskip > pr) { pr = pskip; continue; }
         var prole = src[pr] && src[pr].role;
         if (prole === 'user' || prole === 'assistant') return null;
@@ -1187,12 +1198,22 @@
         for (var sk = maxS; sk >= 1 && !matchedS; sk--) {
           var sameS = true;
           var pendingUpdates = [];
-          for (var sx = 0; sx < sk; sx++) {
-            var sr = rec[rec.length - sk + sx], sm = src[pos + sx];
-            if (!sr || !sm || messageKey(sr) !== messageKey(sm)
-              || !bodyCompatible(sr.text, sm.text)
-              || (from !== 0 && String(sr.text || '') !== String(sm.text || ''))) { sameS = false; break; }
-            if (String(sm.text || '').length > String(sr.text || '').length) pendingUpdates.push(sr, sm);
+          var riS = rec.length - 1;
+          for (var sx = sk - 1; sx >= 0; sx--) {
+            var sm = src[pos + sx];
+            while (riS >= 0) {
+              var sr = rec[riS];
+              if (sr && sm && messageKey(sr) === messageKey(sm)
+                && bodyCompatible(sr.text, sm.text)
+                && (from === 0 || String(sr.text || '') === String(sm.text || ''))) break;
+              if (sr && sr.role !== 'user' && sr.role !== 'assistant') { riS--; continue; }
+              sameS = false; break;
+            }
+            if (!sameS) break;
+            if (riS < 0) { sameS = false; break; }
+            var srMatched = rec[riS];
+            if (String(sm.text || '').length > String(srMatched.text || '').length) pendingUpdates.push(srMatched, sm);
+            riS--;
           }
           if (!sameS) continue;
           var endAss = false, suffixHasConv = false;
@@ -1224,84 +1245,114 @@
       if (!emittedNew) {
         var ce = clippedEnd(pos, limit, reserveAt >= 0);
         if (ce > pos) { pos = ce; continue; }
-        var sbd = skipBeforeDuplicateSuffix(pos, limit);
+        var sbd = skipBeforeDuplicateSuffix(pos, limit, null, reserveAt >= 0);
         if (sbd > pos) { pos = sbd; continue; }
       }
-      out.push(src[pos]);
-      var er = src[pos] && src[pos].role;
+      var emitRow = src[pos];
+      var er = emitRow && emitRow.role;
+      if (reserveAt >= 0 && pendingMsg && pos < reserveAt && er !== 'user' && er !== 'assistant') {
+        var anchored = {};
+        for (var ak in emitRow) anchored[ak] = emitRow[ak];
+        anchored.__beforeRec = pendingMsg;
+        emitRow = anchored;
+      }
+      out.push(emitRow);
       if (er === 'user') { expectReply = true; consumedDup = false; emittedNew = true; }
       else if (er === 'assistant') { expectReply = false; consumedDup = false; emittedNew = true; }
-      else { consumedDup = false; emittedNew = true; }
+      else { consumedDup = false; }
       pos++;
     }
     if (reserveAt >= 0) {
-      var tailRecIdx = pendingIndex + 1;
-      var heldDurable = [];
-      var tailStopped = false;
-      function flushHeld(beforeRec) {
-        for (var h = 0; h < heldDurable.length; h++) {
-          var hm = heldDurable[h];
-          if (beforeRec) {
-            var copy = {};
-            for (var hk in hm) copy[hk] = hm[hk];
-            copy.__beforeRec = beforeRec;
-            hm = copy;
-          }
-          out.push(hm);
-        }
-        heldDurable = [];
+      var recDur = [];
+      for (var rdi = pendingIndex + 1; rdi < rec.length; rdi++) {
+        var rdm = rec[rdi];
+        if (!rdm) continue;
+        if (rdm.role === 'user' || rdm.role === 'assistant') break;
+        recDur.push(rdm);
       }
-      for (var r = reserveAt + 1; r < src.length; r++) {
-        var sm = src[r];
-        if (!sm) continue;
-        var smConv = sm.role === 'user' || sm.role === 'assistant';
-        var matchedTail = false;
-        if (!tailStopped && !smConv) {
-          var foundTi = -1;
-          for (var ti = tailRecIdx; ti < rec.length; ti++) {
-            var tr0 = rec[ti];
-            if (!tr0) continue;
-            if (tr0.role === 'user' || tr0.role === 'assistant') break;
-            if (tr0.role === sm.role && String(tr0.text || '') === String(sm.text || '')) {
-              foundTi = ti; break;
-            }
-          }
-          if (foundTi < 0 && from === 0) {
-            for (var ti2 = tailRecIdx; ti2 < rec.length; ti2++) {
-              var tr1 = rec[ti2];
-              if (!tr1) continue;
-              if (tr1.role === 'user' || tr1.role === 'assistant') break;
-              if (tr1.role === sm.role && messageKey(tr1) === messageKey(sm)
-                && bodyCompatible(tr1.text, sm.text)) {
-                foundTi = ti2; break;
-              }
-            }
-          }
-          if (foundTi >= 0) {
-            var tr = rec[foundTi];
-            if (String(sm.text || '').length > String(tr.text || '').length
-              && bodyCompatible(tr.text, sm.text)) {
-              tr.text = sm.text; tr.kind = sm.kind || tr.kind;
-              if (typeof onUpdate === 'function') onUpdate(tr, sm);
-            }
-            flushHeld(tr);
-            tailRecIdx = foundTi + 1;
-            matchedTail = true;
-          }
+      var srcDur = [], srcRest = [], inRest = false;
+      for (var sdi = reserveAt + 1; sdi < src.length; sdi++) {
+        var sdm = src[sdi];
+        if (!sdm) continue;
+        var sdr = sdm.role;
+        if (!inRest && sdr !== 'user' && sdr !== 'assistant') srcDur.push(sdm);
+        else { inRest = true; srcRest.push(sdm); }
+      }
+      function durableCompat(tr, sm) {
+        if (!tr || !sm) return false;
+        if (tr.role === 'user' || tr.role === 'assistant') return false;
+        if (sm.role === 'user' || sm.role === 'assistant') return false;
+        if (tr.role !== sm.role) return false;
+        if (messageKey(tr) !== messageKey(sm)) return false;
+        if (from === 0) return bodyCompatible(tr.text, sm.text);
+        return String(tr.text || '') === String(sm.text || '');
+      }
+      var R = recDur.length, S = srcDur.length;
+      var dpM = [], dpX = [], dpC = [];
+      for (var di = 0; di <= R; di++) {
+        dpM[di] = []; dpX[di] = []; dpC[di] = [];
+        for (var dj = 0; dj <= S; dj++) {
+          dpM[di][dj] = 0; dpX[di][dj] = 0; dpC[di][dj] = '';
         }
-        if (matchedTail) continue;
-        if (smConv) {
-          flushHeld(null);
-          out.push(sm);
-          tailStopped = true;
-          tailRecIdx = rec.length;
-        } else if (!tailStopped) {
-          heldDurable.push(sm);
+      }
+      for (var ui = 1; ui <= R; ui++) dpC[ui][0] = 'up';
+      for (var lj = 1; lj <= S; lj++) dpC[0][lj] = 'left';
+      for (var ii = 1; ii <= R; ii++) {
+        for (var jj = 1; jj <= S; jj++) {
+          var bm = -1, bx = -1, bc = '';
+          function consider(m, x, c) {
+            if (m > bm || (m === bm && x > bx)) { bm = m; bx = x; bc = c; }
+          }
+          consider(dpM[ii - 1][jj], dpX[ii - 1][jj], 'up');
+          consider(dpM[ii][jj - 1], dpX[ii][jj - 1], 'left');
+          if (durableCompat(recDur[ii - 1], srcDur[jj - 1])) {
+            var em = dpM[ii - 1][jj - 1] + 1;
+            var ex = dpX[ii - 1][jj - 1]
+              + (String(recDur[ii - 1].text || '') === String(srcDur[jj - 1].text || '') ? 1 : 0);
+            consider(em, ex, 'diag');
+          }
+          dpM[ii][jj] = bm; dpX[ii][jj] = bx; dpC[ii][jj] = bc;
+        }
+      }
+      var matchOfSrc = [];
+      for (var mk0 = 0; mk0 < S; mk0++) matchOfSrc[mk0] = null;
+      var bi = R, bj = S;
+      while (bi > 0 || bj > 0) {
+        var choice = (bi > 0 && bj > 0) ? dpC[bi][bj] : (bi > 0 ? 'up' : 'left');
+        if (choice === 'diag') {
+          matchOfSrc[bj - 1] = recDur[bi - 1];
+          bi--; bj--;
+        } else if (choice === 'up') {
+          bi--;
         } else {
-          out.push(sm);
+          bj--;
         }
       }
-      flushHeld(null);
+      for (var sk = 0; sk < S; sk++) {
+        var smk = srcDur[sk], matchedRec = matchOfSrc[sk];
+        if (matchedRec) {
+          if (String(smk.text || '').length > String(matchedRec.text || '').length
+            && bodyCompatible(matchedRec.text, smk.text)) {
+            matchedRec.text = smk.text;
+            matchedRec.kind = smk.kind || matchedRec.kind;
+            if (typeof onUpdate === 'function') onUpdate(matchedRec, smk);
+          }
+          continue;
+        }
+        var nextRec = null;
+        for (var lk = sk + 1; lk < S; lk++) {
+          if (matchOfSrc[lk]) { nextRec = matchOfSrc[lk]; break; }
+        }
+        if (nextRec) {
+          var copy = {};
+          for (var ck in smk) copy[ck] = smk[ck];
+          copy.__beforeRec = nextRec;
+          out.push(copy);
+        } else {
+          out.push(smk);
+        }
+      }
+      for (var rr = 0; rr < srcRest.length; rr++) out.push(srcRest[rr]);
     } else {
       while (pos < src.length) out.push(src[pos++]);
     }
