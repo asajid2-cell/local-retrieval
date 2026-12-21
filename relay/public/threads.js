@@ -640,7 +640,7 @@
         for (var far = 0; far < n; far++) {
           var farm = full[far];
           if (!farm || !durableRole(farm.role) || actUsedRec[far]) continue;
-          if (messageKey(farm) === messageKey(al) && bodyCompatible(farm.text, al.text)
+          if (farm.__reservedPrefix && messageKey(farm) === messageKey(al) && bodyCompatible(farm.text, al.text)
             && String(al.text || '').length > String(farm.text || '').length) {
             if (true) {
               farm.text = al.text;
@@ -797,7 +797,7 @@
         var lrow2 = leading[lm2];
         if (!lrow2) continue;
         if (lrow2.role === 'user' || lrow2.role === 'assistant') continue;
-        if (leadMatch[lm2] >= 0) {
+        if (leadMatch[lm2] >= 0 && leadMatch[lm2] >= riStart && leadMatch[lm2] < riEnd) {
           var ar2 = leadMatch[lm2];
           while (rc < ar2) out.push(recorded[rc++]);
           for (var qn = ln; qn < lm2; qn++) {
@@ -1333,7 +1333,7 @@
       }
       var emitRow = src[pos];
       var er = emitRow && emitRow.role;
-      if (reserveAt < 0 && er !== 'user' && er !== 'assistant') {
+      if (reserveAt < 0 && from === 0 && !emittedNew && er !== 'user' && er !== 'assistant') {
         var dupDur = null;
         for (var ddi = 0; ddi < rec.length; ddi++) {
           var rdd = rec[ddi];
