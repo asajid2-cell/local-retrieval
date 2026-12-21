@@ -1766,6 +1766,7 @@ function accumulateThreads(live, accKey){
     // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id
     // survives a text update, so an open thought block stays open while the message below it streams.
     const row={ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' };
+    if(m.__reservedPrefix) row.__reservedPrefix=true;
     const anchorIndex=m.__beforeRec ? merged.indexOf(m.__beforeRec) : -1;
     if(anchorIndex>=0) merged.splice(anchorIndex, 0, row);
     else merged.push(row);

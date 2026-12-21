@@ -384,6 +384,23 @@
     var n = prefixLen;
     var m = (leading && leading.length) || 0;
     var out = [];
+    if (m && recorded) {
+      var keptLeading = [];
+      for (var rpl = 0; rpl < m; rpl++) {
+        var lrpl = leading[rpl];
+        var dropFlagged = false;
+        if (lrpl && lrpl.role !== 'user' && lrpl.role !== 'assistant') {
+          for (var rpf = 0; rpf < n; rpf++) {
+            var rrpf = recorded[rpf];
+            if (!rrpf || !rrpf.__reservedPrefix) continue;
+            if (rrpf.role === lrpl.role && messageKey(rrpf) === messageKey(lrpl)
+              && String(rrpf.text || '') === String(lrpl.text || '')) { dropFlagged = true; break; }
+          }
+        }
+        if (!dropFlagged) keptLeading.push(lrpl);
+      }
+      if (keptLeading.length !== m) { leading = keptLeading; m = leading.length; }
+    }
     if (!m) return recorded.slice();
     var skipFrom = m;
     if (overlapRec && overlapRec.length && m) {
@@ -393,7 +410,8 @@
         for (var d = 0; d < dlen; d++) {
           var lmd = leading[m - dlen + d], rmd = overlapRec[d];
           if (!lmd || !rmd || messageKey(lmd) !== messageKey(rmd)
-            || String(lmd.text || '') !== String(rmd.text || '')) { dup = false; break; }
+            || !bodyCompatible(lmd.text, rmd.text)
+            || (lmd.role !== 'user' && lmd.role !== 'assistant')) { dup = false; break; }
         }
         if (dup) { skipFrom = m - dlen; break; }
       }
@@ -1006,11 +1024,17 @@
       var pr = from, sink = [];
       while (pr < ri) {
         if (from === 0 && pr === ri - 1 && pr > from && base.length) {
-          var lastBase = base[base.length - 1], lastLive = src[pr];
-          if (lastBase && lastLive && messageKey(lastBase) === messageKey(lastLive)
-            && bodyCompatible(lastBase.text, lastLive.text)) {
-            if (String(lastLive.text || '').length > String(lastBase.text || '').length) {
-              sink.push(lastBase, lastLive);
+          var lastConvo = null;
+          for (var lbc = base.length - 1; lbc >= 0; lbc--) {
+            var lbm = base[lbc];
+            if (!lbm) continue;
+            if (lbm.role === 'user' || lbm.role === 'assistant') { lastConvo = lbm; break; }
+          }
+          var lastLive = src[pr];
+          if (lastConvo && lastLive && messageKey(lastConvo) === messageKey(lastLive)
+            && bodyCompatible(lastConvo.text, lastLive.text)) {
+            if (String(lastLive.text || '').length > String(lastConvo.text || '').length) {
+              sink.push(lastConvo, lastLive);
             }
             pr = ri;
             continue;
@@ -1028,9 +1052,10 @@
       }
       return sink;
     }
+    var reservedUpdates = null;
     for (var ci = reserveCandidates.length - 1; ci >= 0; ci--) {
       var pcUpdates = prefixClean(reserveCandidates[ci]);
-      if (pcUpdates) { reserveAt = reserveCandidates[ci]; applyUpdatesList(pcUpdates); break; }
+      if (pcUpdates) { reserveAt = reserveCandidates[ci]; reservedUpdates = pcUpdates; break; }
     }
     limit = reserveAt >= 0 ? reserveAt : src.length;
     var out = [];
@@ -1192,13 +1217,15 @@
       }
       if (consumedDup) {
         var remLen = limit - pos;
-        var maxS = Math.min(remLen, rec.length);
+        var recDupEnd = reserveAt >= 0 ? pendingIndex : rec.length;
+        var maxS = Math.min(remLen, recDupEnd);
         var matchedS = 0;
         var matchedUpdates = null;
+        var matchedHasConv = false;
         for (var sk = maxS; sk >= 1 && !matchedS; sk--) {
           var sameS = true;
           var pendingUpdates = [];
-          var riS = rec.length - 1;
+          var riS = recDupEnd - 1;
           for (var sx = sk - 1; sx >= 0; sx--) {
             var sm = src[pos + sx];
             while (riS >= 0) {
@@ -1225,7 +1252,7 @@
               break;
             }
           }
-          if (endAss || !suffixHasConv) { matchedS = sk; matchedUpdates = pendingUpdates; }
+          if (endAss || !suffixHasConv) { matchedS = sk; matchedUpdates = pendingUpdates; matchedHasConv = suffixHasConv; }
         }
         if (matchedS) {
           for (var mu = 0; matchedUpdates && mu < matchedUpdates.length; mu += 2) {
@@ -1236,7 +1263,7 @@
           }
           pos += matchedS;
           consumedDup = false;
-          emittedNew = true;
+          if (reserveAt < 0 || matchedHasConv) emittedNew = true;
           continue;
         }
       }
@@ -1248,12 +1275,34 @@
         var sbd = skipBeforeDuplicateSuffix(pos, limit, null, reserveAt >= 0);
         if (sbd > pos) { pos = sbd; continue; }
       }
+      if (reserveAt >= 0 && pendingMsg && pos === limit - 1) {
+        var finBase = null;
+        for (var fbi = base.length - 1; fbi >= 0; fbi--) {
+          var fbm = base[fbi];
+          if (!fbm) continue;
+          if (fbm.role === 'user' || fbm.role === 'assistant') { finBase = fbm; break; }
+        }
+        if (finBase && src[pos] && messageKey(finBase) === messageKey(src[pos])
+          && bodyCompatible(finBase.text, src[pos].text)) {
+          pos = limit;
+          consumedDup = false;
+          continue;
+        }
+      }
       var emitRow = src[pos];
       var er = emitRow && emitRow.role;
       if (reserveAt >= 0 && pendingMsg && pos < reserveAt && er !== 'user' && er !== 'assistant') {
+        var alreadyRecorded = false;
+        for (var ar0 = 0; ar0 < rec.length; ar0++) {
+          var r0 = rec[ar0];
+          if (r0 && r0.role === er && messageKey(r0) === messageKey(emitRow)
+            && String(r0.text || '') === String(emitRow.text || '')) { alreadyRecorded = true; break; }
+        }
+        if (alreadyRecorded) { consumedDup = false; pos++; continue; }
         var anchored = {};
         for (var ak in emitRow) anchored[ak] = emitRow[ak];
         anchored.__beforeRec = pendingMsg;
+        anchored.__reservedPrefix = true;
         emitRow = anchored;
       }
       out.push(emitRow);
@@ -1262,6 +1311,7 @@
       else { consumedDup = false; }
       pos++;
     }
+    if (reservedUpdates) applyUpdatesList(reservedUpdates);
     if (reserveAt >= 0) {
       var recDur = [];
       for (var rdi = pendingIndex + 1; rdi < rec.length; rdi++) {

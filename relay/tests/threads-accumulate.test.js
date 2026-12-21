@@ -3138,6 +3138,33 @@ test('round 55 repeated prompt, trailing durable, reserved durable prefix, and g
   let out4 = s4.accumulate(live4);
   assert.deepEqual(Array.from(out4, m => m.text),
     ['A', 'B', 'C', 'D', 'U', 'X', 'E']);
+  out4 = s4.accumulate(live4);
+  assert.deepEqual(Array.from(out4, m => m.text),
+    ['A', 'B', 'C', 'D', 'U', 'X', 'E']);
+  out4 = s4.accumulate(live4);
+  assert.deepEqual(Array.from(out4, m => m.text),
+    ['A', 'B', 'C', 'D', 'U', 'X', 'E']);
+
+  const s4b = harness();
+  s4b.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  let live4b = [
+    msg('activity', 'U'), msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'X'),
+  ];
+  let out4b = s4b.accumulate(live4b);
+  assert.deepEqual(Array.from(out4b, m => m.text),
+    ['A', 'B', 'C', 'D', 'U', 'X']);
+  out4b = s4b.accumulate(live4b);
+  assert.deepEqual(Array.from(out4b, m => m.text),
+    ['A', 'B', 'C', 'D', 'U', 'X']);
+  out4b = s4b.accumulate(live4b);
+  assert.deepEqual(Array.from(out4b, m => m.text),
+    ['A', 'B', 'C', 'D', 'U', 'X']);
 
   const s5 = harness();
   s5.accumulate([
@@ -3154,6 +3181,36 @@ test('round 55 repeated prompt, trailing durable, reserved durable prefix, and g
   out5 = s5.accumulate(live5);
   assert.deepEqual(Array.from(out5, m => m.text),
     ['A', 'B\nmore', 'C', 'D\nmore', 'X', 'E']);
+});
+
+test('round 55 Gemini deferred prefix updates and final pre-pending suppression', () => {
+  const s1 = harness();
+  s1.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X')]);
+  const out1 = s1.accumulate([msg('user', 'C'), msg('assistant', 'D'), msg('assistant', 'D\nmore'), msg('user', 'X'), msg('assistant', 'E')]);
+  assert.deepEqual(Array.from(out1, m => m.text), ['A', 'B', 'C', 'D\nmore', 'X', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('assistant', 'D'), msg('user', 'X')]);
+  const out2 = s2.accumulate([msg('assistant', 'B\nmore'), msg('user', 'A'), msg('assistant', 'B'), msg('assistant', 'D'), msg('user', 'X'), msg('assistant', 'E')]);
+  assert.deepEqual(Array.from(out2, m => m.text), ['A', 'B\nmore', 'D', 'X', 'E']);
+
+  const s3 = harness();
+  s3.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D\nmore'), msg('user', 'X')]);
+  const out3 = s3.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('assistant', 'D'), msg('user', 'X'), msg('assistant', 'E')]);
+  assert.deepEqual(Array.from(out3, m => m.text), ['A', 'B', 'C', 'D\nmore', 'X', 'E']);
+});
+
+test('round 55 Gemini consumedDup and trailing durable before pending prefix', () => {
+  const s4 = harness();
+  s4.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'), msg('activity', 'T')]);
+  const out4 = s4.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('activity', 'T'), msg('assistant', 'D'), msg('user', 'X'), msg('assistant', 'E')]);
+  assert.equal(Array.from(out4, m => m.text).filter(t => t === 'D').length, 1);
+  assert.equal(Array.from(out4, m => m.text).filter(t => t === 'X').length, 1);
+
+  const s5 = harness();
+  s5.accumulate([msg('user', 'A'), msg('assistant', 'B'), msg('user', 'C'), msg('assistant', 'D'), msg('activity', 'T'), msg('user', 'X')]);
+  const out5 = s5.accumulate([msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'), msg('user', 'X'), msg('assistant', 'E')]);
+  assert.deepEqual(Array.from(out5, m => m.text), ['A', 'B\nmore', 'C', 'D', 'T', 'X', 'E']);
 });
 
 test('trailing duplicate of a just-grown turn stays suppressed', () => {

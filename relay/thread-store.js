@@ -342,6 +342,7 @@ function createThreadStore(stateDir) {
     for (const m of tailMsgs) {
       if (!m || !String(m.text || '').trim()) continue;
       const row = { id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' };
+      if (m.__reservedPrefix) row.__reservedPrefix = true;
       const anchorIndex = m.__beforeRec ? merged.indexOf(m.__beforeRec) : -1;
       if (anchorIndex >= 0) merged.splice(anchorIndex, 0, row);
       else merged.push(row);
