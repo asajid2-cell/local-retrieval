@@ -623,21 +623,26 @@
       }
       var exactLater = false;
       var overlapPromptMismatch = false;
-      if (overlapRec && overlapRec.length && overlapRec[0]
-        && overlapRec[0].role === 'user') {
-        var overKey = messageKey(overlapRec[0]);
-        var overText = String(overlapRec[0].text || '');
+      var overlapPrompt = null;
+      if (overlapRec && overlapRec.length) {
+        for (var oi = 0; oi < overlapRec.length; oi++) {
+          var oir = overlapRec[oi] && overlapRec[oi].role;
+          if (oir === 'user') { overlapPrompt = overlapRec[oi]; break; }
+          if (oir === 'assistant') break;
+        }
+      }
+      if (overlapRec && overlapRec.length) {
+        var overKey = overlapPrompt ? messageKey(overlapPrompt) : '';
+        var overText = overlapPrompt ? String(overlapPrompt.text || '') : '';
         for (var er2 = idx + 1; er2 < full.length && !overlapPromptMismatch; er2++) {
           var em2 = full[er2];
           if (!em2 || em2.role !== lm.role || messageKey(em2) !== messageKey(lm)
             || String(em2.text || '') !== String(lm.text || '')) continue;
-          for (var ou = er2 - 1; ou > idx; ou--) {
-            var our = full[ou] && full[ou].role;
-            if (our !== 'user' && our !== 'assistant') continue;
-            if (our === 'user' && (messageKey(full[ou]) !== overKey
+          if (anchoredRec[er2]) continue;
+          var ou = recPrevUser[er2];
+          if (ou > idx && full[ou] && full[ou].role === 'user'
+            && (!overlapPrompt || messageKey(full[ou]) !== overKey
               || String(full[ou].text || '') !== overText)) overlapPromptMismatch = true;
-            break;
-          }
         }
       }
       for (var er = idx + 1; er < full.length; er++) {

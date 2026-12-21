@@ -2567,6 +2567,82 @@ test('round 48 repeated overlap prompt updates growth while a different later pr
     ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'continue', 'Result\nalpha completed', 'continue', 'D']);
 });
 
+test('round 48 overlap prompt resolves through leading durable rows', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'), msg('assistant', 'B\nmore'),
+    msg('activity', 'T'), msg('user', 'Y'), msg('assistant', 'E'),
+  ]);
+  const live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('activity', 'T'), msg('user', 'Y'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'Y', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'Y', 'E']);
+});
+
+test('round 48 durable and assistant-led overlap prompt guards', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  let live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('activity', 'T'), msg('user', 'Y'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'Y', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'Y', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q3'), msg('assistant', 'Result\nalpha completed'),
+    msg('assistant', 'D1'), msg('assistant', 'D2'),
+  ]);
+  live = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('assistant', 'D1'), msg('assistant', 'D2'),
+  ];
+  out = s2.accumulate(live);
+  assert.equal(out[1].text, 'Result\nalpha');
+  let firstTexts = Array.from(out, m => m.text);
+  out = s2.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), firstTexts);
+
+  const s3 = harness();
+  s3.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q3'), msg('assistant', 'Prep'),
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  live = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s3.accumulate(live);
+  assert.equal(out[1].text, 'Result\nalpha');
+  firstTexts = Array.from(out, m => m.text);
+  out = s3.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), firstTexts);
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([
