@@ -198,18 +198,19 @@ function createThreadStore(stateDir) {
     if (novelPendingReply(rec.length, 0, live.length)) liveNovelPending = true;
     let prefix = null, floating = null;
     for (let k = maxK; k > 0 && !prefix; k--) {
-      let ok = true, seenConv = false;
+      let ok = true, seenConv = false, durableOnly = true;
       for (let x = 0; x < k; x++) {
         if (!compatible(rec.length - k + x, x)) { ok = false; break; }
         const rrow = rec[rec.length - k + x], lrow = live[x];
         const rrRole = rrow && rrow.role, lrRole = lrow && lrow.role;
+        if (lrRole === 'user' || lrRole === 'assistant') durableOnly = false;
         if (!seenConv && (rrRole === 'user' || rrRole === 'assistant' || lrRole === 'user' || lrRole === 'assistant')) {
           seenConv = true;
           if (rrRole === 'assistant' && lrRole === 'assistant'
             && String(lrow.text || '').length < String(rrow.text || '').length) { ok = false; break; }
         }
       }
-      if (ok && !liveNovelPending && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
+      if (ok && (!liveNovelPending || durableOnly) && !novelPendingReply(rec.length - k, 0, k)) prefix = { overlap: k, liveStart: 0, anchored: true };
     }
     // Floating match: >=2 turns with a non-wildcard key always trusted. A single non-wildcard match
     // is allowed at an offset only when every row above it is context (never unseen user/assistant turns).

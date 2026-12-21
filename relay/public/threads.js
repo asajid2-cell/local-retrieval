@@ -923,6 +923,42 @@
       }
       return -1;
     }
+    function skipBeforeDuplicateSuffix(at, lim) {
+      if (lim === undefined) lim = limit;
+      var maxLen = Math.min(lim - at - 1, rec.length);
+      for (var len = 1; len <= maxLen; len++) {
+        var q = at + len;
+        var walk = q, sawBlock = false;
+        while (walk < lim) {
+          if (sawBlock) {
+            var maxTail = Math.min(lim - walk, rec.length);
+            for (var tailLen = maxTail; tailLen >= 1; tailLen--) {
+              var tailOk = true;
+              for (var tx = 0; tx < tailLen; tx++) {
+                var sr = rec[rec.length - tailLen + tx], sm = src[walk + tx];
+                if (!sr || !sm || messageKey(sr) !== messageKey(sm)
+                  || String(sr.text || '') !== String(sm.text || '')) { tailOk = false; break; }
+              }
+              if (!tailOk) continue;
+              var recStart = rec.length - tailLen - len;
+              if (recStart < 0) break;
+              var preOk = true;
+              for (var px = 0; px < len; px++) {
+                var pr = rec[recStart + px], pm = src[at + px];
+                if (!pr || !pm || messageKey(pr) !== messageKey(pm)
+                  || String(pr.text || '') !== String(pm.text || '')) { preOk = false; break; }
+              }
+              if (preOk) return q;
+              break;
+            }
+          }
+          var bk = blockAt(walk, lim);
+          if (!bk) break;
+          walk += bk; sawBlock = true;
+        }
+      }
+      return -1;
+    }
     function prefixClean(ri) {
       var pr = from;
       while (pr < ri) {
@@ -1136,6 +1172,8 @@
       if (!emittedNew) {
         var ce = clippedEnd(pos, limit, reserveAt >= 0);
         if (ce > pos) { pos = ce; continue; }
+        var sbd = skipBeforeDuplicateSuffix(pos, limit);
+        if (sbd > pos) { pos = sbd; continue; }
       }
       out.push(src[pos]);
       var er = src[pos] && src[pos].role;

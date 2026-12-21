@@ -2684,6 +2684,69 @@ test('round 49 anchored exact copy does not mask a later unanchored copy', () =>
     ['A', 'B', 'C', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
 });
 
+test('round 50 pending reply preserves an exact durable-only suffix overlap', () => {
+  const s = harness();
+  const init = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('activity', 'T'),
+  ]);
+  const actId = init.find(m => m.role === 'activity').id;
+  const live = [msg('activity', 'T'), msg('assistant', 'D')];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'D']);
+  assert.equal(out.filter(m => m.text === 'T').length, 1);
+  assert.equal(out.find(m => m.text === 'T').id, actId);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'T', 'D']);
+  assert.equal(out.find(m => m.text === 'T').id, actId);
+});
+
+test('round 50 assistant-ending clipped replay converges for novel, grown, and durable endings', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  let live = [
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'N', 'G']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'N', 'G']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'N', 'G']);
+  const ext = [
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'), msg('user', 'H'), msg('assistant', 'I'),
+  ];
+  out = s.accumulate(ext);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'H', 'I']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('activity', 'T'), msg('assistant', 'G'),
+  ];
+  out = s2.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'G']);
+  out = s2.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'G']);
+  out = s2.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'T', 'G']);
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([

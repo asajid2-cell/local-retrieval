@@ -2847,6 +2847,42 @@ test('store.observe orders trailing floating activities and allows mixed shrink/
   store.reset('r49b');
 
   fake = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('activity', 'T'),
+  ];
+  assert.equal(store.observe('r50a', snap, 80), true);
+  const r50Act = store.list('r50a').leaves[0].messages.find(x => x.role === 'activity').id;
+  fake = [m('activity', 'T'), m('assistant', 'D')];
+  assert.equal(store.observe('r50a', snap, 80), true);
+  assert.deepEqual(texts('r50a'), ['A', 'B', 'C', 'T', 'D']);
+  assert.equal(store.list('r50a').leaves[0].messages.find(x => x.text === 'T').id, r50Act);
+  assert.equal(store.observe('r50a', snap, 80), false);
+  store.reset('r50a');
+
+  fake = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'X'),
+  ];
+  assert.equal(store.observe('r50b', snap, 80), true);
+  fake = [
+    m('assistant', 'N'), m('user', 'C'), m('assistant', 'D'),
+    m('assistant', 'G'),
+  ];
+  assert.equal(store.observe('r50b', snap, 80), true);
+  assert.deepEqual(texts('r50b'), ['A', 'B', 'C', 'D', 'X', 'N', 'G']);
+  assert.equal(store.observe('r50b', snap, 80), false);
+  assert.equal(store.observe('r50b', snap, 80), false);
+  assert.deepEqual(texts('r50b'), ['A', 'B', 'C', 'D', 'X', 'N', 'G']);
+  fake = [
+    m('assistant', 'N'), m('user', 'C'), m('assistant', 'D'),
+    m('assistant', 'G'), m('user', 'H'), m('assistant', 'I'),
+  ];
+  assert.equal(store.observe('r50b', snap, 80), true);
+  assert.deepEqual(texts('r50b'), ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'H', 'I']);
+  store.reset('r50b');
+
+  fake = [
     m('user', 'X'), m('assistant', 'B'),
     m('user', 'A1'), m('assistant', 'A2'),
     m('activity', 'T'),
