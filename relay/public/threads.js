@@ -925,32 +925,68 @@
     }
     function skipBeforeDuplicateSuffix(at, lim) {
       if (lim === undefined) lim = limit;
-      var maxLen = Math.min(lim - at - 1, rec.length);
+      var tgt = base;
+      var maxLen = Math.min(lim - at - 1, tgt.length);
+      function noteUpdate(updates, rrow, srow) {
+        if (String(srow.text || '').length > String(rrow.text || '').length
+          && bodyCompatible(rrow.text, srow.text)) updates.push(rrow, srow);
+      }
+      function commitUpdates(updates) {
+        for (var u = 0; u < updates.length; u += 2) {
+          var ur = updates[u], us = updates[u + 1];
+          if (String(us.text || '').length <= String(ur.text || '').length) continue;
+          ur.text = us.text;
+          ur.kind = us.kind || ur.kind;
+          if (typeof onUpdate === 'function') onUpdate(ur, us);
+        }
+      }
       for (var len = 1; len <= maxLen; len++) {
         var q = at + len;
-        for (var recStart = 0; recStart + len <= rec.length; recStart++) {
-          var preOk = true;
+        for (var recStart = 0; recStart + len <= tgt.length; recStart++) {
+          var preOk = true, preUpdates = [];
           for (var px = 0; px < len; px++) {
-            var pr = rec[recStart + px], pm = src[at + px];
+            var pr = tgt[recStart + px], pm = src[at + px];
             if (!pr || !pm || messageKey(pr) !== messageKey(pm)
               || !bodyCompatible(pr.text, pm.text)
               || (from !== 0 && String(pr.text || '') !== String(pm.text || ''))) { preOk = false; break; }
+            if (from === 0) noteUpdate(preUpdates, pr, pm);
           }
           if (!preOk) continue;
-          var walk = q, recPos = recStart + len, sawBlock = false;
-          while (walk < lim && recPos < rec.length) {
-            var tr = rec[recPos], tm = src[walk];
-            if (tr && tm && messageKey(tr) === messageKey(tm)
-              && bodyCompatible(tr.text, tm.text)
-              && (from === 0 || String(tr.text || '') === String(tm.text || ''))) {
-              walk++; recPos++;
-              continue;
+          var memo = {};
+          function walkMatch(walk, recPos, sawBlock) {
+            if (recPos >= tgt.length) {
+              if (sawBlock || walk >= lim || blockAt(walk, lim) > 0) return { updates: [] };
+              return null;
             }
-            var bk = blockAt(walk, lim);
-            if (bk) { walk += bk; sawBlock = true; continue; }
-            break;
+            if (walk >= lim) return null;
+            var mk = walk + ':' + recPos + ':' + (sawBlock ? 1 : 0);
+            if (Object.prototype.hasOwnProperty.call(memo, mk)) return memo[mk];
+            var tr2 = tgt[recPos], tm2 = src[walk];
+            if (tr2 && tm2 && messageKey(tr2) === messageKey(tm2)
+              && bodyCompatible(tr2.text, tm2.text)
+              && (from === 0 || String(tr2.text || '') === String(tm2.text || ''))) {
+              var sub = walkMatch(walk + 1, recPos + 1, sawBlock);
+              if (sub) {
+                var nextU = sub.updates.slice();
+                if (from === 0) noteUpdate(nextU, tr2, tm2);
+                memo[mk] = { updates: nextU };
+                return memo[mk];
+              }
+            }
+            var bk2 = blockAt(walk, lim);
+            if (bk2 > 0) {
+              var sub2 = walkMatch(walk + bk2, recPos, true);
+              if (sub2) { memo[mk] = sub2; return sub2; }
+            }
+            memo[mk] = null;
+            return null;
           }
-          if (sawBlock && recPos === rec.length) return q;
+          var result = walkMatch(q, recStart + len, false);
+          if (result) {
+            commitUpdates(preUpdates);
+            commitUpdates(result.updates);
+            return q;
+          }
         }
       }
       return -1;
@@ -962,6 +998,8 @@
         if (pb) { pr += pb; continue; }
         var pce = clippedEnd(pr, ri, true);
         if (pce > pr) { pr = pce; continue; }
+        var pskip = skipBeforeDuplicateSuffix(pr, ri);
+        if (pskip > pr) { pr = pskip; continue; }
         var prole = src[pr] && src[pr].role;
         if (prole === 'user' || prole === 'assistant') return false;
         pr++;
@@ -1164,6 +1202,7 @@
             if (typeof onUpdate === 'function') onUpdate(rUpd, sUpd);
           }
           pos += matchedS;
+          consumedDup = false;
           continue;
         }
       }
@@ -1179,30 +1218,56 @@
       var er = src[pos] && src[pos].role;
       if (er === 'user') { expectReply = true; consumedDup = false; emittedNew = true; }
       else if (er === 'assistant') { expectReply = false; consumedDup = false; emittedNew = true; }
+      else { consumedDup = false; emittedNew = true; }
       pos++;
     }
     if (reserveAt >= 0) {
       var tailRecIdx = pendingIndex + 1;
+      var heldDurable = [];
+      var tailStopped = false;
+      function flushHeld(beforeRec) {
+        for (var h = 0; h < heldDurable.length; h++) {
+          if (beforeRec) heldDurable[h].__beforeRec = beforeRec;
+          out.push(heldDurable[h]);
+        }
+        heldDurable = [];
+      }
       for (var r = reserveAt + 1; r < src.length; r++) {
         var sm = src[r];
+        if (!sm) continue;
+        var smConv = sm.role === 'user' || sm.role === 'assistant';
         var matchedTail = false;
-        for (var ti = tailRecIdx; ti < rec.length; ti++) {
-          var tr = rec[ti];
-          if (!tr) continue;
-          if (tr.role === 'user' || tr.role === 'assistant') break;
-          if (String(tr.text || '') === String(sm && sm.text || '')) {
-            if (String(sm.text || '').length >= String(tr.text || '').length
-              && (tr.text !== sm.text || (sm.kind && tr.kind !== sm.kind))) {
+        if (!tailStopped && !smConv) {
+          for (var ti = tailRecIdx; ti < rec.length; ti++) {
+            var tr = rec[ti];
+            if (!tr) continue;
+            if (tr.role === 'user' || tr.role === 'assistant') break;
+            if (tr.role !== sm.role) continue;
+            if (!bodyCompatible(tr.text, sm.text)) continue;
+            if (from !== 0 && String(tr.text || '') !== String(sm.text || '')) continue;
+            if (tr.text !== sm.text || (sm.kind && tr.kind !== sm.kind)) {
               tr.text = sm.text; tr.kind = sm.kind || tr.kind;
               if (typeof onUpdate === 'function') onUpdate(tr, sm);
             }
+            flushHeld(tr);
             tailRecIdx = ti + 1;
             matchedTail = true;
             break;
           }
         }
-        if (!matchedTail) out.push(sm);
+        if (matchedTail) continue;
+        if (smConv) {
+          flushHeld(null);
+          out.push(sm);
+          tailStopped = true;
+          tailRecIdx = rec.length;
+        } else if (!tailStopped) {
+          heldDurable.push(sm);
+        } else {
+          out.push(sm);
+        }
       }
+      flushHeld(null);
     } else {
       while (pos < src.length) out.push(src[pos++]);
     }

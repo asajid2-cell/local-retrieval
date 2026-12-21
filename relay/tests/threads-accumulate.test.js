@@ -2845,6 +2845,134 @@ test('round 52 durable, streaming, interleaved, and reserved-tail replays conver
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'F', 'T', 'G']);
 });
 
+test('round 53 pending roles, growth updates, repeated trails, and interleaved prefixes', () => {
+  const sRole = harness();
+  sRole.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'Done'),
+  ]);
+  let outRole = sRole.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('assistant', 'Done'),
+  ]);
+  assert.deepEqual(Array.from(outRole, m => m.text), ['A', 'B', 'C', 'D', 'F', 'Done', 'Done']);
+  assert.equal(outRole[outRole.length - 1].role, 'assistant');
+
+  const sPost = harness();
+  sPost.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'T'),
+  ]);
+  let outPost = sPost.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('assistant', 'G'), msg('activity', 'T'),
+  ]);
+  assert.deepEqual(Array.from(outPost, m => m.text), ['A', 'B', 'C', 'D', 'F', 'T', 'G', 'T']);
+
+  const sGrow = harness();
+  sGrow.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'T'),
+  ]);
+  let outGrow = sGrow.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('activity', 'T\nmore'),
+  ]);
+  assert.deepEqual(Array.from(outGrow, m => m.text), ['A', 'B', 'C', 'D', 'F', 'T\nmore']);
+
+  const sOrder = harness();
+  sOrder.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'T'),
+  ]);
+  let outOrder = sOrder.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('activity', 'U'), msg('activity', 'T'),
+  ]);
+  assert.deepEqual(Array.from(outOrder, m => m.text), ['A', 'B', 'C', 'D', 'F', 'U', 'T']);
+
+  const sPreGrow = harness();
+  sPreGrow.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  sPreGrow.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'),
+  ]);
+  let livePre = [
+    msg('assistant', 'N\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'),
+  ];
+  let outPre = sPreGrow.accumulate(livePre);
+  assert.deepEqual(Array.from(outPre, m => m.text), ['A', 'B', 'C', 'D', 'X', 'N\nmore', 'G']);
+  outPre = sPreGrow.accumulate(livePre);
+  assert.deepEqual(Array.from(outPre, m => m.text), ['A', 'B', 'C', 'D', 'X', 'N\nmore', 'G']);
+
+  const sRepeat = harness();
+  sRepeat.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  sRepeat.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'),
+  ]);
+  let outRepeat = sRepeat.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'), msg('assistant', 'G'),
+  ]);
+  assert.deepEqual(Array.from(outRepeat, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'G']);
+
+  const sNovel = harness();
+  sNovel.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  sNovel.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'),
+  ]);
+  let outNovel = sNovel.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'), msg('activity', 'U'), msg('assistant', 'G'),
+  ]);
+  assert.deepEqual(Array.from(outNovel, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'U', 'G']);
+
+  const sInter = harness();
+  sInter.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  let liveInter = [
+    msg('assistant', 'N'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('assistant', 'M'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'),
+  ];
+  let outInter = sInter.accumulate(liveInter);
+  assert.deepEqual(Array.from(outInter, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'M', 'F']);
+  outInter = sInter.accumulate(liveInter);
+  assert.deepEqual(Array.from(outInter, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'M', 'F']);
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([
