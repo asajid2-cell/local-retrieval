@@ -2380,6 +2380,121 @@ test('round 45 Gemini knownEarlier, scroll-reveal, and durable prefix regression
     ['T', 'Result\nalpha', 'X', 'Y', 'Q2', 'T', 'Result\nalpha completed']);
 });
 
+test('round 46 exact forced anchor yields to a stronger unforced historical alignment', () => {
+  const s = harness();
+  const init = s.accumulate([
+    msg('user', 'Q0'), msg('assistant', 'A'),
+    msg('user', 'Q1'), msg('assistant', 'R'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids = Array.from(init, m => m.id);
+  const live = [
+    msg('assistant', 'R'),
+    msg('user', 'Q0'), msg('assistant', 'A'),
+    msg('user', 'Q1'), msg('assistant', 'R'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'X'), msg('assistant', 'Y'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['R', 'Q0', 'A', 'Q1', 'R', 'Q2', 'B', 'X', 'Y', 'Q4', 'D']);
+  assert.notEqual(out[0].id, ids[3]);
+  for (let i = 1; i <= 6; i++) assert.equal(out[i].id, ids[i - 1]);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['R', 'Q0', 'A', 'Q1', 'R', 'Q2', 'B', 'X', 'Y', 'Q4', 'D']);
+});
+
+test('round 46 Gemini updateRecorded growth and exact-body scroll reveal', () => {
+  const s = harness();
+  const init = s.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q3'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids = Array.from(init, m => m.id);
+  let live = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+  assert.equal(out[1].id, ids[1]);
+  assert.equal(out[5].id, ids[5]);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+
+  const s2 = harness();
+  const init2 = s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids2 = Array.from(init2, m => m.id);
+  live = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('user', 'X'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s2.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'X', 'Q4', 'D']);
+  assert.equal(out[1].id, ids2[1]);
+  out = s2.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'X', 'Q4', 'D']);
+
+  const s3 = harness();
+  const init3 = s3.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids3 = Array.from(init3, m => m.id);
+  live = [
+    msg('assistant', 'Result\nalpha'), msg('user', 'Q1'),
+    msg('assistant', 'Result\nalpha'), msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'X'), msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s3.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Result\nalpha', 'Q1', 'Result\nalpha', 'Q2', 'B', 'X', 'Q4', 'D']);
+  assert.notEqual(out[0].id, ids3[1]);
+  for (let i = 1; i <= 4; i++) assert.equal(out[i].id, ids3[i - 1]);
+  assert.equal(out[6].id, ids3[4]);
+  assert.equal(out[7].id, ids3[5]);
+  out = s3.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Result\nalpha', 'Q1', 'Result\nalpha', 'Q2', 'B', 'X', 'Q4', 'D']);
+
+  const s4 = harness();
+  const init4 = s4.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids4 = Array.from(init4, m => m.id);
+  live = [
+    msg('assistant', 'Result\nalpha'), msg('user', 'Q1'),
+    msg('assistant', 'Result\nalpha'), msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  out = s4.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Result\nalpha', 'Q1', 'Result\nalpha', 'Q2', 'B', 'Q4', 'D']);
+  assert.notEqual(out[0].id, ids4[1]);
+  for (let i = 1; i <= 5; i++) assert.equal(out[i].id, ids4[i - 1]);
+  out = s4.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Result\nalpha', 'Q1', 'Result\nalpha', 'Q2', 'B', 'Q4', 'D']);
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([

@@ -2647,6 +2647,74 @@ test('store.observe orders trailing floating activities and allows mixed shrink/
   store.reset('r45e');
 
   fake = [
+    m('user', 'Q0'), m('assistant', 'A'),
+    m('user', 'Q1'), m('assistant', 'R'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r46a', snap, 80), true);
+  const r46Ids = Array.from(store.list('r46a').leaves[0].messages.map(x => x.id));
+  fake = [
+    m('assistant', 'R'),
+    m('user', 'Q0'), m('assistant', 'A'),
+    m('user', 'Q1'), m('assistant', 'R'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'X'), m('assistant', 'Y'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r46a', snap, 80), true);
+  r42Rows = store.list('r46a').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['R', 'Q0', 'A', 'Q1', 'R', 'Q2', 'B', 'X', 'Y', 'Q4', 'D']);
+  assert.notEqual(r42Rows[0].id, r46Ids[3]);
+  for (let i = 1; i <= 6; i++) assert.equal(r42Rows[i].id, r46Ids[i - 1]);
+  assert.equal(store.observe('r46a', snap, 80), false);
+  store.reset('r46a');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q3'), m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r46b', snap, 80), true);
+  const r46Ids2 = Array.from(store.list('r46b').leaves[0].messages.map(x => x.id));
+  fake = [
+    m('assistant', 'Result\nalpha completed'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r46b', snap, 80), true);
+  r42Rows = store.list('r46b').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+  assert.equal(r42Rows[1].id, r46Ids2[1]);
+  assert.equal(r42Rows[5].id, r46Ids2[5]);
+  assert.equal(store.observe('r46b', snap, 80), false);
+  store.reset('r46b');
+
+  fake = [
+    m('user', 'Q1'), m('assistant', 'Result\nalpha'),
+    m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r46c', snap, 80), true);
+  const r46Ids3 = Array.from(store.list('r46c').leaves[0].messages.map(x => x.id));
+  fake = [
+    m('assistant', 'Result\nalpha'), m('user', 'Q1'),
+    m('assistant', 'Result\nalpha'), m('user', 'Q2'), m('assistant', 'B'),
+    m('user', 'Q4'), m('assistant', 'D'),
+  ];
+  assert.equal(store.observe('r46c', snap, 80), true);
+  r42Rows = store.list('r46c').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['Result\nalpha', 'Q1', 'Result\nalpha', 'Q2', 'B', 'Q4', 'D']);
+  assert.notEqual(r42Rows[0].id, r46Ids3[1]);
+  for (let i = 1; i <= 5; i++) assert.equal(r42Rows[i].id, r46Ids3[i - 1]);
+  assert.equal(store.observe('r46c', snap, 80), false);
+  store.reset('r46c');
+
+  fake = [
     m('user', 'X'), m('assistant', 'B'),
     m('user', 'A1'), m('assistant', 'A2'),
     m('activity', 'T'),
