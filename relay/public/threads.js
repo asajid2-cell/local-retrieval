@@ -650,8 +650,8 @@
         if (!em) continue;
         if (em.role === lm.role && messageKey(em) === messageKey(lm)
           && String(em.text || '') === String(lm.text || '')) {
-          if (!anchoredRec[er]) exactLater = true;
-          break;
+          if (!anchoredRec[er]) { exactLater = true; break; }
+          continue;
         }
         if ((hasPrevConv || (anchoredRec[er] && !overlapPromptMismatch))
           && (em.role === 'user' || em.role === 'assistant')) break;

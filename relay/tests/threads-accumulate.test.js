@@ -2643,6 +2643,47 @@ test('round 48 durable and assistant-led overlap prompt guards', () => {
   assert.deepEqual(Array.from(out, m => m.text), firstTexts);
 });
 
+test('round 49 anchored exact copy does not mask a later unanchored copy', () => {
+  const s = harness();
+  const init = s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'P'), msg('assistant', 'B\nmore'),
+    msg('user', 'X'), msg('assistant', 'B\nmore'),
+    msg('user', 'Y'), msg('assistant', 'E'),
+  ]);
+  const ids = Array.from(init, m => m.id);
+  const live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'P'), msg('assistant', 'B\nmore'),
+    msg('user', 'Y'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'P', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+  assert.equal(out[1].id, ids[1]);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'P', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'B\nmore'),
+    msg('user', 'X'),
+  ]);
+  const live2 = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'B\nmore'),
+    msg('user', 'Y'), msg('assistant', 'E'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+});
+
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
   const s = harness();
   s.accumulate([

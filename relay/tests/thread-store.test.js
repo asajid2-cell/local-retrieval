@@ -2810,6 +2810,43 @@ test('store.observe orders trailing floating activities and allows mixed shrink/
   store.reset('r48e');
 
   fake = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'D'),
+    m('user', 'P'), m('assistant', 'B\nmore'),
+    m('user', 'X'), m('assistant', 'B\nmore'),
+    m('user', 'Y'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r49a', snap, 80), true);
+  const r49Ids = Array.from(store.list('r49a').leaves[0].messages.map(x => x.id));
+  fake = [
+    m('assistant', 'B\nmore'), m('user', 'C'), m('assistant', 'D'),
+    m('user', 'P'), m('assistant', 'B\nmore'),
+    m('user', 'Y'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r49a', snap, 80), false);
+  r42Rows = store.list('r49a').leaves[0].messages;
+  assert.deepEqual(r42Rows.map(x => x.text),
+    ['A', 'B', 'C', 'D', 'P', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+  assert.equal(r42Rows[1].id, r49Ids[1]);
+  store.reset('r49a');
+
+  fake = [
+    m('user', 'A'), m('assistant', 'B'),
+    m('user', 'C'), m('assistant', 'B\nmore'),
+    m('user', 'X'),
+  ];
+  assert.equal(store.observe('r49b', snap, 80), true);
+  fake = [
+    m('assistant', 'B\nmore'), m('user', 'C'), m('assistant', 'B\nmore'),
+    m('user', 'Y'), m('assistant', 'E'),
+  ];
+  assert.equal(store.observe('r49b', snap, 80), true);
+  assert.deepEqual(texts('r49b'), ['A', 'B', 'C', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+  assert.equal(store.observe('r49b', snap, 80), false);
+  assert.deepEqual(texts('r49b'), ['A', 'B', 'C', 'B\nmore', 'X', 'B\nmore', 'Y', 'E']);
+  store.reset('r49b');
+
+  fake = [
     m('user', 'X'), m('assistant', 'B'),
     m('user', 'A1'), m('assistant', 'A2'),
     m('activity', 'T'),
