@@ -1350,7 +1350,9 @@ test('floating overlap cannot bypass pending-reply protection and mutate histori
   let out = s.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
   out = s.accumulate(live);
-  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
 });
 
 test('gap-0 novel activity is not consumed by a later recorded gap activity', () => {
@@ -2407,6 +2409,33 @@ test('round 46 exact forced anchor yields to a stronger unforced historical alig
     ['R', 'Q0', 'A', 'Q1', 'R', 'Q2', 'B', 'X', 'Y', 'Q4', 'D']);
 });
 
+test('round 48 grown stronger unforced alignment preserves historical reply identity', () => {
+  const s = harness();
+  const init = s.accumulate([
+    msg('user', 'Q0'), msg('assistant', 'A'),
+    msg('user', 'Q1'), msg('assistant', 'R'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ]);
+  const ids = Array.from(init, m => m.id);
+  const live = [
+    msg('assistant', 'R'),
+    msg('user', 'Q0'), msg('assistant', 'A'),
+    msg('user', 'Q1'), msg('assistant', 'R\ncontinued'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'X'), msg('assistant', 'Y'),
+    msg('user', 'Q4'), msg('assistant', 'D'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['R', 'Q0', 'A', 'Q1', 'R\ncontinued', 'Q2', 'B', 'X', 'Y', 'Q4', 'D']);
+  assert.notEqual(out[0].id, ids[3]);
+  for (let i = 1; i <= 6; i++) assert.equal(out[i].id, ids[i - 1]);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['R', 'Q0', 'A', 'Q1', 'R\ncontinued', 'Q2', 'B', 'X', 'Y', 'Q4', 'D']);
+});
+
 test('round 46 Gemini updateRecorded growth and exact-body scroll reveal', () => {
   const s = harness();
   const init = s.accumulate([
@@ -2423,12 +2452,12 @@ test('round 46 Gemini updateRecorded growth and exact-body scroll reveal', () =>
   ];
   let out = s.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text),
-    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+    ['Q1', 'Result\nalpha', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
   assert.equal(out[1].id, ids[1]);
   assert.equal(out[5].id, ids[5]);
   out = s.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text),
-    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
+    ['Q1', 'Result\nalpha', 'Q2', 'B', 'Q3', 'Result\nalpha completed', 'Q4', 'D']);
 
   const s2 = harness();
   const init2 = s2.accumulate([
@@ -2444,11 +2473,11 @@ test('round 46 Gemini updateRecorded growth and exact-body scroll reveal', () =>
   ];
   out = s2.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text),
-    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'X', 'Q4', 'D']);
+    ['Q1', 'Result\nalpha', 'Q2', 'Result\nalpha completed', 'X', 'Q4', 'D']);
   assert.equal(out[1].id, ids2[1]);
   out = s2.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text),
-    ['Q1', 'Result\nalpha completed', 'Q2', 'Result\nalpha completed', 'X', 'Q4', 'D']);
+    ['Q1', 'Result\nalpha', 'Q2', 'Result\nalpha completed', 'X', 'Q4', 'D']);
 
   const s3 = harness();
   const init3 = s3.accumulate([
@@ -2493,6 +2522,49 @@ test('round 46 Gemini updateRecorded growth and exact-body scroll reveal', () =>
   out = s4.accumulate(live);
   assert.deepEqual(Array.from(out, m => m.text),
     ['Result\nalpha', 'Q1', 'Result\nalpha', 'Q2', 'B', 'Q4', 'D']);
+});
+
+test('round 48 repeated overlap prompt updates growth while a different later prompt suppresses it', () => {
+  const s = harness();
+  s.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  const live = [
+    msg('assistant', 'B\nmore'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'Y'), msg('assistant', 'E'),
+  ];
+  let out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'Y', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'Y', 'E']);
+  out = s.accumulate(live);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'Y', 'E']);
+
+  const s2 = harness();
+  const init2 = s2.accumulate([
+    msg('user', 'Q1'), msg('assistant', 'Result\nalpha'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'continue'), msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'continue'), msg('assistant', 'D'),
+  ]);
+  const ids2 = Array.from(init2, m => m.id);
+  const live2 = [
+    msg('assistant', 'Result\nalpha completed'),
+    msg('user', 'Q2'), msg('assistant', 'B'),
+    msg('user', 'continue'), msg('assistant', 'D'),
+  ];
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'continue', 'Result\nalpha completed', 'continue', 'D']);
+  assert.equal(out[1].id, ids2[1]);
+  out = s2.accumulate(live2);
+  assert.deepEqual(Array.from(out, m => m.text),
+    ['Q1', 'Result\nalpha completed', 'Q2', 'B', 'continue', 'Result\nalpha completed', 'continue', 'D']);
 });
 
 test('trailing duplicate of a just-grown turn stays suppressed', () => {

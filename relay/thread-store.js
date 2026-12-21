@@ -334,7 +334,7 @@ function createThreadStore(stateDir) {
     }
     let tailMsgs = liveMain.slice(liveStart + overlap);
     if (MuxThreads.filterRepaintTail) {
-      tailMsgs = MuxThreads.filterRepaintTail(rec, liveMain, liveStart + overlap, false, () => {
+      tailMsgs = MuxThreads.filterRepaintTail(merged, liveMain, liveStart + overlap, false, () => {
         changed = true;
       });
     }

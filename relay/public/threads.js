@@ -512,16 +512,22 @@
           anchors = [];
           solve(0, n, 0, skipFrom);
           var unforcedAnchors = anchors;
-          var recPrompt = -1;
-          for (var pp = forcedR - 1; pp >= 0; pp--) {
-            if (full[pp] && full[pp].role === 'user') { recPrompt = pp; break; }
-          }
+          var recPrompt = recPrevUser[forcedR];
           var unforcedExact = false;
           if (unforcedAnchors.length > bestScore + 1) {
+            var forcedText = String(full[forcedR].text || '');
             for (var ua = 0; ua < unforcedAnchors.length; ua++) {
               if (unforcedAnchors[ua][0] !== forcedR) continue;
               var uLead = unforcedAnchors[ua][1];
-              if (String(leading[uLead].text || '') !== String(full[forcedR].text || '')) continue;
+              var liveText = String(leading[uLead].text || '');
+              var bodyOk = liveText === forcedText;
+              if (!bodyOk && liveText.indexOf(forcedText) === 0 && recPrompt >= 0) {
+                for (var ph = 0; ph < unforcedAnchors.length; ph++) {
+                  var ar0 = unforcedAnchors[ph][0];
+                  if (ar0 < recPrompt && full[ar0] && full[ar0].role === 'user') { bodyOk = true; break; }
+                }
+              }
+              if (!bodyOk) continue;
               if (recPrompt < 0) { unforcedExact = true; break; }
               for (var up = 0; up < unforcedAnchors.length; up++) {
                 if (unforcedAnchors[up][0] === recPrompt) { unforcedExact = true; break; }
@@ -616,20 +622,20 @@
         if (plr === 'user' || plr === 'assistant') { hasPrevConv = true; break; }
       }
       var exactLater = false;
-      var overlapPromptHold = false;
+      var overlapPromptMismatch = false;
       if (overlapRec && overlapRec.length && overlapRec[0]
         && overlapRec[0].role === 'user') {
         var overKey = messageKey(overlapRec[0]);
         var overText = String(overlapRec[0].text || '');
-        for (var er2 = idx + 1; er2 < full.length && !overlapPromptHold; er2++) {
+        for (var er2 = idx + 1; er2 < full.length && !overlapPromptMismatch; er2++) {
           var em2 = full[er2];
           if (!em2 || em2.role !== lm.role || messageKey(em2) !== messageKey(lm)
             || String(em2.text || '') !== String(lm.text || '')) continue;
           for (var ou = er2 - 1; ou > idx; ou--) {
             var our = full[ou] && full[ou].role;
             if (our !== 'user' && our !== 'assistant') continue;
-            if (our === 'user' && messageKey(full[ou]) === overKey
-              && String(full[ou].text || '') === overText) overlapPromptHold = true;
+            if (our === 'user' && (messageKey(full[ou]) !== overKey
+              || String(full[ou].text || '') !== overText)) overlapPromptMismatch = true;
             break;
           }
         }
@@ -642,7 +648,7 @@
           if (!anchoredRec[er]) exactLater = true;
           break;
         }
-        if ((hasPrevConv || (anchoredRec[er] && !overlapPromptHold))
+        if ((hasPrevConv || (anchoredRec[er] && !overlapPromptMismatch))
           && (em.role === 'user' || em.role === 'assistant')) break;
       }
       if (!exactLater && String(lm.text || '').length > String(r.text || '').length) {

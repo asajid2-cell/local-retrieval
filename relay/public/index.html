@@ -1758,7 +1758,7 @@ function accumulateThreads(live, accKey){
   }
   let tailMsgs=liveMain.slice(liveStart+overlap);
   if(window.MuxThreads && MuxThreads.filterRepaintTail){
-    tailMsgs=MuxThreads.filterRepaintTail(rec, liveMain, liveStart+overlap);
+    tailMsgs=MuxThreads.filterRepaintTail(merged, liveMain, liveStart+overlap);
   }
   for(const m of tailMsgs){
     if(!m || !String(m.text||'').trim()) continue;
