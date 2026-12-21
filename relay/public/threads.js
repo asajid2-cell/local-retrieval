@@ -928,33 +928,29 @@
       var maxLen = Math.min(lim - at - 1, rec.length);
       for (var len = 1; len <= maxLen; len++) {
         var q = at + len;
-        var walk = q, sawBlock = false;
-        while (walk < lim) {
-          if (sawBlock) {
-            var maxTail = Math.min(lim - walk, rec.length);
-            for (var tailLen = maxTail; tailLen >= 1; tailLen--) {
-              var tailOk = true;
-              for (var tx = 0; tx < tailLen; tx++) {
-                var sr = rec[rec.length - tailLen + tx], sm = src[walk + tx];
-                if (!sr || !sm || messageKey(sr) !== messageKey(sm)
-                  || String(sr.text || '') !== String(sm.text || '')) { tailOk = false; break; }
-              }
-              if (!tailOk) continue;
-              var recStart = rec.length - tailLen - len;
-              if (recStart < 0) break;
-              var preOk = true;
-              for (var px = 0; px < len; px++) {
-                var pr = rec[recStart + px], pm = src[at + px];
-                if (!pr || !pm || messageKey(pr) !== messageKey(pm)
-                  || String(pr.text || '') !== String(pm.text || '')) { preOk = false; break; }
-              }
-              if (preOk) return q;
-              break;
-            }
+        for (var recStart = 0; recStart + len <= rec.length; recStart++) {
+          var preOk = true;
+          for (var px = 0; px < len; px++) {
+            var pr = rec[recStart + px], pm = src[at + px];
+            if (!pr || !pm || messageKey(pr) !== messageKey(pm)
+              || !bodyCompatible(pr.text, pm.text)
+              || (from !== 0 && String(pr.text || '') !== String(pm.text || ''))) { preOk = false; break; }
           }
-          var bk = blockAt(walk, lim);
-          if (!bk) break;
-          walk += bk; sawBlock = true;
+          if (!preOk) continue;
+          var walk = q, recPos = recStart + len, sawBlock = false;
+          while (walk < lim && recPos < rec.length) {
+            var tr = rec[recPos], tm = src[walk];
+            if (tr && tm && messageKey(tr) === messageKey(tm)
+              && bodyCompatible(tr.text, tm.text)
+              && (from === 0 || String(tr.text || '') === String(tm.text || ''))) {
+              walk++; recPos++;
+              continue;
+            }
+            var bk = blockAt(walk, lim);
+            if (bk) { walk += bk; sawBlock = true; continue; }
+            break;
+          }
+          if (sawBlock && recPos === rec.length) return q;
         }
       }
       return -1;
@@ -1149,12 +1145,16 @@
             if (String(sm.text || '').length > String(sr.text || '').length) pendingUpdates.push(sr, sm);
           }
           if (!sameS) continue;
-          var endAss = false;
+          var endAss = false, suffixHasConv = false;
           for (var se = pos + sk - 1; se >= pos; se--) {
             var srole = src[se] && src[se].role;
-            if (srole === 'user' || srole === 'assistant') { endAss = srole === 'assistant'; break; }
+            if (srole === 'user' || srole === 'assistant') {
+              suffixHasConv = true;
+              endAss = srole === 'assistant';
+              break;
+            }
           }
-          if (endAss) { matchedS = sk; matchedUpdates = pendingUpdates; }
+          if (endAss || !suffixHasConv) { matchedS = sk; matchedUpdates = pendingUpdates; }
         }
         if (matchedS) {
           for (var mu = 0; matchedUpdates && mu < matchedUpdates.length; mu += 2) {
@@ -1182,7 +1182,27 @@
       pos++;
     }
     if (reserveAt >= 0) {
-      for (var r = reserveAt + 1; r < src.length; r++) out.push(src[r]);
+      var tailRecIdx = pendingIndex + 1;
+      for (var r = reserveAt + 1; r < src.length; r++) {
+        var sm = src[r];
+        var matchedTail = false;
+        for (var ti = tailRecIdx; ti < rec.length; ti++) {
+          var tr = rec[ti];
+          if (!tr) continue;
+          if (tr.role === 'user' || tr.role === 'assistant') break;
+          if (String(tr.text || '') === String(sm && sm.text || '')) {
+            if (String(sm.text || '').length >= String(tr.text || '').length
+              && (tr.text !== sm.text || (sm.kind && tr.kind !== sm.kind))) {
+              tr.text = sm.text; tr.kind = sm.kind || tr.kind;
+              if (typeof onUpdate === 'function') onUpdate(tr, sm);
+            }
+            tailRecIdx = ti + 1;
+            matchedTail = true;
+            break;
+          }
+        }
+        if (!matchedTail) out.push(sm);
+      }
     } else {
       while (pos < src.length) out.push(src[pos++]);
     }
