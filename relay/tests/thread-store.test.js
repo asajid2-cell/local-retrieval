@@ -1737,9 +1737,9 @@ test('store.observe blocks floating pending-overlap mutation end-to-end', t => {
   fake = [m('assistant', 'B\nmore'), m('user', 'C'), m('assistant', 'D'), m('user', 'X'), m('assistant', 'E')];
   assert.equal(store.observe('r36d', snap, 80), true, 'clipped pending observation changed');
   const texts = () => store.list('r36d').leaves.flatMap(l => l.messages).map(x => x.text);
-  assert.deepEqual(texts(), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
-  assert.equal(store.observe('r36d', snap, 80), true, 'floating replay grows the historical reply');
-  assert.deepEqual(texts(), ['A', 'B\nmore', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  assert.deepEqual(texts(), ['A', 'B\nmore', 'C', 'D', 'X', 'E']);
+  assert.equal(store.observe('r36d', snap, 80), false, 'converged replay unchanged');
+  assert.deepEqual(texts(), ['A', 'B\nmore', 'C', 'D', 'X', 'E']);
   assert.equal(store.observe('r36d', snap, 80), false, 'converged replay unchanged');
   store.reset('r36d');
 });

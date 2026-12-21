@@ -840,7 +840,7 @@
           for (var rk = 0; rk < rec.length; rk++) {
             var rm = rec[rk];
             if (rm && rm.role === 'assistant' && messageKey(rm) === messageKey(am)
-              && String(rm.text || '') === String(am.text || '')) { known = true; break; }
+              && bodyCompatible(rm.text, am.text)) { known = true; break; }
           }
           if (!known) novelAssist = true;
         }
@@ -923,22 +923,23 @@
       }
       return -1;
     }
-    function skipBeforeDuplicateSuffix(at, lim) {
+    function applyUpdatesList(updates) {
+      for (var u = 0; updates && u < updates.length; u += 2) {
+        var ur = updates[u], us = updates[u + 1];
+        if (!ur || !us) continue;
+        if (String(us.text || '').length <= String(ur.text || '').length) continue;
+        ur.text = us.text;
+        ur.kind = us.kind || ur.kind;
+        if (typeof onUpdate === 'function') onUpdate(ur, us);
+      }
+    }
+    function skipBeforeDuplicateSuffix(at, lim, updateSink) {
       if (lim === undefined) lim = limit;
       var tgt = base;
       var maxLen = Math.min(lim - at - 1, tgt.length);
       function noteUpdate(updates, rrow, srow) {
         if (String(srow.text || '').length > String(rrow.text || '').length
           && bodyCompatible(rrow.text, srow.text)) updates.push(rrow, srow);
-      }
-      function commitUpdates(updates) {
-        for (var u = 0; u < updates.length; u += 2) {
-          var ur = updates[u], us = updates[u + 1];
-          if (String(us.text || '').length <= String(ur.text || '').length) continue;
-          ur.text = us.text;
-          ur.kind = us.kind || ur.kind;
-          if (typeof onUpdate === 'function') onUpdate(ur, us);
-        }
       }
       for (var len = 1; len <= maxLen; len++) {
         var q = at + len;
@@ -958,10 +959,15 @@
               if (sawBlock || walk >= lim || blockAt(walk, lim) > 0) return { updates: [] };
               return null;
             }
-            if (walk >= lim) return null;
             var mk = walk + ':' + recPos + ':' + (sawBlock ? 1 : 0);
             if (Object.prototype.hasOwnProperty.call(memo, mk)) return memo[mk];
-            var tr2 = tgt[recPos], tm2 = src[walk];
+            var tr2 = tgt[recPos], tm2 = walk < lim ? src[walk] : null;
+            var tr2Durable = tr2 && tr2.role !== 'user' && tr2.role !== 'assistant';
+            if (tr2Durable) {
+              var skipSub = walkMatch(walk, recPos + 1, sawBlock);
+              if (skipSub) { memo[mk] = skipSub; return skipSub; }
+            }
+            if (walk >= lim) { memo[mk] = null; return null; }
             if (tr2 && tm2 && messageKey(tr2) === messageKey(tm2)
               && bodyCompatible(tr2.text, tm2.text)
               && (from === 0 || String(tr2.text || '') === String(tm2.text || ''))) {
@@ -974,8 +980,9 @@
               }
             }
             var bk2 = blockAt(walk, lim);
-            if (bk2 > 0) {
-              var sub2 = walkMatch(walk + bk2, recPos, true);
+            for (var bl = bk2; bl >= 2; bl--) {
+              if (blockAt(walk, walk + bl) !== bl) continue;
+              var sub2 = walkMatch(walk + bl, recPos, true);
               if (sub2) { memo[mk] = sub2; return sub2; }
             }
             memo[mk] = null;
@@ -983,8 +990,12 @@
           }
           var result = walkMatch(q, recStart + len, false);
           if (result) {
-            commitUpdates(preUpdates);
-            commitUpdates(result.updates);
+            var allUpdates = preUpdates.concat(result.updates);
+            if (updateSink) {
+              for (var au = 0; au < allUpdates.length; au++) updateSink.push(allUpdates[au]);
+            } else {
+              applyUpdatesList(allUpdates);
+            }
             return q;
           }
         }
@@ -992,22 +1003,23 @@
       return -1;
     }
     function prefixClean(ri) {
-      var pr = from;
+      var pr = from, sink = [];
       while (pr < ri) {
         var pb = blockAt(pr, ri);
         if (pb) { pr += pb; continue; }
         var pce = clippedEnd(pr, ri, true);
         if (pce > pr) { pr = pce; continue; }
-        var pskip = skipBeforeDuplicateSuffix(pr, ri);
+        var pskip = skipBeforeDuplicateSuffix(pr, ri, sink);
         if (pskip > pr) { pr = pskip; continue; }
         var prole = src[pr] && src[pr].role;
-        if (prole === 'user' || prole === 'assistant') return false;
+        if (prole === 'user' || prole === 'assistant') return null;
         pr++;
       }
-      return true;
+      return sink;
     }
     for (var ci = reserveCandidates.length - 1; ci >= 0; ci--) {
-      if (prefixClean(reserveCandidates[ci])) { reserveAt = reserveCandidates[ci]; break; }
+      var pcUpdates = prefixClean(reserveCandidates[ci]);
+      if (pcUpdates) { reserveAt = reserveCandidates[ci]; applyUpdatesList(pcUpdates); break; }
     }
     limit = reserveAt >= 0 ? reserveAt : src.length;
     var out = [];
@@ -1203,6 +1215,7 @@
           }
           pos += matchedS;
           consumedDup = false;
+          emittedNew = true;
           continue;
         }
       }
@@ -1227,8 +1240,14 @@
       var tailStopped = false;
       function flushHeld(beforeRec) {
         for (var h = 0; h < heldDurable.length; h++) {
-          if (beforeRec) heldDurable[h].__beforeRec = beforeRec;
-          out.push(heldDurable[h]);
+          var hm = heldDurable[h];
+          if (beforeRec) {
+            var copy = {};
+            for (var hk in hm) copy[hk] = hm[hk];
+            copy.__beforeRec = beforeRec;
+            hm = copy;
+          }
+          out.push(hm);
         }
         heldDurable = [];
       }
@@ -1238,21 +1257,36 @@
         var smConv = sm.role === 'user' || sm.role === 'assistant';
         var matchedTail = false;
         if (!tailStopped && !smConv) {
+          var foundTi = -1;
           for (var ti = tailRecIdx; ti < rec.length; ti++) {
-            var tr = rec[ti];
-            if (!tr) continue;
-            if (tr.role === 'user' || tr.role === 'assistant') break;
-            if (tr.role !== sm.role) continue;
-            if (!bodyCompatible(tr.text, sm.text)) continue;
-            if (from !== 0 && String(tr.text || '') !== String(sm.text || '')) continue;
-            if (tr.text !== sm.text || (sm.kind && tr.kind !== sm.kind)) {
+            var tr0 = rec[ti];
+            if (!tr0) continue;
+            if (tr0.role === 'user' || tr0.role === 'assistant') break;
+            if (tr0.role === sm.role && String(tr0.text || '') === String(sm.text || '')) {
+              foundTi = ti; break;
+            }
+          }
+          if (foundTi < 0 && from === 0) {
+            for (var ti2 = tailRecIdx; ti2 < rec.length; ti2++) {
+              var tr1 = rec[ti2];
+              if (!tr1) continue;
+              if (tr1.role === 'user' || tr1.role === 'assistant') break;
+              if (tr1.role === sm.role && messageKey(tr1) === messageKey(sm)
+                && bodyCompatible(tr1.text, sm.text)) {
+                foundTi = ti2; break;
+              }
+            }
+          }
+          if (foundTi >= 0) {
+            var tr = rec[foundTi];
+            if (String(sm.text || '').length > String(tr.text || '').length
+              && bodyCompatible(tr.text, sm.text)) {
               tr.text = sm.text; tr.kind = sm.kind || tr.kind;
               if (typeof onUpdate === 'function') onUpdate(tr, sm);
             }
             flushHeld(tr);
-            tailRecIdx = ti + 1;
+            tailRecIdx = foundTi + 1;
             matchedTail = true;
-            break;
           }
         }
         if (matchedTail) continue;

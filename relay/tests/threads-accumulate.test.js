@@ -1348,11 +1348,11 @@ test('floating overlap cannot bypass pending-reply protection and mutate histori
     msg('user', 'X'), msg('assistant', 'E'),
   ];
   let out = s.accumulate(live);
-  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'E']);
   out = s.accumulate(live);
-  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'E']);
   out = s.accumulate(live);
-  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'B\nmore', 'X', 'E']);
+  assert.deepEqual(Array.from(out, m => m.text), ['A', 'B\nmore', 'C', 'D', 'X', 'E']);
 });
 
 test('gap-0 novel activity is not consumed by a later recorded gap activity', () => {
@@ -2859,6 +2859,12 @@ test('round 53 pending roles, growth updates, repeated trails, and interleaved p
   ]);
   assert.deepEqual(Array.from(outRole, m => m.text), ['A', 'B', 'C', 'D', 'F', 'Done', 'Done']);
   assert.equal(outRole[outRole.length - 1].role, 'assistant');
+  outRole = sRole.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('assistant', 'Done'),
+  ]);
+  assert.deepEqual(Array.from(outRole, m => m.text), ['A', 'B', 'C', 'D', 'F', 'Done', 'Done']);
 
   const sPost = harness();
   sPost.accumulate([
@@ -2867,6 +2873,12 @@ test('round 53 pending roles, growth updates, repeated trails, and interleaved p
     msg('user', 'F'), msg('activity', 'T'),
   ]);
   let outPost = sPost.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('assistant', 'G'), msg('activity', 'T'),
+  ]);
+  assert.deepEqual(Array.from(outPost, m => m.text), ['A', 'B', 'C', 'D', 'F', 'T', 'G', 'T']);
+  outPost = sPost.accumulate([
     msg('assistant', 'D'),
     msg('user', 'A'), msg('assistant', 'B'),
     msg('user', 'F'), msg('assistant', 'G'), msg('activity', 'T'),
@@ -2951,6 +2963,12 @@ test('round 53 pending roles, growth updates, repeated trails, and interleaved p
   ]);
   assert.deepEqual(Array.from(outNovel, m => m.text),
     ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'U', 'G']);
+  outNovel = sNovel.accumulate([
+    msg('assistant', 'N'), msg('user', 'C'), msg('assistant', 'D'),
+    msg('assistant', 'G'), msg('activity', 'U'), msg('assistant', 'G'),
+  ]);
+  assert.deepEqual(Array.from(outNovel, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N', 'G', 'U', 'G']);
 
   const sInter = harness();
   sInter.accumulate([
@@ -2971,6 +2989,63 @@ test('round 53 pending roles, growth updates, repeated trails, and interleaved p
   outInter = sInter.accumulate(liveInter);
   assert.deepEqual(Array.from(outInter, m => m.text),
     ['A', 'B', 'C', 'D', 'X', 'N', 'M', 'F']);
+});
+
+test('round 54 pending prefix growth and reserved durable occurrence matching', () => {
+  const s1 = harness();
+  s1.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'X'),
+  ]);
+  s1.accumulate([
+    msg('assistant', 'N'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('assistant', 'M'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'),
+  ]);
+  let liveGrow = [
+    msg('assistant', 'N\nmore'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('assistant', 'M'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'),
+  ];
+  let outGrow = s1.accumulate(liveGrow);
+  assert.deepEqual(Array.from(outGrow, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N\nmore', 'M', 'F']);
+  outGrow = s1.accumulate(liveGrow);
+  assert.deepEqual(Array.from(outGrow, m => m.text),
+    ['A', 'B', 'C', 'D', 'X', 'N\nmore', 'M', 'F']);
+
+  const s2 = harness();
+  s2.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'T\nmore'),
+  ]);
+  let outShort = s2.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('activity', 'T'),
+  ]);
+  assert.deepEqual(Array.from(outShort, m => m.text),
+    ['A', 'B', 'C', 'D', 'F', 'T\nmore']);
+
+  const s3 = harness();
+  s3.accumulate([
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'C'), msg('assistant', 'D'),
+    msg('user', 'F'), msg('activity', 'T'), msg('activity', 'T\nmore'),
+  ]);
+  let outExact = s3.accumulate([
+    msg('assistant', 'D'),
+    msg('user', 'A'), msg('assistant', 'B'),
+    msg('user', 'F'), msg('activity', 'T\nmore'),
+  ]);
+  assert.deepEqual(Array.from(outExact, m => m.text),
+    ['A', 'B', 'C', 'D', 'F', 'T', 'T\nmore']);
 });
 
 test('trailing duplicate of a just-grown turn stays suppressed', () => {
