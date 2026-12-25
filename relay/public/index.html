@@ -2303,18 +2303,34 @@ function renderThreads(force){
   }
   // THE LIST IS PATCHED, NOT REBUILT. A full innerHTML='' on every token destroyed <details> open state,
   // dropped the reader's place, and re-laid out up to 400 bubbles for a one-line change. A message's id is
-  // stable, so an unchanged prefix is left alone and only the changed tail is replaced.
+  // stable, so an unchanged prefix is left alone and only the changed tail is replaced. The id outlives the
+  // text - a streaming reply grows, a running tool gets its result - so such a node is redrawn where it is.
   const cached=threadNodes[accKey]||[];
+  const drawn=m=>[m.role,m.kind,m.showWho,m.context,m.text].join('\u0001');
+  const nodeFor=m=>{
+    const node=threadNodeFor(m);
+    if(node){ node.dataset.id=String(m.id||''); node._drawn=drawn(m); }
+    return node;
+  };
   let keep=0;
-  while(keep<msgs.length && keep<cached.length && cached[keep].dataset.id===String(msgs[keep].id)) keep++;
+  while(keep<msgs.length && keep<cached.length && cached[keep].dataset.id===String(msgs[keep].id)){
+    if(cached[keep]._drawn!==drawn(msgs[keep])){
+      const node=nodeFor(msgs[keep]);
+      if(!node) break;
+      const was=cached[keep].querySelector('details'), now=node.querySelector('details');
+      if(was && now) now.open=was.open;
+      cached[keep].replaceWith(node);
+      cached[keep]=node;
+    }
+    keep++;
+  }
   for(let i=keep;i<cached.length;i++){ try{ cached[i].remove(); }catch(e){} }
   cached.length=keep;
   // The empty-state node, if one is on screen, is not a .th-msg.
   const emptyEl=host.querySelector('.th-empty'); if(emptyEl) emptyEl.remove();
   for(let i=keep;i<msgs.length;i++){
-    const node=threadNodeFor(msgs[i]);
+    const node=nodeFor(msgs[i]);
     if(!node) continue;
-    node.dataset.id=String(msgs[i].id||'');
     host.appendChild(node);
     cached.push(node);
   }

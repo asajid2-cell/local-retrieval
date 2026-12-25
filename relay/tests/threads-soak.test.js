@@ -78,6 +78,22 @@ test('an open thought block survives the message below it streaming', async t =>
   });
 });
 
+test('a running tool shows its result, and an open thought stays open while it grows', async t => {
+  await withPhone(t, async ({ host, page }) => {
+    const bodies = () => page.evaluate(() => [...document.querySelectorAll('#threads .th-body')].map(e => e.textContent.trim()));
+    await screen(page, host, ['❯ go', '', '∴ Checking logs', ...COMPOSER]);
+    await page.evaluate(() => { document.querySelector('#threads details.th-thought').open = true; });
+    await screen(page, host, ['❯ go', '', '∴ Checking logs for the crash', ...COMPOSER]);
+    assert.deepEqual(await bodies(), ['go', 'Checking logs for the crash']);
+    assert.equal(await page.evaluate(() => document.querySelector('#threads details.th-thought').open), true);
+    const top = ['❯ go', '', '∴ Checking logs for the crash', '', '● Bash(npm test)'];
+    await screen(page, host, [...top, '  ⎿  Running…', ...COMPOSER]);
+    assert.deepEqual(await bodies(), ['go', 'Checking logs for the crash', 'Bash(npm test)', 'Running…']);
+    await screen(page, host, [...top, '  ⎿  12 passed', '', '● Done.', ...COMPOSER]);
+    assert.deepEqual(await bodies(), ['go', 'Checking logs for the crash', 'Bash(npm test)', '12 passed', 'Done.']);
+  });
+});
+
 test('spinner ticks do not stack dead bubbles', async t => {
   await withPhone(t, async ({ host, page }) => {
     for (let i = 0; i < 6; i++) {
