@@ -1310,6 +1310,61 @@ while k.ReadConsoleInputW(hin,records,16,ctypes.byref(count)):
                     creationflags=CREATE_NO_WINDOW,
                 )
 
+    def test_pty_kill_terminates_child_tree_and_ack_waits_for_zero_survivors(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows process-tree containment regression")
+        name = f"it-pty-tree-{int(time.time() * 1000)}"
+        pidfile = self.muxd.root / f"pty-tree-{int(time.time() * 1000)}.pid"
+        quoted_pidfile = str(pidfile).replace("'", "''")
+        marker = f"MUX_PTY_TREE_READY_{int(time.time() * 1000)}"
+        cmd = (
+            "$child = Start-Process -FilePath powershell.exe "
+            "-ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 180' -PassThru; "
+            f"Set-Content -LiteralPath '{quoted_pidfile}' -Value $child.Id; "
+            f"Write-Output '{marker}'; Start-Sleep -Seconds 180"
+        )
+        child_pid = 0
+        self.kill(name)
+        try:
+            created = run_request(
+                self.muxd.port,
+                {"t": "create", "s": name, "cmd": cmd, "cols": 90, "rows": 24},
+                timeout=15,
+            )
+            self.assertTrue(created.get("created"), created)
+            self.wait_for_tail(name, marker, timeout=15)
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if pidfile.exists():
+                    try:
+                        child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+                        if child_pid > 0:
+                            break
+                    except ValueError:
+                        pass
+                time.sleep(0.1)
+            self.assertGreater(child_pid, 0, "test grandchild never published its pid")
+            self.assertTrue(process_alive(child_pid), "grandchild was not alive before kill")
+
+            killed = run_request(self.muxd.port, {"t": "kill", "s": name}, timeout=18)
+
+            self.assertEqual("killed", killed.get("t"), killed)
+            self.assertFalse(
+                process_alive(child_pid),
+                "PTY kill was acknowledged while a descendant process survived",
+            )
+            self.assertIsNone(self.session(name), "killed PTY session is still listed")
+        finally:
+            self.kill(name)
+            if child_pid > 0 and process_alive(child_pid):
+                subprocess.run(
+                    ["taskkill.exe", "/PID", str(child_pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+
     def test_adopted_local_console_mirrors_input_reconnects_and_survives_sidecar_exit(self):
         name = "it-adopted-local"
         session_id = f"adopted-{int(time.time() * 1000)}"

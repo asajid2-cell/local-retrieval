@@ -76,12 +76,22 @@ public sealed partial class MainPage
             : $"Starting {launchLabel} mux session \"{title}\"...";
         Diag.Log($"Mux start requested name={name} mode={launchLabel} openLocalAttach={openLocalAttach}");
 
+        MuxStartGate? startGate = null;
         try
         {
+            var entered = await TryEnterMuxStartGateAsync(name, MuxStartGateTimeout);
+            if (!entered.entered)
+            {
+                SyncStatus.Text = $"Mux start busy: another start for \"{name}\" is still in progress.";
+                return;
+            }
+            startGate = entered.gate;
+            try
+            {
             // Already in muxd? Do not inject a SECOND resume into the same transcript.
             // Attach locally if this was the foreground/local action.
-            var localMuxState = await LocalMuxdSessionStateAsync(name);
-            if (localMuxState == LocalMuxState.Unavailable)
+            var localMuxState = await LocalMuxdSessionStateAsync(name, session.Id, session.Aliases);
+            if (localMuxState == LocalMuxIdentity.Unavailable)
             {
                 RecordSessionEvent(
                     session,
@@ -92,7 +102,29 @@ public sealed partial class MainPage
                 SyncStatus.Text = "Mux start refused: could not verify local muxd ownership.";
                 return;
             }
-            if (localMuxState == LocalMuxState.Live)
+            if (localMuxState == LocalMuxIdentity.Unverifiable)
+            {
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.unverifiable-identity",
+                    $"Mux session name \"{name}\" is live but its chat identity could not be verified.",
+                    "warn",
+                    details: new Dictionary<string, string> { ["muxName"] = name, ["sessionId"] = session.Id ?? "" });
+                SyncStatus.Text = $"Mux start refused: \"{name}\" is live but its chat identity could not be verified; retry shortly.";
+                return;
+            }
+            if (localMuxState == LocalMuxIdentity.Mismatch)
+            {
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.live-identity",
+                    $"Mux session name \"{name}\" is live for a different chat identity.",
+                    "warn",
+                    details: new Dictionary<string, string> { ["muxName"] = name, ["sessionId"] = session.Id ?? "" });
+                SyncStatus.Text = $"Mux start refused: \"{name}\" is live for a different chat identity.";
+                return;
+            }
+            if (localMuxState == LocalMuxIdentity.Live)
             {
                 RecordSessionEvent(
                     session,
@@ -253,6 +285,11 @@ public sealed partial class MainPage
         {
             if (IsSelectedSession(session)) RenderIntegrity(force: true);
         }
+        }
+        finally
+        {
+            if (startGate is not null) ExitMuxStartGate(name, startGate);
+        }
     }
 
     private static (bool ok, string detail) OpenLocalMuxAttach(string name)
@@ -312,6 +349,70 @@ public sealed partial class MainPage
     // makes the fresh launch log "refusing to start duplicate muxd" and exit. At a fixed 5s tick that was a
     // permanent process-spawn loop; this stretches the probe once muxd has proved unreachable.
     private readonly RemotePollBackoff _tabBackoff = MuxdProbeCadence.NewBackoff();
+    private sealed class MuxStartGate
+    {
+        public readonly SemaphoreSlim Semaphore = new(1, 1);
+        public int References;
+    }
+
+    private static readonly TimeSpan MuxStartGateTimeout = TimeSpan.FromSeconds(30);
+    private readonly object _muxStartGatesLock = new();
+    private readonly Dictionary<string, MuxStartGate> _muxStartGates =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private MuxStartGate AcquireMuxStartGate(string name)
+    {
+        lock (_muxStartGatesLock)
+        {
+            if (!_muxStartGates.TryGetValue(name, out var gate))
+            {
+                gate = new MuxStartGate();
+                _muxStartGates[name] = gate;
+            }
+            gate.References++;
+            return gate;
+        }
+    }
+
+    private void DropMuxStartGateReference(string name, MuxStartGate gate)
+    {
+        lock (_muxStartGatesLock)
+        {
+            gate.References--;
+            if (gate.References <= 0 && _muxStartGates.TryGetValue(name, out var current) && ReferenceEquals(current, gate))
+                _muxStartGates.Remove(name);
+        }
+    }
+
+    private async Task<(bool entered, MuxStartGate? gate)> TryEnterMuxStartGateAsync(
+        string name,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        var gate = AcquireMuxStartGate(name);
+        bool acquired;
+        try
+        {
+            acquired = await gate.Semaphore.WaitAsync(timeout, cancellationToken);
+        }
+        catch
+        {
+            DropMuxStartGateReference(name, gate);
+            throw;
+        }
+        if (!acquired)
+        {
+            DropMuxStartGateReference(name, gate);
+            return (false, null);
+        }
+        return (true, gate);
+    }
+
+    private void ExitMuxStartGate(string name, MuxStartGate gate)
+    {
+        gate.Semaphore.Release();
+        DropMuxStartGateReference(name, gate);
+    }
 
     public void StartProjectSync()
     {
@@ -947,6 +1048,28 @@ public sealed partial class MainPage
     {
         name = (name ?? "").Trim();
         if (string.IsNullOrEmpty(name)) return (false, "missing mux session name");
+        var entered = await TryEnterMuxStartGateAsync(name, MuxStartGateTimeout);
+        if (!entered.entered || entered.gate is null)
+            return (false, "another mux start for " + name + " is still in progress; retry shortly");
+        try
+        {
+            return await StartMuxHeadlessFromIntentLockedAsync(
+                name, sessionId, tool, intentId, takeover, launchMode);
+        }
+        finally
+        {
+            ExitMuxStartGate(name, entered.gate);
+        }
+    }
+
+    private async Task<(bool ok, string detail)> StartMuxHeadlessFromIntentLockedAsync(
+        string name,
+        string sessionId,
+        string tool,
+        string intentId,
+        bool takeover = false,
+        string? launchMode = null)
+    {
         if (!_archive.TryBuildRemoteMuxLaunch(
                 sessionId,
                 tool,
@@ -968,6 +1091,81 @@ public sealed partial class MainPage
             return (false, detail);
         }
         var session = _archive.ResolveSessionByIdOrAlias(launch.SessionId, launch.Tool);
+        var gatewayMode = string.Equals(launchMode, ArchiveService.GatewayLaunchMode, StringComparison.OrdinalIgnoreCase);
+        if (!takeover)
+        {
+            // A live muxd session is already the single writer for this chat. Starting another create
+            // would double-open it (and resume into the same transcript); attach/focus the existing
+            // PC-local session instead. Gateway resumes always surface the local Gateway terminal.
+            var localState = await LocalMuxdSessionStateAsync(name, launch.SessionId, launch.Aliases);
+            if (localState == LocalMuxIdentity.Unavailable)
+            {
+                var unavailable = "could not verify local muxd ownership for mux session name " + name + "; retry shortly";
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.local-scan",
+                    unavailable,
+                    "warn",
+                    details: new Dictionary<string, string>
+                    {
+                        ["muxName"] = name,
+                        ["sessionId"] = launch.SessionId
+                    });
+                return (false, unavailable);
+            }
+            if (localState == LocalMuxIdentity.Unverifiable)
+            {
+                var unverifiable = "mux session name " + name + " is live but its chat identity could not be verified; retry shortly";
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.unverifiable-identity",
+                    unverifiable,
+                    "warn",
+                    details: new Dictionary<string, string>
+                    {
+                        ["muxName"] = name,
+                        ["sessionId"] = launch.SessionId
+                    });
+                return (false, unverifiable);
+            }
+            if (localState == LocalMuxIdentity.Mismatch)
+            {
+                var mismatch = "mux session name " + name + " is live for a different chat identity";
+                RecordSessionEvent(
+                    session,
+                    "mux.refused.live-identity",
+                    mismatch,
+                    "warn",
+                    details: new Dictionary<string, string>
+                    {
+                        ["muxName"] = name,
+                        ["sessionId"] = launch.SessionId
+                    });
+                return (false, mismatch);
+            }
+            if (localState == LocalMuxIdentity.Live)
+            {
+                var opened = gatewayMode ? OpenLocalMuxAttach(name) : (ok: false, detail: "");
+                var detail = gatewayMode
+                    ? (opened.ok
+                        ? "already live on the PC as " + name + "; opened the local Gateway terminal"
+                        : "already live on the PC as " + name +
+                          "; local attach failed, so open it with mux " + name + " (" + opened.detail + ")")
+                    : "already live on the PC as " + name + "; reused without starting a second writer";
+                RecordSessionEvent(
+                    session,
+                    "mux.already.live",
+                    detail,
+                    gatewayMode && !opened.ok ? "warn" : "info",
+                    details: new Dictionary<string, string>
+                    {
+                        ["muxName"] = name,
+                        ["launchMode"] = launchMode ?? "",
+                        ["attachOpened"] = opened.ok.ToString()
+                    });
+                return (true, detail);
+            }
+        }
         if (takeover)
         {
             var transferred = await CodexLocalRetrieval.Core.Remote.MuxIdentityTransfer.ExecuteAsync(
@@ -1022,7 +1220,27 @@ public sealed partial class MainPage
                 ["muxName"] = name,
                 ["sessionId"] = launch.SessionId
             });
-        return created.ok ? (true, "started PC-local mux session: " + name) : created;
+        if (!created.ok) return created;
+        if (gatewayMode)
+        {
+            var opened = OpenLocalMuxAttach(name);
+            var detail = opened.ok
+                ? "started PC-local Gateway mux session: " + name + "; opened the local terminal"
+                : "started PC-local Gateway mux session: " + name + "; local attach failed, run mux " + name + " (" + opened.detail + ")";
+            RecordSessionEvent(
+                session,
+                "mux.started.local",
+                detail,
+                opened.ok ? "info" : "warn",
+                details: new Dictionary<string, string>
+                {
+                    ["muxName"] = name,
+                    ["launchMode"] = launchMode ?? "",
+                    ["attachOpened"] = opened.ok.ToString()
+                });
+            return (true, detail);
+        }
+        return (true, "started PC-local mux session: " + name);
     }
 
     private async Task<(bool ok, string detail)> MirrorLocalFromIntentAsync(
@@ -1036,41 +1254,51 @@ public sealed partial class MainPage
         if (!_archive.TryBuildRemoteMuxLaunch(sessionId, tool, out var launch, out var detail) || launch is null)
             return (false, detail);
 
-        var result = await AdoptedMuxLauncher.MirrorAsync(
-            new AdoptedMuxLauncher.Request(
-                name,
-                pid,
-                launch.SessionId,
-                launch.Aliases,
-                launch.Tool.ToLowerInvariant(),
-                launch.Command,
-                launch.Workspace),
-            message => LocalMuxdRequestAsync(message),
-            Diag.Log);
-        var session = _archive.ResolveSessionByIdOrAlias(launch.SessionId, launch.Tool);
-        RecordSessionEvent(
-            session,
-            result.Ok ? "mux.mirror.started" : "mux.mirror.refused",
-            result.Detail,
-            result.Ok ? "info" : "warn",
-            details: new Dictionary<string, string>
-            {
-                ["muxName"] = name,
-                ["pid"] = pid.ToString(),
-            });
-        if (!result.Ok) return (false, result.Detail);
-
-        _archive.SetTabKind(name, "adopted-local", "#38bdf8");
+        var entered = await TryEnterMuxStartGateAsync(name, MuxStartGateTimeout);
+        if (!entered.entered || entered.gate is null)
+            return (false, "another mux operation for " + name + " is still in progress; retry shortly");
         try
         {
-            await _archive.SaveAsync();
-            await PushProjectsAsync();
+            var result = await AdoptedMuxLauncher.MirrorAsync(
+                new AdoptedMuxLauncher.Request(
+                    name,
+                    pid,
+                    launch.SessionId,
+                    launch.Aliases,
+                    launch.Tool.ToLowerInvariant(),
+                    launch.Command,
+                    launch.Workspace),
+                message => LocalMuxdRequestAsync(message),
+                Diag.Log);
+            var session = _archive.ResolveSessionByIdOrAlias(launch.SessionId, launch.Tool);
+            RecordSessionEvent(
+                session,
+                result.Ok ? "mux.mirror.started" : "mux.mirror.refused",
+                result.Detail,
+                result.Ok ? "info" : "warn",
+                details: new Dictionary<string, string>
+                {
+                    ["muxName"] = name,
+                    ["pid"] = pid.ToString(),
+                });
+            if (!result.Ok) return (false, result.Detail);
+
+            _archive.SetTabKind(name, "adopted-local", "#38bdf8");
+            try
+            {
+                await _archive.SaveAsync();
+                await PushProjectsAsync();
+            }
+            catch (Exception ex)
+            {
+                Diag.Log("Adopted mux metadata persistence failed: " + ex.Message);
+            }
+            return (true, result.Detail);
         }
-        catch (Exception ex)
+        finally
         {
-            Diag.Log("Adopted mux metadata persistence failed: " + ex.Message);
+            ExitMuxStartGate(name, entered.gate);
         }
-        return (true, result.Detail);
     }
 
     private async Task<(bool ok, string detail)> StartMuxHeadlessCommandFromIntentAsync(
@@ -1467,31 +1695,21 @@ public sealed partial class MainPage
         catch (Exception ex) { return (-1, "", ex.Message); }
     }
 
-    private enum LocalMuxState { Unavailable, Absent, Live }
-
-    private static async Task<LocalMuxState> LocalMuxdSessionStateAsync(string name)
+    private static async Task<LocalMuxIdentity> LocalMuxdSessionStateAsync(
+        string name,
+        string? expectedSessionId = null,
+        IEnumerable<string>? expectedAliases = null)
     {
         try
         {
             var text = await LocalMuxdRequestAsync(new { t = "ls" });
-            using var doc = JsonDocument.Parse(text);
-            if (!doc.RootElement.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array)
-                return LocalMuxState.Unavailable;
-            foreach (var s in list.EnumerateArray())
-            {
-                if (!s.TryGetProperty("name", out var sessionName)
-                    || !string.Equals(sessionName.GetString(), name, StringComparison.OrdinalIgnoreCase)) continue;
-                return s.TryGetProperty("alive", out var alive) && alive.ValueKind == JsonValueKind.True
-                    ? LocalMuxState.Live
-                    : LocalMuxState.Absent;
-            }
-            return LocalMuxState.Absent;
+            return LocalMuxIdentityParser.Classify(text, name, expectedSessionId, expectedAliases);
         }
-        catch { return LocalMuxState.Unavailable; }
+        catch { return LocalMuxIdentity.Unavailable; }
     }
 
     private static async Task<bool> LocalMuxdSessionAliveAsync(string name)
-        => await LocalMuxdSessionStateAsync(name) == LocalMuxState.Live;
+        => await LocalMuxdSessionStateAsync(name) == LocalMuxIdentity.Live;
 
     // [F#5]. An app-launched session retains its claim for ~2 minutes, so once the handoff paths above are
     // governed, a /tomux or a kill-and-takeover inside that window would be refused by the PREVIOUS launch's own

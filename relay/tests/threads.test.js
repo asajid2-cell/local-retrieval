@@ -407,6 +407,22 @@ test('multi-word and Braille spinners are status, and collapseTransient drops st
   ]);
   assert.equal(completed.length, 2);
   assert.equal(completed[1].text, '✻ Cooked for 12s', 'completed run summary is kept and prior spinners drop');
+
+  // Repeated elapsed-time bubbles (phone screenshot): the same running tool's clock ticks name no new
+  // turn. Six frames collapse to one live bubble, and a completed timer summary still survives.
+  const ticks = [
+    { role: 'user', text: 'Run PowerShell: Start-Sleep 120; echo DONE3' },
+    { role: 'status', text: '53s · timeout 2m)' },
+    { role: 'status', text: '54s · timeout 2m)' },
+    { role: 'status', text: '55s · timeout 2m)' },
+    { role: 'status', text: '56s · timeout 2m)' },
+  ];
+  const collapsedTicks = T.collapseTransient(ticks);
+  assert.equal(collapsedTicks.length, 2, `timer ticks must collapse to one bubble: ${JSON.stringify(collapsedTicks)}`);
+  assert.equal(collapsedTicks[1].text, '56s · timeout 2m)', 'the latest clock reading is kept');
+  const afterReply = T.collapseTransient([...ticks, { role: 'assistant', text: 'Done.' }]);
+  assert.equal(afterReply.length, 3, 'the one collapsed timer stays above the completed reply');
+  assert.equal(afterReply[2].text, 'Done.');
 });
 
 test('picker extraction works for non-first selection and alternate-screen menus without false-matching LIVE_SCREEN prose', () => {

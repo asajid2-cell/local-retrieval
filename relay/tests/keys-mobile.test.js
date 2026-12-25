@@ -201,3 +201,40 @@ test('4. the soft keyboard opens only on explicit focus, never on navigating to 
   await page.waitForTimeout(300);
   assert.equal(await helperFocused(page), true, 'a key press must not dismiss a keyboard the user opened');
 });
+
+test('5. opening Keys or closing the sheet preserves a terminal focus the user already had', async t => {
+  if (!browser) return t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`);
+  const { page } = await open(t);
+  // Type in the terminal (helper focused), then tap the Keys nav: the sheet must open WITHOUT blurring
+  // the terminal. The reported trap was Keys nav stealing focus so typing silently stopped.
+  await page.evaluate(() => term.focus());
+  assert.equal(await helperFocused(page), true, 'explicit terminal focus');
+  await page.locator('[data-mobile-view="keys"]').tap();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.waitForTimeout(250);
+  assert.equal(await helperFocused(page), true,
+    'opening the Keys sheet stole focus from the terminal (typing would stop until the pane was tapped)');
+  for (const re of [/^Esc$/, /\u2191/, /^\^C$/]) {
+    await anyKey(page, re).tap();
+    await page.waitForTimeout(200);
+    assert.equal(await helperFocused(page), true, `pressing ${re} in Keys stole terminal focus`);
+  }
+  await page.locator('#sheetclose').tap();
+  await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
+  await page.waitForTimeout(200);
+  assert.equal(await helperFocused(page), true, 'closing the sheet stole focus from the terminal');
+});
+
+test('6. leaving the Type prompt bar blurs the sheet field (not the terminal helper)', async t => {
+  if (!browser) return t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`);
+  const { page } = await open(t);
+  await page.locator('[data-mobile-view="keys"]').tap();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.locator('[data-sheet="type"]').tap();
+  await page.waitForFunction(() => document.getElementById('sheettext') === document.activeElement);
+  await page.locator('[data-sheet="keys"]').tap();
+  await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'keys');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id === 'sheettext'), false,
+    'leaving Type must blur the sheet composer');
+  assert.equal(await helperFocused(page), false, 'leaving Type must not focus the terminal helper');
+});

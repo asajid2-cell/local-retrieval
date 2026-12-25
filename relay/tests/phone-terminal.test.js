@@ -165,3 +165,39 @@ test('the renderer sync repairs a stale canvas, is a no-op when correct, and coa
   // A canvas that already matches needs no repair - the sync is idempotent, not a repaint on every heal.
   assert.equal(sandbox.sync(true), false, 'an already-correct canvas is left alone');
 });
+
+// Live (phone resume, tab-874): a backgrounded viewer drops, the relay releases its grid pin, and on
+// resume the phone is back at the PC's 209x51 unreadable pane. A phone that had taken the grid should
+// take it back once when the reconnect is what lost it - but an explicit release by the user stays local,
+// and a mid-session reclaim by the PC (no reconnect) is never fought.
+test('a reconnect that lost an owned grid retakes once, while an explicit release stays local', () => {
+  assert.match(SRC, /if\(isMobile\(\) && gridOwnedSession===name\) gridReconnectPending=name;/,
+    'the reconnect open must mark a pending restore for the session this phone owned');
+  const onControl = fnSrc('onControl');
+  const restore = onControl.indexOf("prevOwner==='mine' && sizeGridOwner==='local'");
+  assert.ok(restore > 0, 'onControl must recognise the reconnect ownership-loss edge');
+  const block = onControl.slice(restore, restore + 1200);
+  assert.match(block, /gridReconnectPending===current/, 'only while a reconnect restore is pending');
+  assert.match(block, /prevOwner==='mine' && sizeGridOwner==='local' && !sizePinned/, 'only after ownership fell back to local');
+  assert.match(block, /!gridUserReleasedSessions\.has\(current\)/, 'an explicit release is never undone');
+  assert.match(block, /current!==restoreTarget/, 'a session switch cancels the pending restore');
+  assert.match(block, /visibilityState!=='visible'/, 'a hidden tab does not retake the grid');
+  assert.match(block, /setTimeout\(\(\)=>\{[\s\S]{0,500}takeGrid\(\);/, 'and it retakes the grid once');
+  assert.match(fnSrc('releaseGrid'), /gridUserReleasedSessions\.add\(current\)/,
+    'releasing records the user intent so reconnect restore stays out of the way');
+});
+
+// Live: the first take timed out at the old 6 s default just before muxd's ack, leaving a sticky
+// "did not confirm the grid" toast over a grid that HAD been taken. The budget must outlast a slow first
+// ack and stay bounded, with the client spinner waiting slightly longer than the relay so the relay
+// reports a real failure first.
+test('the grid-ack wait outlasts a slow first take but stays bounded', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const m = /const GRID_ACK_MS = Math\.max\(50, Number\(process\.env\.MUX_GRID_ACK_MS\) \|\| (\d+)\)/.exec(server);
+  assert.ok(m, 'GRID_ACK_MS must stay env-overridable and bounded');
+  const ms = Number(m[1]);
+  assert.ok(ms >= 12000 && ms <= 30000, `default ack budget should tolerate a slow first take, got ${ms}`);
+  const take = fnSrc('takeGrid');
+  const c = /\}, (\d+)\);/.exec(take);
+  assert.ok(c && Number(c[1]) > ms * 2, `the client take spinner must outlast at least two relay ack windows (${c && c[1]} vs ${ms})`);
+});

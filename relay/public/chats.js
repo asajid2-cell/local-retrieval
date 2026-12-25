@@ -1075,8 +1075,25 @@
       catch (error) { outcome = { state: 'failed', detail: (error && error.message) || String(error) }; }
       button.disabled = chat.resumable === false;
       if (outcome.state === 'done') {
-        rowStatus(article, 'Resumed as ' + outcome.muxName + '.', 'ok');
-        openSession(outcome.muxName);
+        if (launchMode === 'gateway') {
+          // Gateway resume is PC-local: the PC bridge opens/focuses the local Gateway terminal and
+          // muxd owns the writer. Do not also open a web console tab for it (that is the double-open).
+          var detail = String(outcome.detail || '');
+          var attach = outcome.attach || null;
+          var attachFailed = attach && typeof attach.ok === 'boolean'
+            ? !attach.ok
+            : /attach failed|attach with mux|could not open/i.test(detail);
+          var attachDetail = attach && attach.detail ? String(attach.detail) : detail;
+          rowStatus(
+            article,
+            attachFailed
+              ? 'Resumed on your PC as ' + outcome.muxName + ' (Gateway), but the local terminal did not open: ' + attachDetail
+              : 'Resumed on your PC as ' + outcome.muxName + ' (Gateway terminal).',
+            attachFailed ? 'warn' : 'ok');
+        } else {
+          rowStatus(article, 'Resumed as ' + outcome.muxName + '.', 'ok');
+          openSession(outcome.muxName);
+        }
       }
       else if (outcome.state === 'queued') rowStatus(article, outcome.detail || 'Queued for the PC bridge.', 'warn');
       else rowStatus(article, outcome.detail || 'The PC refused this resume.', 'bad');

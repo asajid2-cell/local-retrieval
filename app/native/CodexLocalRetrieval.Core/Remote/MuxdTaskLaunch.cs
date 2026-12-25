@@ -51,6 +51,12 @@ public static class MuxdTaskLaunch
     {
         action = null;
         if (!TryReadExec(taskXml, out var command, out var arguments)) return false;
+        if (CommandLineTokens(arguments).Any(token =>
+                token.StartsWith("-Key", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-T", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-S", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("-Parent", StringComparison.OrdinalIgnoreCase)))
+            return false;
 
         var image = Path.GetFileName(command);
         if (string.Equals(image, "python.exe", StringComparison.OrdinalIgnoreCase)
@@ -90,17 +96,37 @@ public static class MuxdTaskLaunch
 
         var pythonMatch = Regex.Match(
             ps1Text,
-            @"-FilePath\s+['""](?<path>[^'""]*pythonw\.exe)['""]",
+            @"(?:-FilePath\s+|FileName\s*=\s*)['""](?<path>__PYTHON__|[^'""]*pythonw\.exe)['""]",
             RegexOptions.IgnoreCase);
         var muxdMatch = Regex.Match(
             ps1Text,
-            @"-ArgumentList\s+['""](?<path>[^'""]*muxd\.py)['""]",
+            @"(?:-ArgumentList\s+|Arguments\s*=\s*)['""]""?\s*(?<path>__ENTRY__|[^'""]*muxd\.py)",
             RegexOptions.IgnoreCase);
         if (!pythonMatch.Success || !muxdMatch.Success) return false;
 
-        var pythonw = pythonMatch.Groups["path"].Value;
-        var muxdPath = muxdMatch.Groups["path"].Value;
         var expectedRoot = Path.GetFullPath(Path.Combine(opsDir, ".."));
+        var pythonw = pythonMatch.Groups["path"].Value;
+        if (string.Equals(pythonw, "__PYTHON__", StringComparison.OrdinalIgnoreCase))
+        {
+            // The checked-in production wrapper is a template and resolves $python from its
+            // profile branch; parse the production branch rather than requiring an expanded copy.
+            var variableMatch = Regex.Match(
+                ps1Text,
+                @"\$python\s*=\s*if\s*\([^\r\n]*\)\s*\{\s*['""](?<path>[^'""]*pythonw\.exe)['""]",
+                RegexOptions.IgnoreCase);
+            if (!variableMatch.Success) return false;
+            pythonw = variableMatch.Groups["path"].Value;
+        }
+        var muxdPath = muxdMatch.Groups["path"].Value;
+        if (string.Equals(muxdPath, "__ENTRY__", StringComparison.OrdinalIgnoreCase))
+        {
+            var entryMatch = Regex.Match(
+                ps1Text,
+                @"\$entry\s*=\s*Join-Path\s+\$root\s+['""](?<name>[^'""]*muxd\.py)['""]",
+                RegexOptions.IgnoreCase);
+            if (!entryMatch.Success) return false;
+            muxdPath = Path.Combine(expectedRoot, entryMatch.Groups["name"].Value);
+        }
         var muxdRoot = Path.GetFullPath(Path.GetDirectoryName(muxdPath) ?? "");
         if (!string.Equals(expectedRoot, muxdRoot, StringComparison.OrdinalIgnoreCase)) return false;
 

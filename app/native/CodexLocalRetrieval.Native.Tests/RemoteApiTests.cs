@@ -490,6 +490,42 @@ public sealed class RemoteApiCommandPollerTests
         Assert.IsTrue(mint > guard, "the refusal must come BEFORE the mint, or the remote path mints anyway");
     }
 
+    [TestMethod]
+    public void RemoteGatewayResume_ReusesLiveMuxdAndOpensLocalTerminalWithoutDoubleOpen()
+    {
+        var remote = File.ReadAllText(Path.Combine(
+            FindRepoRoot(), "native", "CodexLocalRetrieval.Native", "MainPage.Remote.cs"));
+        var start = remote.IndexOf("private async Task<(bool ok, string detail)> StartMuxHeadlessFromIntentAsync", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, start, "StartMuxHeadlessFromIntentAsync is missing");
+        var end = remote.IndexOf("private async Task<(bool ok, string detail)> MirrorLocalFromIntentAsync", start, StringComparison.Ordinal);
+        Assert.IsGreaterThan(start, end, "MirrorLocalFromIntentAsync boundary is missing");
+        var handler = remote[start..end];
+
+        Assert.Contains("var gatewayMode = string.Equals(launchMode, ArchiveService.GatewayLaunchMode", handler);
+        var liveCheck = handler.IndexOf("LocalMuxIdentity.Live", StringComparison.Ordinal);
+        var create = handler.IndexOf("StartMuxHeadlessCommandFromIntentAsync", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, liveCheck, "remote resume must check whether muxd already owns a live session");
+        Assert.IsGreaterThan(liveCheck, create, "the already-live reuse check must run before creating/resuming a second writer");
+        StringAssert.Contains(handler, "mux.already.live", "reuse of a live muxd session must be recorded");
+        StringAssert.Contains(handler, "OpenLocalMuxAttach(name)", "Gateway resume must open/focus the local terminal");
+        StringAssert.Contains(handler, "already live on the PC as", "already-live reuse must be reported to the caller");
+        StringAssert.Contains(handler, "started PC-local Gateway mux session", "new Gateway resume must report the PC-local session");
+        StringAssert.Contains(handler, "LocalMuxIdentity.Mismatch", "a live name owned by a different chat identity must be refused");
+        StringAssert.Contains(handler, "LocalMuxIdentity.Unavailable", "an unreadable local scan must fail closed on the headless path");
+        StringAssert.Contains(handler, "LocalMuxIdentity.Unverifiable", "a live row without verifiable identity must be refused");
+        StringAssert.Contains(handler, "LocalMuxdSessionStateAsync(name, launch.SessionId, launch.Aliases)",
+            "the live check must compare the authoritative chat session id/aliases");
+        StringAssert.Contains(handler, "gatewayMode && !opened.ok ? \"warn\" : \"info\"",
+            "a failed local attach must be logged as a warning, not a successful reuse");
+        StringAssert.Contains(handler, "TryEnterMuxStartGateAsync(name, MuxStartGateTimeout)", "per-name starts must serialize with a bounded gate");
+        var gateStart = remote.IndexOf("private async Task<(bool entered, MuxStartGate? gate)> TryEnterMuxStartGateAsync", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, gateStart, "the per-name start gate helper is missing");
+        StringAssert.Contains(remote[gateStart..], "gate.Semaphore.WaitAsync(timeout, cancellationToken", "the gate wait must be bounded and cancellable");
+        StringAssert.Contains(handler, "StartMuxHeadlessFromIntentLockedAsync", "the serialized implementation must exist");
+        StringAssert.Contains(handler, "local attach failed, run mux \" + name + \" (\" + opened.detail + \")\"",
+            "new-session Gateway attach failure must include the attach detail");
+    }
+
     private static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from ctypes import wintypes
 
@@ -181,8 +182,22 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
 class ChildJob:
     def __init__(self):
+        self._lock = threading.Lock()
         self.handle = None
         if os.name != "nt":
             return
@@ -198,6 +213,12 @@ class ChildJob:
         k.SetInformationJobObject.restype = wintypes.BOOL
         k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k.AssignProcessToJobObject.restype = wintypes.BOOL
+        k.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        k.QueryInformationJobObject.restype = wintypes.BOOL
+        k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k.TerminateJobObject.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
         k.CloseHandle.restype = wintypes.BOOL
         handle = k.CreateJobObjectW(None, None)
@@ -222,15 +243,48 @@ class ChildJob:
         self.handle = handle
 
     def assign(self, child):
-        if self.handle is None:
-            return
-        if not ctypes.windll.kernel32.AssignProcessToJobObject(self.handle, wintypes.HANDLE(child._handle)):
-            raise ctypes.WinError()
+        if os.name != "nt":
+            raise RuntimeError("session job requires Windows")
+        with self._lock:
+            if self.handle is None:
+                raise RuntimeError("session job handle is closed")
+            if not ctypes.windll.kernel32.AssignProcessToJobObject(
+                self.handle, wintypes.HANDLE(child._handle)
+            ):
+                raise ctypes.WinError()
+
+    def active_processes(self):
+        if os.name != "nt":
+            raise RuntimeError("session job requires Windows")
+        with self._lock:
+            if self.handle is None:
+                raise RuntimeError("session job handle is closed")
+            info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            if not ctypes.windll.kernel32.QueryInformationJobObject(
+                self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None
+            ):
+                raise ctypes.WinError()
+            return int(info.ActiveProcesses)
+
+    def terminate(self, exit_code=1):
+        if os.name != "nt":
+            raise RuntimeError("session job requires Windows")
+        with self._lock:
+            if self.handle is None:
+                raise RuntimeError("session job handle is closed")
+            if not ctypes.windll.kernel32.TerminateJobObject(self.handle, int(exit_code)):
+                raise ctypes.WinError()
+            return True
 
     def close(self):
-        if self.handle is not None:
-            ctypes.windll.kernel32.CloseHandle(self.handle)
+        if os.name != "nt":
+            return
+        with self._lock:
+            handle = self.handle
+            if handle is None:
+                return
             self.handle = None
+            ctypes.windll.kernel32.CloseHandle(handle)
 
 
 class AttachedChild:
@@ -271,7 +325,14 @@ class AttachedChild:
             raise ctypes.WinError()
         if code.value != STILL_ACTIVE:
             self.returncode = int(code.value)
-            self.close()
+            # Close the root handle only when no pinned descendants depend on this object. Unconditional
+            # close here invalidated their handles before terminate_child_tree could kill them (B1); never
+            # closing leaked handles in the ordinary exit path.
+            if not getattr(self, "_pending_descendants", []):
+                try:
+                    self.close()
+                except Exception:
+                    pass
             return self.returncode
         return None
 
@@ -890,7 +951,7 @@ async def listen_remote(ws, child, redraw=None):
             return
 
 
-def terminate_child_tree(child):
+def terminate_child_tree(child, timeout=8):
     if isinstance(child, AttachedChild):
         child.tree_stop_error = ""
         root_alive = child.poll() is None
@@ -911,7 +972,7 @@ def terminate_child_tree(child):
         descendants = unique_descendants
         if not root_alive and not descendants:
             return True
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + max(0.1, float(timeout))
         terminated = True
         failures = []
         processes = ([child] if root_alive else []) + descendants

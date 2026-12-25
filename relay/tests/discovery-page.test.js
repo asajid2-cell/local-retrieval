@@ -538,6 +538,122 @@ test('a done resume opens the session it just created, in a new tab or by naviga
   }
 });
 
+test('a done Gateway resume stays PC-local and does not open a web console tab', async () => {
+  const doc = fakeDocument();
+  const opened = [];
+  const location = { href: '' };
+  const gatewayRow = {
+    id: 'chat-gateway', title: 'Gateway chat', tool: 'claude',
+    workspaceLabel: 'mux-local-retrieval', updatedAt: '2026-08-02T10:00:00Z',
+    tags: [], phrases: [], userMsgCount: 4, pinned: false, resumable: true,
+    muxName: 'gateway-chat-g',
+  };
+  const sandbox = loadClient({
+    MuxResumePicker: {
+      createPicker: () => ({
+        state: {},
+        resume: async (chat, mode) => ({ state: 'done', muxName: chat.muxName, launchMode: mode }),
+      }),
+    },
+    open: (url, target) => { opened.push({ url, target }); return {}; },
+    location,
+  });
+  const mounted = sandbox.MuxChats.install({
+    document: doc,
+    fetch: async url => ({ ok: true, json: async () => String(url).includes('/facets') ? FACETS : { ...PAGE, rows: [gatewayRow], total: 1 } }),
+  });
+  await mounted.controller.load(true);
+  const article = doc.nodes.get('#chatlist').children[0];
+  const gateway = article.children.find(node => node.className === 'resume' && node.textContent === 'Resume as Gateway');
+  assert.ok(gateway, 'the Claude row exposes the Gateway resume control');
+  await gateway.onclick();
+  assert.deepEqual(opened, [], 'Gateway resume must not open a web console tab');
+  assert.equal(location.href, '', 'Gateway resume must not navigate the chat list away');
+  assert.match(article.querySelector('.rowstatus').textContent, /PC as gateway-chat-g/);
+});
+
+test('a Gateway attach failure detail is surfaced as a warning, not a plain success', async () => {
+  const doc = fakeDocument();
+  const location = { href: '' };
+  const gatewayRow = {
+    id: 'chat-gateway-fail', title: 'Gateway chat', tool: 'claude',
+    workspaceLabel: 'mux-local-retrieval', updatedAt: '2026-08-02T10:00:00Z',
+    tags: [], phrases: [], userMsgCount: 4, pinned: false, resumable: true,
+    muxName: 'gateway-chat-g',
+  };
+  const sandbox = loadClient({
+    MuxResumePicker: {
+      createPicker: () => ({
+        state: {},
+        resume: async (chat, mode) => ({
+          state: 'done', muxName: chat.muxName, launchMode: mode,
+          detail: 'already live on the PC as gateway-chat-g; local attach failed, so open it with mux gateway-chat-g (trusted local mux launcher was not found)',
+        }),
+      }),
+    },
+    open: () => ({}),
+    location,
+  });
+  const mounted = sandbox.MuxChats.install({
+    document: doc,
+    fetch: async url => ({ ok: true, json: async () => String(url).includes('/facets') ? FACETS : { ...PAGE, rows: [gatewayRow], total: 1 } }),
+  });
+  await mounted.controller.load(true);
+  const article = doc.nodes.get('#chatlist').children[0];
+  const gateway = article.children.find(node => node.className === 'resume' && node.textContent === 'Resume as Gateway');
+  assert.ok(gateway);
+  await gateway.onclick();
+  const status = article.querySelector('.rowstatus');
+  assert.match(status.textContent, /local terminal did not open/);
+  assert.match(status.textContent, /trusted local mux launcher was not found/);
+  assert.match(status.className, /\bwarn\b/);
+  assert.equal(location.href, '', 'Gateway resume must stay PC-local even on attach failure');
+});
+
+test('a structured Gateway attach outcome drives the warning without relying on detail text', async () => {
+  const doc = fakeDocument();
+  const location = { href: '' };
+  const gatewayRow = {
+    id: 'chat-gateway-structured', title: 'Gateway chat', tool: 'claude',
+    workspaceLabel: 'mux-local-retrieval', updatedAt: '2026-08-02T10:00:00Z',
+    tags: [], phrases: [], userMsgCount: 4, pinned: false, resumable: true,
+    muxName: 'gateway-chat-s',
+  };
+  const sandbox = loadClient({
+    MuxResumePicker: {
+      createPicker: () => ({
+        state: {},
+        resume: async (chat, mode) => ({
+          state: 'done', muxName: chat.muxName, launchMode: mode,
+          detail: 'resumed',
+          attach: { ok: false, detail: 'structured attach failure detail' },
+        }),
+      }),
+    },
+    open: () => ({}),
+    location,
+  });
+  const mounted = sandbox.MuxChats.install({
+    document: doc,
+    fetch: async url => ({ ok: true, json: async () => String(url).includes('/facets') ? FACETS : { ...PAGE, rows: [gatewayRow], total: 1 } }),
+  });
+  await mounted.controller.load(true);
+  const article = doc.nodes.get('#chatlist').children[0];
+  const gateway = article.children.find(node => node.className === 'resume' && node.textContent === 'Resume as Gateway');
+  assert.ok(gateway);
+  await gateway.onclick();
+  const status = article.querySelector('.rowstatus');
+  assert.match(status.textContent, /local terminal did not open/);
+  assert.match(status.textContent, /structured attach failure detail/);
+  assert.match(status.className, /\bwarn\b/);
+  assert.equal(location.href, '');
+});
+
+test('picker resume propagates a structured attach outcome into the result', () => {
+  const pickerSource = fs.readFileSync(path.join(PUBLIC, 'picker.js'), 'utf8');
+  assert.ok(pickerSource.includes("if (outcome.attach && typeof outcome.attach === 'object') result.attach = outcome.attach;"));
+});
+
 test('page markup exposes every primary control and loads scripts in dependency order', () => {
   const html = fs.readFileSync(path.join(PUBLIC, 'chats.html'), 'utf8');
   for (const id of [
