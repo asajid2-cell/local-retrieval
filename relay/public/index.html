@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-14-prompt-bar-16px';</script>
+<script>window.__muxBuild='2026-12-24-thread-history';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -1718,7 +1718,9 @@ function accumulateThreads(live, accKey){
   const transKey='status|\u0000transient';
   let rec=original.filter(m=>key(m)!==transKey);
   const liveMain=live.filter(m=>key(m)!==transKey);
-  const align=threadsAlignOverlap(rec, liveMain, key);
+  const stale=(window.MuxThreads && MuxThreads.staleFrame) ? MuxThreads.staleFrame(st.lastLive, liveMain) : null;
+  st.lastLive=stale || liveMain.map(m=>({ role:m.role, text:m.text }));
+  const align=stale ? { overlap:0, liveStart:0, anchored:true } : threadsAlignOverlap(rec, liveMain, key);
   const overlap=align.overlap, liveStart=align.liveStart;
   const prefixLen=rec.length-overlap;
   const overlapRec=rec.slice(prefixLen);
@@ -1757,8 +1759,8 @@ function accumulateThreads(live, accKey){
       merged=leading.concat(overlapRec);
     }
   }
-  let tailMsgs=liveMain.slice(liveStart+overlap);
-  if(window.MuxThreads && MuxThreads.filterRepaintTail){
+  let tailMsgs=stale ? [] : liveMain.slice(liveStart+overlap);
+  if(!stale && window.MuxThreads && MuxThreads.filterRepaintTail){
     tailMsgs=MuxThreads.filterRepaintTail(merged, liveMain, liveStart+overlap);
   }
   for(const m of tailMsgs){

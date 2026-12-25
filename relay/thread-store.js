@@ -279,7 +279,9 @@ function createThreadStore(stateDir) {
     const original = leaf.msgs;
     let rec = original.filter(m => msgKey(m) !== transKey);
     const liveMain = live.filter(m => msgKey(m) !== transKey);
-    const align = alignOverlap(rec, liveMain);
+    const stale = MuxThreads.staleFrame(leaf.lastLive, liveMain);
+    leaf.lastLive = stale || liveMain.map(m => ({ role: m.role, text: m.text }));
+    const align = stale ? { overlap: 0, liveStart: 0, anchored: true } : alignOverlap(rec, liveMain);
     const overlap = align.overlap;
     const liveStart = align.liveStart;
     const prefixLen = rec.length - overlap;
@@ -333,8 +335,8 @@ function createThreadStore(stateDir) {
         merged = leading.concat(overlapRec);
       }
     }
-    let tailMsgs = liveMain.slice(liveStart + overlap);
-    if (MuxThreads.filterRepaintTail) {
+    let tailMsgs = stale ? [] : liveMain.slice(liveStart + overlap);
+    if (!stale && MuxThreads.filterRepaintTail) {
       tailMsgs = MuxThreads.filterRepaintTail(merged, liveMain, liveStart + overlap, false, () => {
         changed = true;
       });

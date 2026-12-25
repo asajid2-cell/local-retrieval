@@ -3157,3 +3157,130 @@ test('floating overlap keeps a legitimate repeated turn separated from the overl
     .filter(Boolean);
   assert.deepEqual(order.slice(-5), ['XWORD', 'AWORD', 'YWORD', 'AWORD', 'BWORD']);
 });
+
+// ---- frames that carry no news -------------------------------------------------------------------
+const FRAME_CASES = [
+  ['a still screen the aligner cannot settle does not grow the record', [
+    [['user', 'Q3'], ['assistant', 'R3'], ['user', 'Q5']],
+    ...Array(6).fill([['user', 'Q3'], ['user', 'Q3'], ['assistant', 'R3'], ['assistant', 'R3']]),
+  ], ['Q3', 'R3', 'Q5', 'R3']],
+  ['a redraw caught after an old prompt does not ask it again', [
+    [['user', 'p1'], ['assistant', 'r2'], ['activity', 'd3']],
+    [['activity', 'd3'], ['user', 'p4'], ['assistant', 'r5']],
+    [['activity', 'd3'], ['user', 'p4']],
+    [['activity', 'd3'], ['user', 'p4'], ['assistant', 'r5']],
+    [['activity', 'd3'], ['user', 'p4'], ['assistant', 'r5'], ['user', 'p6']],
+  ], ['p1', 'r2', 'd3', 'p4', 'r5', 'p6']],
+  ['a redraw cut mid-body keeps the whole reply', [
+    [['user', 'p1'], ['assistant', 'r1\none\ntwo'], ['user', 'p2']],
+    [['user', 'p1'], ['assistant', 'r1\none']],
+    [['user', 'p1'], ['assistant', 'r1\none\ntwo'], ['user', 'p2']],
+  ], ['p1', 'r1\none\ntwo', 'p2']],
+  ['a redraw after the screen scrolled is measured against the scrolled screen', [
+    [['user', 'p1'], ['assistant', 'r2'], ['assistant', 'r3']],
+    [['assistant', 'r2'], ['assistant', 'r3']],
+    [['assistant', 'r2']],
+    [['assistant', 'r2'], ['assistant', 'r3']],
+  ], ['p1', 'r2', 'r3']],
+  ['a row that blinks does not duplicate its neighbours', [
+    ...Array(4).fill([
+      [['user', 'Q4'], ['assistant', 'R4'], ['activity', 'T2']],
+      [['user', 'Q4'], ['activity', 'T2']],
+    ]).flat(),
+  ], ['Q4', 'R4', 'T2']],
+  ['a repeated prompt that lands under the old one is still news', [
+    [['user', 'continue'], ['assistant', 'done']],
+    [['user', 'continue'], ['assistant', 'done'], ['user', 'continue']],
+    [['assistant', 'done'], ['user', 'continue'], ['assistant', 'done again']],
+  ], ['continue', 'done', 'continue', 'done again']],
+  ['a command run again after a jump is kept, and its history is not rewritten', [
+    [['user', 'p1'], ['activity', 'Bash(npm test)'], ['assistant', 'r2']],
+    [['activity', 'Bash(npm test)\nfail'], ['assistant', 'r4']],
+  ], ['p1', 'Bash(npm test)', 'r2', 'Bash(npm test)\nfail', 'r4']],
+  ['the same command run again after a jump is kept', [
+    [['user', 'p1'], ['activity', 'Bash(npm test)'], ['assistant', 'r2']],
+    [['activity', 'Bash(npm test)'], ['assistant', 'r4']],
+  ], ['p1', 'Bash(npm test)', 'r2', 'Bash(npm test)', 'r4']],
+  ['a finished command does not rewrite the earlier one above it', [
+    [['user', 'p1'], ['activity', 'cmd'], ['activity', 'cmd\nfail']],
+    [['activity', 'cmd\nfail'], ['assistant', 'r2']],
+    [['activity', 'cmd'], ['activity', 'cmd\nfail'], ['assistant', 'r2'], ['user', 'p3']],
+    [['activity', 'cmd\nfail'], ['assistant', 'r2'], ['user', 'p3'], ['activity', 'cmd']],
+  ], ['p1', 'cmd', 'cmd\nfail', 'r2', 'p3', 'cmd']],
+  ['an odd replay that a new row lands under does not repeat its activity', [
+    [['user', 'A'], ['assistant', 'B'], ['user', 'C'], ['assistant', 'D'], ['user', 'X'], ['activity', 'T']],
+    [['user', 'A'], ['assistant', 'B'], ['activity', 'T'], ['assistant', 'D'], ['user', 'X'], ['assistant', 'E']],
+    [['user', 'A'], ['assistant', 'B'], ['activity', 'T'], ['assistant', 'D'], ['user', 'X'], ['assistant', 'E'], ['user', 'F']],
+  ], ['A', 'B', 'C', 'D', 'X', 'T', 'E', 'F']],
+];
+function frameStore(t) {
+  const { createThreadStore, MuxThreads } = require('../thread-store');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-frames-'));
+  const originalInspect = MuxThreads.inspectScreen;
+  let fake = [];
+  MuxThreads.inspectScreen = () => ({ messages: fake.map(r => ({ role: r[0], text: r[1], lead: '', kind: 'text' })) });
+  t.after(() => { MuxThreads.inspectScreen = originalInspect; fs.rmSync(tmp, { recursive: true, force: true }); });
+  const store = createThreadStore(tmp);
+  return {
+    reset: name => store.reset(name),
+    observe(name, frame) { fake = frame; return store.observe(name, { rows: ['x'], type: 'text' }, 80); },
+    texts: name => store.list(name).leaves.flatMap(l => l.messages).map(m => m.text),
+  };
+}
+for (const [name, frames, want] of FRAME_CASES) {
+  test('store: ' + name, t => {
+    const s = frameStore(t);
+    for (const f of frames) s.observe('frames', f);
+    assert.deepEqual(s.texts('frames'), want);
+    assert.equal(s.observe('frames', frames[frames.length - 1]), false, 'a still screen is not a change');
+    s.reset('frames');
+  });
+}
+
+// A screen is a window onto a conversation that only grows at the bottom. Walk random conversations
+// through sliding windows, streamed replies, half-drawn frames and blinking rows; what is remembered must
+// be exactly what was shown, in order, once.
+function frameWalk(seed, step) {
+  const rnd = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+  const truth = [];
+  let id = 0;
+  for (let t = 0; t < 2 + rnd(4); t++) {
+    truth.push(['user', 'p' + (++id)]);
+    for (let k = 0; k < 1 + rnd(3); k++) {
+      if (rnd(3) === 0) truth.push(['activity', 'd' + (++id)]);
+      truth.push(['assistant', 'r' + (++id) + (rnd(2) ? '\nb1\nb2' : '')]);
+    }
+  }
+  let end = 0;
+  while (end < truth.length) {
+    const from = Math.max(0, end - 1 - rnd(5));
+    end = Math.min(truth.length, end + 1 + rnd(3));
+    const frame = truth.slice(from, end), want = truth.slice(0, end).map(r => r[1]);
+    const last = frame[frame.length - 1];
+    if (last[1].includes('\n') && rnd(2)) {
+      const half = [last[0], last[1].split('\n').slice(0, 2).join('\n')];
+      step(frame.slice(0, -1).concat([half]), want.slice(0, -1).concat([half[1]]));
+    }
+    step(frame, want);
+    if (frame.length > 1) step(frame.slice(0, 1 + rnd(frame.length - 1)), want);
+    step(frame, want);
+    if (frame.length > 2) {
+      const gone = 1 + rnd(frame.length - 2);
+      step(frame.filter((_, i) => i !== gone), want);
+      step(frame, want);
+    }
+  }
+}
+
+test('store: every window of a growing conversation is remembered once, in order', t => {
+  const s = frameStore(t);
+  for (let seed = 1; seed <= 200; seed++) {
+    const log = [];
+    frameWalk(seed * 7919, (frame, want) => {
+      log.push(frame.map(r => r[1]).join(' | '));
+      s.observe('walk', frame);
+      assert.deepEqual(s.texts('walk'), want, 'seed ' + seed + '\n' + log.join('\n'));
+    });
+    s.reset('walk');
+  }
+});

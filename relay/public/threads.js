@@ -375,6 +375,35 @@
     return bodyCompatible(a.text, b.text);
   }
 
+  // Does this frame carry nothing the previous one did not already show? Then return the frame to keep
+  // comparing against, and the caller must not merge it; null means it is news. Three shapes are stale:
+  //   - the top of the same screen, whole or caught halfway through a clear-and-redraw (the last row may
+  //     be cut mid-body);
+  //   - the bottom of the same screen, after rows scrolled off the top;
+  //   - the same first and last row with rows between them blinked out.
+  // Merging one can only misread it: a frame cut just after an old prompt looks like that prompt being
+  // asked again, and a layout the aligner cannot settle would append rows on every tick of a still screen.
+  function staleFrame(prev, live) {
+    var n = (prev && prev.length) || 0, m = (live && live.length) || 0;
+    if (!m || m > n) return null;
+    function same(p, l) { return p.role === l.role && String(p.text || '') === String(l.text || ''); }
+    var i = 0;
+    while (i < m && same(prev[i], live[i])) i++;
+    if (i === m) return prev;
+    if (i === m - 1 && prev[i].role === live[i].role && live[i].text
+      && String(prev[i].text || '').indexOf(String(live[i].text)) === 0) return prev;
+    var k = 0;
+    while (k < m && same(prev[n - 1 - k], live[m - 1 - k])) k++;
+    if (k === m) return prev.slice(n - m);
+    if (!i || !k) return null;
+    var at = 0;
+    for (var j = 0; j < m; j++, at++) {
+      while (at < n && !same(prev[at], live[j])) at++;
+      if (at >= n) return null;
+    }
+    return prev;
+  }
+
   // Reconcile the unmatched leading turns of a floating overlap with the recorded prefix in order.
   // Occurrence-aware LCS keeps repeated turns distinct and places newly seen turns between the
   // recorded anchors instead of appending them after the whole prefix.
@@ -624,7 +653,8 @@
         var arm = full[ar];
         if (!arm || !durableRole(arm.role)) continue;
         if (actUsedRec[ar]) continue;
-        if (messageKey(arm) === messageKey(al) && bodyCompatible(arm.text, al.text)) {
+        if (messageKey(arm) === messageKey(al) && (String(arm.text || '') === String(al.text || '')
+          || (arm.__reservedPrefix && bodyCompatible(arm.text, al.text)))) {
           if (String(al.text || '').length > String(arm.text || '').length) {
             arm.text = al.text;
             arm.kind = al.kind || arm.kind;
@@ -642,12 +672,10 @@
           if (!farm || !durableRole(farm.role) || actUsedRec[far]) continue;
           if (farm.__reservedPrefix && messageKey(farm) === messageKey(al) && bodyCompatible(farm.text, al.text)
             && String(al.text || '').length > String(farm.text || '').length) {
-            if (true) {
-              farm.text = al.text;
-              farm.kind = al.kind || farm.kind;
-              grewDurable = true;
-              if (typeof onUpdate === 'function') onUpdate(farm, al);
-            }
+            farm.text = al.text;
+            farm.kind = al.kind || farm.kind;
+            grewDurable = true;
+            if (typeof onUpdate === 'function') onUpdate(farm, al);
             actUsedRec[far] = true;
             leadMatch[az] = far;
             break;
@@ -1333,21 +1361,15 @@
       }
       var emitRow = src[pos];
       var er = emitRow && emitRow.role;
+      // A recorded activity row followed by a turn that is also recorded is old context being shown again.
+      // Followed by a new turn it is the same command run again, and has to be kept.
       if (reserveAt < 0 && from === 0 && !emittedNew && er !== 'user' && er !== 'assistant') {
-        var dupDur = null;
-        for (var ddi = 0; ddi < rec.length; ddi++) {
-          var rdd = rec[ddi];
-          if (rdd && rdd.role === er && messageKey(rdd) === messageKey(emitRow)
-            && bodyCompatible(rdd.text, emitRow.text)) { dupDur = rdd; break; }
+        var nextTurn = null;
+        for (var nt = pos + 1; nt < src.length && !nextTurn; nt++) {
+          if (src[nt] && (src[nt].role === 'user' || src[nt].role === 'assistant')) nextTurn = src[nt];
         }
-        if (dupDur) {
-          if (String(emitRow.text || '').length > String(dupDur.text || '').length) {
-            dupDur.text = emitRow.text;
-            dupDur.kind = emitRow.kind || dupDur.kind;
-            if (typeof onUpdate === 'function') onUpdate(dupDur, emitRow);
-          }
-          consumedDup = false; pos++; continue;
-        }
+        var inRecord = function (row) { return rec.some(function (r) { return msgEq(r, row); }); };
+        if (nextTurn && inRecord(nextTurn) && inRecord(emitRow)) { consumedDup = false; pos++; continue; }
       }
       if (reserveAt >= 0 && pendingMsg && pos < reserveAt && er !== 'user' && er !== 'assistant') {
         var alreadyRecorded = false;
@@ -1896,7 +1918,7 @@
   // rows, and this file is what reads it; a page from one build with a segmenter from another silently
   // draws the old parse as if it were current - merged chips, taps on the wrong leaf, and no error
   // anywhere. The page refuses leaf chips unless this matches its own stamp, so the two can never drift.
-  var BUILD = '2026-12-14-prompt-bar-16px';
+  var BUILD = '2026-12-24-thread-history';
 
   global.MuxThreads = {
     BUILD: BUILD,
@@ -1909,6 +1931,7 @@
     isTransientStatus: isTransientStatus,
     messageKey: messageKey,
     messageCompatible: messageCompatible,
+    staleFrame: staleFrame,
     mergeLeadingTurns: mergeLeadingTurns,
     filterRepaintTail: filterRepaintTail,
     classify: classify,
