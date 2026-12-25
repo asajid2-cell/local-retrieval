@@ -1707,7 +1707,7 @@ function threadsAlignOverlap(rec, live, key){
   }
   return floating || { overlap:0, liveStart:0, anchored:false };
 }
-function accumulateThreads(live, accKey){
+function accumulateThreads(live, accKey, scrolledBack){
   const name=accKey || current||'';
   if(!name) return live;
   const st=threadAccum[name] || (threadAccum[name]={ msgs:[] });
@@ -1719,8 +1719,12 @@ function accumulateThreads(live, accKey){
   let rec=original.filter(m=>key(m)!==transKey);
   const liveMain=live.filter(m=>key(m)!==transKey);
   const stale=(window.MuxThreads && MuxThreads.staleFrame) ? MuxThreads.staleFrame(st.lastLive, liveMain) : null;
-  st.lastLive=stale || liveMain.map(m=>({ role:m.role, text:m.text }));
-  const align=stale ? { overlap:0, liveStart:0, anchored:true } : threadsAlignOverlap(rec, liveMain, key);
+  if(!(scrolledBack && rec.length)) st.lastLive=stale || liveMain.map(m=>({ role:m.role, text:m.text }));
+  const newTurn=m=>({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
+  // Scrolled up, the screen is history under a pinned old prompt: nothing on it is new.
+  const continued=(stale || (scrolledBack && rec.length)) ? rec
+    : (window.MuxThreads && MuxThreads.continueRecord) ? MuxThreads.continueRecord(rec, liveMain, newTurn) : null;
+  const align=continued ? { overlap:0, liveStart:0, anchored:true } : threadsAlignOverlap(rec, liveMain, key);
   const overlap=align.overlap, liveStart=align.liveStart;
   const prefixLen=rec.length-overlap;
   const overlapRec=rec.slice(prefixLen);
@@ -1732,7 +1736,7 @@ function accumulateThreads(live, accKey){
     if(!r || !m) continue;
     if(String(m.text||'').length>=String(r.text||'').length){ r.text=m.text; r.kind=m.kind||r.kind; }
   }
-  let merged=rec;
+  let merged=continued || rec;
   // A floating match may skip newly-seen distinct turns above the matched tail; insert those rather
   // than dropping them. Only keys not already anywhere in the record are treated as distinct.
   if(overlap>0 && !align.anchored){
@@ -1741,10 +1745,9 @@ function accumulateThreads(live, accKey){
     for(let i=0;i<liveStart;i++){
       const m=liveMain[i];
       if(!m || !String(m.text||'').trim()) continue;
-      if(m.role!=='user' && m.role!=='assistant' && m.role!=='activity' && m.role!=='thought' && m.role!=='status') continue;
+      if(m.role!=='user' && m.role!=='assistant' && !(window.MuxThreads && MuxThreads.durableRole(m.role))) continue;
       liveLeading.push(m);
     }
-    const newTurn=m=>({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
     if(window.MuxThreads && MuxThreads.mergeLeadingTurns){
       merged=MuxThreads.mergeLeadingTurns(recPrefix, liveLeading, newTurn, null, overlapRec).concat(overlapRec);
     } else {
@@ -1759,8 +1762,8 @@ function accumulateThreads(live, accKey){
       merged=leading.concat(overlapRec);
     }
   }
-  let tailMsgs=stale ? [] : liveMain.slice(liveStart+overlap);
-  if(!stale && window.MuxThreads && MuxThreads.filterRepaintTail){
+  let tailMsgs=continued ? [] : liveMain.slice(liveStart+overlap);
+  if(!continued && window.MuxThreads && MuxThreads.filterRepaintTail){
     tailMsgs=MuxThreads.filterRepaintTail(merged, liveMain, liveStart+overlap);
   }
   for(const m of tailMsgs){
@@ -2273,7 +2276,7 @@ function renderThreads(force){
   // couple of events back" report, and it can only be answered here: accumulate the turns as they are seen
   // and render the accumulation. Nothing leaves the page; this is a render of what the session showed.
   const live=screen.messages||[];
-  const msgs=accumulateThreads(live, accKey);
+  const msgs=accumulateThreads(live, accKey, !!(screen.chrome && screen.chrome.scrolledBack));
   const sig=accKey+'|'+msgs.map(m=>(m.id||'')+':'+m.role+':'+m.text.length+':'+m.text.slice(-24)).join('\u0001');
   if(!force && sig===threadsLastSig) return;      // nothing changed: do not rebuild the list under a finger
   threadsLastSig=sig;

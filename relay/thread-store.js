@@ -62,6 +62,8 @@ function createThreadStore(stateDir) {
       if (raw && raw.leaves && typeof raw.leaves === 'object') {
         for (const [key, leaf] of Object.entries(raw.leaves)) {
           if (!leaf || !Array.isArray(leaf.msgs)) continue;
+          // Written before the segmenter settled on one bullet glyph.
+          for (const m of leaf.msgs) if (m && (m.role === 'assistant' || m.role === 'toolcall')) m.text = String(m.text || '').replace(/^\u25cf/, '\u23fa');
           entry.leaves.set(key, { msgs: leaf.msgs, nextId: Number(leaf.nextId) | 0 });
         }
       }
@@ -274,19 +276,25 @@ function createThreadStore(stateDir) {
     return floating || { overlap: 0, liveStart: 0, anchored: false };
   }
 
-  function merge(leaf, live) {
+  function merge(leaf, live, scrolledBack) {
+    // Scrolled up, the screen is history under a pinned old prompt: nothing on it is new.
+    if (scrolledBack && leaf.msgs.length) return false;
     const transKey = 'status|\u0000transient';
     const original = leaf.msgs;
     let rec = original.filter(m => msgKey(m) !== transKey);
     const liveMain = live.filter(m => msgKey(m) !== transKey);
     const stale = MuxThreads.staleFrame(leaf.lastLive, liveMain);
     leaf.lastLive = stale || liveMain.map(m => ({ role: m.role, text: m.text }));
-    const align = stale ? { overlap: 0, liveStart: 0, anchored: true } : alignOverlap(rec, liveMain);
+    let changed = false;
+    const continued = stale ? rec : MuxThreads.continueRecord(rec, liveMain, m => {
+      changed = true;
+      return { id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' };
+    }, () => { changed = true; });
+    const align = continued ? { overlap: 0, liveStart: 0, anchored: true } : alignOverlap(rec, liveMain);
     const overlap = align.overlap;
     const liveStart = align.liveStart;
     const prefixLen = rec.length - overlap;
     const overlapRec = rec.slice(prefixLen);
-    let changed = false;
     for (let i = 0; i < overlap; i++) {
       const r = overlapRec[i];
       const m = liveMain[liveStart + i];
@@ -296,7 +304,7 @@ function createThreadStore(stateDir) {
         r.text = m.text; r.kind = m.kind || r.kind; changed = true;
       }
     }
-    let merged = rec;
+    let merged = continued || rec;
     // Preserve distinct newly-seen turns skipped by a floating match instead of dropping them.
     if (overlap > 0 && !align.anchored) {
       const recPrefix = rec.slice(0, prefixLen);
@@ -304,7 +312,7 @@ function createThreadStore(stateDir) {
       for (let i = 0; i < liveStart; i++) {
         const m = liveMain[i];
         if (!m || !String(m.text || '').trim()) continue;
-        if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'activity' && m.role !== 'thought' && m.role !== 'status') continue;
+        if (m.role !== 'user' && m.role !== 'assistant' && !MuxThreads.durableRole(m.role)) continue;
         liveLeading.push(m);
       }
       if (MuxThreads.mergeLeadingTurns) {
@@ -335,8 +343,8 @@ function createThreadStore(stateDir) {
         merged = leading.concat(overlapRec);
       }
     }
-    let tailMsgs = stale ? [] : liveMain.slice(liveStart + overlap);
-    if (!stale && MuxThreads.filterRepaintTail) {
+    let tailMsgs = continued ? [] : liveMain.slice(liveStart + overlap);
+    if (!continued && MuxThreads.filterRepaintTail) {
       tailMsgs = MuxThreads.filterRepaintTail(merged, liveMain, liveStart + overlap, false, () => {
         changed = true;
       });
@@ -402,7 +410,7 @@ function createThreadStore(stateDir) {
     const entry = load(name);
     let leaf = entry.leaves.get(key);
     if (!leaf) { leaf = { msgs: [], nextId: 0 }; entry.leaves.set(key, leaf); }
-    if (!merge(leaf, live)) return false;
+    if (!merge(leaf, live, !!(screen.chrome && screen.chrome.scrolledBack))) return false;
     scheduleWrite(name);
     return true;
   }

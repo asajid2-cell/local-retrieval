@@ -3284,3 +3284,58 @@ test('store: every window of a growing conversation is remembered once, in order
     s.reset('walk');
   }
 });
+
+// ---- real screens --------------------------------------------------------------------------------
+// The cases above hand the merge ready-made messages. These hand the SEGMENTER the rows the app draws
+// (shapes read from the gateway's own components), because that is where tool rows get their real roles.
+const RULE = '\u2500'.repeat(40);
+const COMPOSER = ['', RULE, '\u276f ', RULE, '\u23f5\u23f5 bypass permissions on (shift+tab to cycle)'];
+const SCREEN_CASES = [
+  ['a tool result replaces its Running row', [
+    ['\u276f fix it', '', '\u25cf Bash(npm test)', '  \u23bf  Running\u2026'],
+    ['\u276f fix it', '', '\u25cf Bash(npm test)', '  \u23bf  12 passed'],
+    ['\u276f fix it', '', '\u25cf Bash(npm test)', '  \u23bf  12 passed', '', '\u25cf Done.'],
+  ], ['\u276f fix it', '\u23fa Bash(npm test)', '\u23bf  12 passed', '\u23fa Done.']],
+  ['a tool row whose bullet blinks off stays its own row', [
+    ['\u276f fix it', '', '\u25cf On it.', '', '\u25cf browse - execute (MCP)(code: 1)', '  \u23bf  Running\u2026'],
+    ['\u276f fix it', '', '\u25cf On it.', '', '  browse - execute (MCP)(code: 1)', '  \u23bf  Running\u2026'],
+    ['\u276f fix it', '', '\u25cf On it.', '', '\u25cf browse - execute (MCP)(code: 1)', '  \u23bf  ok'],
+  ], ['\u276f fix it', '\u23fa On it.', '\u23fa browse - execute (MCP)(code: 1)', '\u23bf  ok']],
+  ['a read group counts up in place and keeps its row when finished without a bullet', [
+    ['\u276f look', '', '\u25cf Sure.', '', '\u25cf Reading 1 file\u2026 (ctrl+o to expand)'],
+    ['\u276f look', '', '\u25cf Sure.', '', '  Reading 2 files\u2026 (ctrl+o to expand)'],
+    ['\u276f look', '', '\u25cf Sure.', '', '  Read 2 files (ctrl+o to expand)', '', '\u25cf Found it.'],
+  ], ['\u276f look', '\u23fa Sure.', '\u23fa Read 2 files (ctrl+o to expand)', '\u23fa Found it.']],
+  ['indented prose after a blank row stays in its message', [
+    ['\u276f explain', '', '\u25cf First part.', '', '  Second part (see below).', '', '  - a list'],
+  ], ['\u276f explain', '\u23fa First part.\n\nSecond part (see below).\n\n- a list']],
+  ['scrolling up does not ask the pinned prompt again', [
+    ['\u276f one', '', '\u25cf first', '', '\u276f two', '', '\u25cf second'],
+    ['\u276f one', '', '\u25cf first                    Jump to bottom \u2193'],
+    ['\u276f one', '  tail of something            2 new messages \u2193'],
+    ['\u276f two', '', '\u25cf second', '', '\u25cf third'],
+  ], ['\u276f one', '\u23fa first', '\u276f two', '\u23fa second', '\u23fa third']],
+  ['a reply longer than the screen stays one reply', [
+    ['\u276f write', '', '\u25cf l1', '  l2', '  l3', '  l4'],
+    ['  l2', '  l3', '  l4', '  l5', '  l6'],
+    ['  l5', '  l6', '  l7', '', '\u276f thanks'],
+  ], ['\u276f write', '\u23fa l1\nl2\nl3\nl4\nl5\nl6\nl7', '\u276f thanks']],
+  ['a prompt asked again after /clear is recorded', [
+    ['\u276f hi', '', '\u25cf hello', '', '\u276f bye', '', '\u25cf later'],
+    ['\u276f /clear', '  \u23bf  (no content)'],
+    ['\u276f /clear', '  \u23bf  (no content)', '', '\u276f hi', '', '\u25cf hello again'],
+  ], ['\u276f hi', '\u23fa hello', '\u276f bye', '\u23fa later', '\u276f /clear', '\u23bf  (no content)', '\u276f hi', '\u23fa hello again']],
+];
+for (const [name, frames, want] of SCREEN_CASES) {
+  test('store screen: ' + name, t => {
+    const { createThreadStore } = require('../thread-store');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-screens-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const store = createThreadStore(tmp);
+    for (const f of frames) for (let again = 0; again < 2; again++) {
+      store.observe('screens', { type: 'normal', rows: f.concat(COMPOSER).map((text, i) => ({ i, text })) }, 80);
+    }
+    assert.deepEqual(store.list('screens').leaves.flatMap(l => l.messages).map(m => m.text), want);
+    store.reset('screens');
+  });
+}

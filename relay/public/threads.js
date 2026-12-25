@@ -404,6 +404,130 @@
     return prev;
   }
 
+  // THE ORDINARY FRAME. The app draws the bottom of a conversation that only grows at the end, so the top
+  // row of the screen is already recorded (it may have lost its first lines off the top) and every recorded
+  // turn after it is on the screen, in order. When that holds there is nothing to guess: rows that match
+  // are the same rows, a tool's "Running" row that now reads differently is that row finished, and what is
+  // left over is new. Returns the merged record, or null when the frame is not of this shape.
+  function continueRecord(rec, live, newRow, onUpdate) {
+    var n = (rec && rec.length) || 0, m = (live && live.length) || 0;
+    if (!n || !m) return null;
+    function conv(r) { return r.role === 'user' || r.role === 'assistant'; }
+    function norm(r) { return String(r.text || '').replace(/\s+/g, ' ').trim(); }
+    function rowsOf(r) { return String(r.text || '').split('\n').map(function (l) { return l.trim(); }); }
+    var liveConv = live.filter(conv).length;
+    var lo = n, seen = 0;
+    while (lo > 0 && n - lo < 2 * m + 50) {
+      if (conv(rec[lo - 1]) && ++seen > liveConv + 1) break;
+      lo--;
+    }
+    var ln = live.map(norm), rn = {};
+    for (var a = lo; a < n; a++) rn[a] = norm(rec[a]);
+    // Only the newest turn can still be growing: a longer reply above a recorded prompt is another reply.
+    var newest = n - 1;
+    while (newest > lo && !conv(rec[newest])) newest--;
+    function weight(i, j) {
+      if (rec[i].role !== live[j].role || !rn[i] || !ln[j]) return 0;
+      if (rn[i] === ln[j]) return 4;
+      if (live[j].role === 'tool' || live[j].role === 'toolcall') return 0;
+      return (i >= newest && ln[j].indexOf(rn[i]) === 0) || (j === m - 1 && rn[i].indexOf(ln[j]) === 0) ? 3 : 0;
+    }
+    // The top row with its head scrolled off: how many of its lines the record already ends with, and so
+    // where its unseen lines begin. -1 when it is not the tail of this row.
+    function clipped(i, j) {
+      if (live[j].role !== 'text') return -1;
+      var w = rowsOf(rec[i]), l = rowsOf(live[j]);
+      for (var k = Math.min(w.length, l.length); k > 0; k--) {
+        if (k < l.length && i !== n - 1) return -1;
+        var x = 0;
+        while (x < k && w[w.length - k + x] === l[x]) x++;
+        if (x === k && (k === l.length || l.slice(0, k).filter(Boolean).length > 1)) return k;
+      }
+      return -1;
+    }
+    function becomes(i, j) {
+      var r = rec[i], l = live[j];
+      if (r.role !== l.role) return false;
+      return r.role === 'tool' || (r.role === 'toolcall' && EXPAND_HINT.test(r.text) && EXPAND_HINT.test(l.text));
+    }
+    var best = [];
+    for (var i = n; i >= lo; i--) {
+      best[i] = [];
+      for (var j = m; j >= 0; j--) {
+        if (i === n || j === m) { best[i][j] = 0; continue; }
+        var w0 = weight(i, j);
+        best[i][j] = Math.max(best[i + 1][j], best[i][j + 1], w0 ? w0 + best[i + 1][j + 1] : 0);
+      }
+    }
+    function plan(s, first) {
+      var steps = [], i = s + 1, j = first + 1, openNew = false;
+      while (i < n || j < m) {
+        var w = i < n && j < m ? weight(i, j) : 0;
+        var pair = w && best[i][j] === w + best[i + 1][j + 1];
+        var skipRec = !pair && i < n && (j === m || best[i][j] === best[i + 1][j]);
+        var skipLive = !pair && j < m && (i === n || best[i][j] === best[i][j + 1]);
+        if (!pair && skipRec && skipLive && becomes(i, j)) pair = true;
+        if (pair) {
+          if (openNew) return null;
+          steps.push([i++, j++]);
+        } else if (skipRec) {
+          if (conv(rec[i])) return null;
+          steps.push([i++, -1]);
+        } else {
+          if (conv(live[j])) openNew = true;
+          steps.push([-1, j++]);
+        }
+      }
+      return steps;
+    }
+    var chosen = null, top = -1, from = 0, cut = -1, score = 0;
+    for (var first = 0; first < 2 && !chosen; first++) {
+      if (first && (live[0].role !== 'text' || m < 2)) break;
+      for (var s = n - 1; s >= lo; s--) {
+        var c = clipped(s, first), got = weight(s, first) || (c > 0 ? 2 : 0) || (becomes(s, first) ? 1 : 0);
+        if (!got || got + best[s + 1][first + 1] <= score) continue;
+        var steps = plan(s, first);
+        if (!steps) continue;
+        chosen = steps; top = s; from = first; cut = c; score = got + best[s + 1][first + 1];
+      }
+    }
+    if (!chosen) return null;
+    // A redraw can push the old frame into scrollback, leaving one exchange in the buffer twice. New turns
+    // that repeat a recorded pair word for word are that, not news; the repaint filter sorts them out.
+    var recTurns = rec.filter(conv), fresh = [];
+    chosen.forEach(function (st) { if (st[0] < 0 && conv(live[st[1]])) fresh.push(live[st[1]]); });
+    for (var f = 0; f + 1 < fresh.length; f++) {
+      for (var q = 0; q + 1 < recTurns.length; q++) {
+        if (messageCompatible(recTurns[q], fresh[f]) && messageCompatible(recTurns[q + 1], fresh[f + 1])) return null;
+      }
+    }
+    function refresh(r, l) {
+      var grew = norm(l).length >= norm(r).length;
+      if (!grew && l.role !== 'tool' && l.role !== 'toolcall') return;
+      if (r.text === l.text && (!l.kind || r.kind === l.kind)) return;
+      r.text = l.text; r.kind = l.kind || r.kind;
+      if (typeof onUpdate === 'function') onUpdate(r, l);
+    }
+    var out = rec.slice(0, top + 1);
+    if (cut < 0) refresh(rec[top], live[from]);
+    else if (cut < rowsOf(live[from]).length) {
+      rec[top].text += '\n' + String(live[from].text).split('\n').slice(cut).join('\n');
+      if (typeof onUpdate === 'function') onUpdate(rec[top], live[from]);
+    }
+    chosen.forEach(function (st) {
+      if (st[0] < 0) { out.push(newRow(live[st[1]])); return; }
+      if (st[1] >= 0) refresh(rec[st[0]], live[st[1]]);
+      out.push(rec[st[0]]);
+    });
+    return out;
+  }
+
+  // Rows that belong to a turn without being one. (The segmenter emits toolcall and tool; "activity" is
+  // only an older name for them.)
+  function durableRole(r) {
+    return r === 'toolcall' || r === 'tool' || r === 'activity' || r === 'thought' || r === 'status';
+  }
+
   // Reconcile the unmatched leading turns of a floating overlap with the recorded prefix in order.
   // Occurrence-aware LCS keeps repeated turns distinct and places newly seen turns between the
   // recorded anchors instead of appending them after the whole prefix.
@@ -617,7 +741,6 @@
     var actUsedRec = {};
     var actCursor = {};
     var grewDurable = false;
-    function durableRole(r) { return r === 'activity' || r === 'thought' || r === 'status'; }
     for (var az = 0; az < m; az++) {
       var al = leading[az];
       if (!al || al.role === 'user' || al.role === 'assistant') continue;
@@ -758,7 +881,7 @@
             var hasDurable2 = false;
             for (var dq = preConv2Idx + 1; dq < durableEnd; dq++) {
               var dqr = leading[dq] && leading[dq].role;
-              if (dqr === 'activity' || dqr === 'thought' || dqr === 'status') { hasDurable2 = true; break; }
+              if (durableRole(dqr)) { hasDurable2 = true; break; }
             }
             if (hasDurable2) {
               var blockMatches2 = false;
@@ -1181,14 +1304,14 @@
         var lgEnd = lg < matchP ? tailConvSrc[lg] : matchedEnd;
         for (var lgi = lgStart; lgi < lgEnd; lgi++) {
           var lgr = src[lgi] && src[lgi].role;
-          if (lgr === 'activity' || lgr === 'thought' || lgr === 'status') liveGaps[lg].push(src[lgi]);
+          if (durableRole(lgr)) liveGaps[lg].push(src[lgi]);
         }
       }
       var recConvSeen2 = 0;
       for (var rg = 0; rg < rec.length; rg++) {
         var rgr = rec[rg] && rec[rg].role;
         if (rgr === 'user' || rgr === 'assistant') { recConvSeen2++; continue; }
-        if (rgr !== 'activity' && rgr !== 'thought' && rgr !== 'status') continue;
+        if (!durableRole(rgr)) continue;
         if (recConvSeen2 >= recStartConv && recConvSeen2 <= recStartConv + matchP) {
           recActsAll.push(rec[rg]);
           recActGaps.push(recConvSeen2 - recStartConv);
@@ -1645,6 +1768,35 @@
     return out;
   }
 
+  // THE APP DOES NOT ALWAYS DRAW A TOOL ROW'S BULLET. It blinks to a space every 600 ms while the tool runs,
+  // and a finished read/search group has none at all. Such a row sits at indent 2 like prose, so it was
+  // folded into the message above it. Two shapes give it away, both after a blank row: the group's own
+  // expand hint, or a result gutter directly under it. A known tool call needs no more than its name.
+  var EXPAND_HINT = /\(ctrl\+o to expand\)\s*$/;
+  var RESULT_ROW = /^\s*[\u23bf\u2514]/;
+  function lostBullet(joined, j) {
+    var text = joined[j].text;
+    if (!/^ {2}\S/.test(text) || (j > 0 && joined[j - 1].text.trim() !== '')) return false;
+    if (EXPAND_HINT.test(text) || /^ {2}(?:Bash|PowerShell|Read|Edit|Update|Write|MultiEdit|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill)\(/.test(text)) return true;
+    for (var k = j + 1; k < joined.length && joined[k].text.trim() !== ''; k++) {
+      if (RESULT_ROW.test(joined[k].text)) return true;
+    }
+    return false;
+  }
+  // One glyph for the bullet: the app draws a different one per platform, and a lost one has to come back
+  // as the same text it had before.
+  var BULLET = '\u23fa';
+
+  // Scrolled up into history, the app floats a pill over the last conversation row.
+  var SCROLL_PILL = /(?:^|\s)(?:Jump to bottom|\d+ new messages?)(?: \([^)]*\))? \u2193(?:\s|$)/;
+  function isScrolledBack(rows, end) {
+    for (var i = end - 1; i >= 0; i--) {
+      var t = String((rows[i] && rows[i].text) || '');
+      if (t.trim()) return SCROLL_PILL.test(t);
+    }
+    return false;
+  }
+
   function segmentRows(rows) {
     var joined = [];
     for (var i = 0; i < rows.length; i++) {
@@ -1663,7 +1815,13 @@
       var item = joined[j];
       var text = item.text;
       if (isFurniture(text)) { if (cur) { out.push(cur); cur = null; } continue; }
+      if (lostBullet(joined, j)) text = BULLET + text.slice(1);
       var c = classify(text, item);
+      if (c.kind === 'assistant' || c.kind === 'toolcall') {
+        text = text.replace('\u25cf', BULLET);
+        c.lead = c.lead === '\u25cf' ? BULLET : c.lead;
+        if (EXPAND_HINT.test(text)) c.kind = 'toolcall';
+      }
       if (c.kind === 'rule') { if (cur) { out.push(cur); cur = null; } continue; }
       // A footer widget is never body: it would otherwise extend whichever message it lands under.
       if (isFooter(text)) { if (cur) { out.push(cur); cur = null; } continue; }
@@ -1712,6 +1870,7 @@
       completions: [],
       picker: null,
       footerTasks: null,
+      scrolledBack: isScrolledBack(list, bodyEnd),
     };
 
     if (sw) {
@@ -1932,6 +2091,8 @@
     messageKey: messageKey,
     messageCompatible: messageCompatible,
     staleFrame: staleFrame,
+    continueRecord: continueRecord,
+    durableRole: durableRole,
     mergeLeadingTurns: mergeLeadingTurns,
     filterRepaintTail: filterRepaintTail,
     classify: classify,
