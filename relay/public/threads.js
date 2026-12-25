@@ -46,7 +46,8 @@
   // Explicit thought-trace headers emitted by agent TUIs.
   var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:))/i;
   // Tool invocation headers (e.g. "⏺ Bash(ping -n 3 host)", "● Update(main.cpp)").
-  var TOOLCALL_RE = /^\s*[\u23fa\u25cf\u25cb]\s+(?:(?:Bash|Read|Edit|Update|Write|MultiEdit|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|NotebookEdit|TodoWrite|ListDir|ViewFile|RunCommand|Search)\b|[A-Z][A-Za-z0-9_.-]{1,32}\()/;
+  var TOOL_NAMES = '(?:Bash|PowerShell|Read|Edit|Update|Write|MultiEdit|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|NotebookEdit|TodoWrite|ListDir|ViewFile|RunCommand|Search)';
+  var TOOLCALL_RE = new RegExp('^\\s*[\\u23fa\\u25cf\\u25cb]\\s+(?:' + TOOL_NAMES + '\\b|[A-Z][A-Za-z0-9_.-]{1,32}\\()');
   // The tool leaders (and thought marker ∴) are allowed to sit slightly indented; every other leader must be at column 0.
   // Without this, an ordinary bulleted list ("• item", "- item", "> quote") would split a message at every
   // bullet, which is the most common prose shape an agent emits.
@@ -391,7 +392,7 @@
     while (i < m && same(prev[i], live[i])) i++;
     if (i === m) return prev;
     if (i === m - 1 && prev[i].role === live[i].role && live[i].text
-      && String(prev[i].text || '').indexOf(String(live[i].text)) === 0) return prev;
+      && String(prev[i].text || '').indexOf(String(live[i].text) + (live[i].role === 'user' ? '\n' : '')) === 0) return prev;
     var k = 0;
     while (k < m && same(prev[n - 1 - k], live[m - 1 - k])) k++;
     if (k === m) return prev.slice(n - m);
@@ -423,14 +424,19 @@
     }
     var ln = live.map(norm), rn = {};
     for (var a = lo; a < n; a++) rn[a] = norm(rec[a]);
-    // Only the newest turn can still be growing: a longer reply above a recorded prompt is another reply.
-    var newest = n - 1;
-    while (newest > lo && !conv(rec[newest])) newest--;
     function weight(i, j) {
       if (rec[i].role !== live[j].role || !rn[i] || !ln[j]) return 0;
+      // Results often read the same ("(No output)"); the calls above them say whose they are. One still
+      // running is matched by its place alone.
+      if (live[j].role === 'tool' && UNFINISHED.test(rec[i].text)) return 0;
+      if (live[j].role === 'tool' && j > 0 && i > lo && rec[i - 1].role === 'toolcall' && live[j - 1].role === 'toolcall'
+        && rn[i - 1] !== ln[j - 1] && !(EXPAND_HINT.test(rn[i - 1]) && EXPAND_HINT.test(ln[j - 1]))) return 0;
       if (rn[i] === ln[j]) return 4;
       if (live[j].role === 'tool' || live[j].role === 'toolcall') return 0;
-      return (i >= newest && ln[j].indexOf(rn[i]) === 0) || (j === m - 1 && rn[i].indexOf(ln[j]) === 0) ? 3 : 0;
+      // Only the last row can still be growing: once a tool has run under a reply, a longer one that opens
+      // the same way is the next reply. A shorter one is this row half drawn only if it ends where a line does.
+      if (i === n - 1 && ln[j].indexOf(rn[i]) === 0) return 3;
+      return j === m - 1 && String(rec[i].text || '').indexOf(String(live[j].text || '') + '\n') === 0 ? 3 : 0;
     }
     // The top row with its head scrolled off: how many of its lines the record already ends with, and so
     // where its unseen lines begin. -1 when it is not the tail of this row.
@@ -445,10 +451,14 @@
       }
       return -1;
     }
-    function becomes(i, j) {
+    // Is live[j] the row rec[i] with new contents? A tool that is still running says so. Otherwise the row
+    // above has to vouch for it: under a matched row it is the same slot, but a call at the very top of the
+    // screen may be a later run of the same command, and then this is that run's own result.
+    function becomes(i, j, underPair, pairAtTop) {
       var r = rec[i], l = live[j];
       if (r.role !== l.role) return false;
-      return r.role === 'tool' || (r.role === 'toolcall' && EXPAND_HINT.test(r.text) && EXPAND_HINT.test(l.text));
+      if (r.role === 'tool') return UNFINISHED.test(r.text) || (underPair && !pairAtTop);
+      return r.role === 'toolcall' && EXPAND_HINT.test(r.text) && EXPAND_HINT.test(l.text) && (underPair || i === n - 1);
     }
     var best = [];
     for (var i = n; i >= lo; i--) {
@@ -460,15 +470,21 @@
       }
     }
     function plan(s, first) {
-      var steps = [], i = s + 1, j = first + 1, openNew = false;
+      var steps = [], i = s + 1, j = first + 1, openNew = false, pairI = s, pairJ = first;
       while (i < n || j < m) {
         var w = i < n && j < m ? weight(i, j) : 0;
         var pair = w && best[i][j] === w + best[i + 1][j + 1];
         var skipRec = !pair && i < n && (j === m || best[i][j] === best[i + 1][j]);
         var skipLive = !pair && j < m && (i === n || best[i][j] === best[i][j + 1]);
-        if (!pair && skipRec && skipLive && becomes(i, j)) pair = true;
+        if (!pair && skipRec && skipLive) {
+          var under = pairI === i - 1 && pairJ === j - 1;
+          pair = becomes(i, j, under, pairJ === first);
+          // The call matched but its result did not: this is another run, so the match above was wrong.
+          if (!pair && under && pairJ === first && rec[i].role === 'tool' && live[j].role === 'tool') return null;
+        }
         if (pair) {
           if (openNew) return null;
+          pairI = i; pairJ = j;
           steps.push([i++, j++]);
         } else if (skipRec) {
           if (conv(rec[i])) return null;
@@ -481,13 +497,26 @@
       return steps;
     }
     var chosen = null, top = -1, from = 0, cut = -1, score = 0;
-    for (var first = 0; first < 2 && !chosen; first++) {
-      if (first && (live[0].role !== 'text' || m < 2)) break;
+    // When output above the composer shrinks, rows nobody has seen yet can come into view over the recorded
+    // ones. They go in front of the first row that matches, provided the record from there to its end is on
+    // the screen as one unbroken run with a reply in it (a prompt alone can simply have been asked again),
+    // and none of them is a recorded turn.
+    function unseenAbove(s, first, steps) {
+      if (s > n - 2 || !weight(s, first)) return false;
+      if (!rec.slice(s).some(function (r) { return r.role === 'assistant'; })) return false;
+      for (var t = 0; t < n - 1 - s; t++) if (steps[t][0] < 0 || steps[t][1] < 0) return false;
+      for (var u = 0; u < first; u++) {
+        for (var v = lo; v < n; v++) if (messageCompatible(rec[v], live[u])) return false;
+      }
+      return true;
+    }
+    for (var first = 0; first < m && !chosen; first++) {
       for (var s = n - 1; s >= lo; s--) {
-        var c = clipped(s, first), got = weight(s, first) || (c > 0 ? 2 : 0) || (becomes(s, first) ? 1 : 0);
+        var c = clipped(s, first), got = weight(s, first) || (c > 0 ? 2 : 0) || (becomes(s, first, false, false) ? 1 : 0);
         if (!got || got + best[s + 1][first + 1] <= score) continue;
         var steps = plan(s, first);
         if (!steps) continue;
+        if (first > (live[0].role === 'text' ? 1 : 0) && !unseenAbove(s, first, steps)) continue;
         chosen = steps; top = s; from = first; cut = c; score = got + best[s + 1][first + 1];
       }
     }
@@ -508,7 +537,9 @@
       r.text = l.text; r.kind = l.kind || r.kind;
       if (typeof onUpdate === 'function') onUpdate(r, l);
     }
-    var out = rec.slice(0, top + 1);
+    var out = rec.slice(0, top);
+    for (var above = live[0].role === 'text' ? 1 : 0; above < from; above++) out.push(newRow(live[above]));
+    out.push(rec[top]);
     if (cut < 0) refresh(rec[top], live[from]);
     else if (cut < rowsOf(live[from]).length) {
       rec[top].text += '\n' + String(live[from].text).split('\n').slice(cut).join('\n');
@@ -1770,16 +1801,22 @@
 
   // THE APP DOES NOT ALWAYS DRAW A TOOL ROW'S BULLET. It blinks to a space every 600 ms while the tool runs,
   // and a finished read/search group has none at all. Such a row sits at indent 2 like prose, so it was
-  // folded into the message above it. Two shapes give it away, both after a blank row: the group's own
-  // expand hint, or a result gutter directly under it. A known tool call needs no more than its name.
+  // folded into the message above it. Three shapes give it away, all after a blank row: the group's own
+  // expand hint, a known call that is the whole row, or a result gutter directly under it.
   var EXPAND_HINT = /\(ctrl\+o to expand\)\s*$/;
-  var RESULT_ROW = /^\s*[\u23bf\u2514]/;
+  var BARE_CALL = new RegExp('^ {2}' + TOOL_NAMES + '\\(.*\\)\\s*$');
+  var RESULT_GUTTER = /^ {2}\u23bf/;
+  // A result row the app is still writing to: it opens with a waiting word, or its last line is nothing but
+  // the shell's elapsed-time counter or an agent's count of hidden steps. Output that quotes a time is not.
+  var UNFINISHED = new RegExp('^\\u23bf\\s*(?:Running|Waiting|Initializing|In progress)\\u2026'
+    + '|\\n(?:[~+]\\d+ lines )?\\((?:(?:\\d+[dhms] ?)+(?:\\u00b7 timeout [^)]*)?|timeout [^)]*)\\)(?: [\\d.]+ ?[KMG]?B)?$'
+    + '|\\n\\+\\d+ more tool uses?\\b[^\\n]*$', 'i');
   function lostBullet(joined, j) {
     var text = joined[j].text;
-    if (!/^ {2}\S/.test(text) || (j > 0 && joined[j - 1].text.trim() !== '')) return false;
-    if (EXPAND_HINT.test(text) || /^ {2}(?:Bash|PowerShell|Read|Edit|Update|Write|MultiEdit|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill)\(/.test(text)) return true;
+    if (!/^ {2}[^\s\u23bf\u2514\u251c\u2502]/.test(text) || (j > 0 && joined[j - 1].text.trim() !== '')) return false;
+    if (EXPAND_HINT.test(text) || BARE_CALL.test(text)) return true;
     for (var k = j + 1; k < joined.length && joined[k].text.trim() !== ''; k++) {
-      if (RESULT_ROW.test(joined[k].text)) return true;
+      if (RESULT_GUTTER.test(joined[k].text)) return true;
     }
     return false;
   }
@@ -1787,14 +1824,21 @@
   // as the same text it had before.
   var BULLET = '\u23fa';
 
-  // Scrolled up into history, the app floats a pill over the last conversation row.
-  var SCROLL_PILL = /(?:^|\s)(?:Jump to bottom|\d+ new messages?)(?: \([^)]*\))? \u2193(?:\s|$)/;
-  function isScrolledBack(rows, end) {
-    for (var i = end - 1; i >= 0; i--) {
-      var t = String((rows[i] && rows[i].text) || '');
-      if (t.trim()) return SCROLL_PILL.test(t);
+  // Scrolled up into history, the app floats a pill over the last conversation row, centred on the screen.
+  // Only the position tells it from a reply that quotes it. Returns where it is, or null.
+  var SCROLL_PILL = /(?:^|\s)(?:Jump to bottom|\d+ new messages?)(?: \([^)]*\))? \u2193(?=\s|$)/;
+  function findScrollPill(rows, cols) {
+    for (var i = rows.length - 1; i >= Math.max(0, rows.length - 30); i--) {
+      var t = String((rows[i] && rows[i].text) || ''), m = SCROLL_PILL.exec(t);
+      if (!m) continue;
+      var words = m[0].trim(), at = m.index + m[0].length - words.length;
+      var before = t.slice(0, at), want = Math.floor((cols - words.length - 2) / 2) + 1;
+      // A double-width character is one character of text over two columns.
+      var col = at + (before.match(/[\u1100-\uffdc]/g) || []).length;
+      if (cols ? Math.abs(col - want) > 2 : /\S\s?$/.test(before)) continue;
+      return { row: i, text: (before + ' '.repeat(words.length) + t.slice(at + words.length)).replace(/\s+$/, '') };
     }
-    return false;
+    return null;
   }
 
   function segmentRows(rows) {
@@ -1818,7 +1862,7 @@
       if (lostBullet(joined, j)) text = BULLET + text.slice(1);
       var c = classify(text, item);
       if (c.kind === 'assistant' || c.kind === 'toolcall') {
-        text = text.replace('\u25cf', BULLET);
+        text = text.replace(/^(\s*)\u25cf/, '$1' + BULLET);
         c.lead = c.lead === '\u25cf' ? BULLET : c.lead;
         if (EXPAND_HINT.test(text)) c.kind = 'toolcall';
       }
@@ -1855,6 +1899,11 @@
 
   function inspectScreen(rows, bufType, cols) {
     var list = Array.isArray(rows) ? rows : [];
+    var pill = findScrollPill(list, cols);
+    if (pill) {
+      list = list.slice();
+      list[pill.row] = Object.assign({}, list[pill.row], { text: pill.text });
+    }
     var kind = (typeof bufType === 'string')
       ? (bufType === 'alternate' ? 'alternate' : 'normal')
       : bufferKind(bufType);
@@ -1870,7 +1919,7 @@
       completions: [],
       picker: null,
       footerTasks: null,
-      scrolledBack: isScrolledBack(list, bodyEnd),
+      scrolledBack: !!pill,
     };
 
     if (sw) {

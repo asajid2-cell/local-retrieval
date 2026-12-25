@@ -1712,6 +1712,8 @@ function accumulateThreads(live, accKey, scrolledBack){
   if(!name) return live;
   const st=threadAccum[name] || (threadAccum[name]={ msgs:[] });
   const original=st.msgs;
+  // Scrolled up, the screen is history under a pinned old prompt: nothing on it is new.
+  if(scrolledBack && original.length) return threadsWithLabels(original);
   // The screen shows a TAIL of the conversation. Align on the durable (non-transient) messages so a
   // clock tick between two turns cannot break alignment or duplicate the turns around it.
   const key=m=>threadsKey(m);
@@ -1719,10 +1721,10 @@ function accumulateThreads(live, accKey, scrolledBack){
   let rec=original.filter(m=>key(m)!==transKey);
   const liveMain=live.filter(m=>key(m)!==transKey);
   const stale=(window.MuxThreads && MuxThreads.staleFrame) ? MuxThreads.staleFrame(st.lastLive, liveMain) : null;
-  if(!(scrolledBack && rec.length)) st.lastLive=stale || liveMain.map(m=>({ role:m.role, text:m.text }));
+  // A cleared screen on its way to being redrawn says nothing; the frame before it is still the reference.
+  if(liveMain.length) st.lastLive=stale || liveMain.map(m=>({ role:m.role, text:m.text }));
   const newTurn=m=>({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
-  // Scrolled up, the screen is history under a pinned old prompt: nothing on it is new.
-  const continued=(stale || (scrolledBack && rec.length)) ? rec
+  const continued=stale ? rec
     : (window.MuxThreads && MuxThreads.continueRecord) ? MuxThreads.continueRecord(rec, liveMain, newTurn) : null;
   const align=continued ? { overlap:0, liveStart:0, anchored:true } : threadsAlignOverlap(rec, liveMain, key);
   const overlap=align.overlap, liveStart=align.liveStart;
@@ -1802,7 +1804,9 @@ function accumulateThreads(live, accKey, scrolledBack){
     const collapsedRec=MuxThreads.collapseTransient(st.msgs);
     if(collapsedRec.length!==st.msgs.length || collapsedRec.some((m,i)=>m!==st.msgs[i])) st.msgs=collapsedRec;
   }
-  const collapsed=st.msgs;
+  return threadsWithLabels(st.msgs);
+}
+function threadsWithLabels(collapsed){
   // The labels are recomputed over the WHOLE record, so a run that began before the screen scrolled still
   // labels once and a continuation still reads as a continuation.
   const out=(window.MuxThreads && MuxThreads.grouped) ? MuxThreads.grouped(collapsed) : collapsed;

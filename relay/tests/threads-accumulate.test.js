@@ -53,6 +53,7 @@ function harness() {
     + fnSrc('threadsMessageCompatible') + '\n'
     + fnSrc('threadsAlignOverlap') + '\n'
     + fnSrc('mergeThreadSequences') + '\n'
+    + fnSrc('threadsWithLabels') + '\n'
     + fnSrc('accumulateThreads')
     + '\n;this.accumulate = accumulateThreads; this.mergeSeq = mergeThreadSequences;',
     sandbox);
@@ -3575,6 +3576,7 @@ test('every window of a growing conversation is remembered once, in order', () =
 // (shapes read from the gateway's own components), because that is where tool rows get their real roles.
 const RULE = '\u2500'.repeat(40);
 const COMPOSER = ['', RULE, '\u276f ', RULE, '\u23f5\u23f5 bypass permissions on (shift+tab to cycle)'];
+const PILL = (row, words) => row.padEnd(80).slice(0, Math.floor((78 - words.length - 2) / 2)) + ' ' + words + ' \u2193 ';
 const SCREEN_CASES = [
   ['a tool result replaces its Running row', [
     ['\u276f fix it', '', '\u25cf Bash(npm test)', '  \u23bf  Running\u2026'],
@@ -3596,8 +3598,8 @@ const SCREEN_CASES = [
   ], ['\u276f explain', '\u23fa First part.\n\nSecond part (see below).\n\n- a list']],
   ['scrolling up does not ask the pinned prompt again', [
     ['\u276f one', '', '\u25cf first', '', '\u276f two', '', '\u25cf second'],
-    ['\u276f one', '', '\u25cf first                    Jump to bottom \u2193'],
-    ['\u276f one', '  tail of something            2 new messages \u2193'],
+    ['\u276f one', '', PILL('\u25cf first', 'Jump to bottom')],
+    ['\u276f one', PILL('  tail of something', '2 new messages')],
     ['\u276f two', '', '\u25cf second', '', '\u25cf third'],
   ], ['\u276f one', '\u23fa first', '\u276f two', '\u23fa second', '\u23fa third']],
   ['a reply longer than the screen stays one reply', [
@@ -3610,6 +3612,68 @@ const SCREEN_CASES = [
     ['\u276f /clear', '  \u23bf  (no content)'],
     ['\u276f /clear', '  \u23bf  (no content)', '', '\u276f hi', '', '\u25cf hello again'],
   ], ['\u276f hi', '\u23fa hello', '\u276f bye', '\u23fa later', '\u276f /clear', '\u23bf  (no content)', '\u276f hi', '\u23fa hello again']],
+  ['a later result does not replace an earlier one when its call scrolled off', [
+    ['\u276f check files', '', '\u23fa Bash(ls)', '  \u23bf  took (12s)'],
+    ['  \u23bf  /workspace', '', '\u23fa Everything is in /workspace.'],
+  ], ['\u276f check files', '\u23fa Bash(ls)', '\u23bf  took (12s)', '\u23bf  /workspace', '\u23fa Everything is in /workspace.']],
+  ['a running result is finished in place when its call scrolled off', [
+    ['\u276f go', '', '\u23fa Bash(ls)', '  \u23bf  part one', '     (3s \u00b7 timeout 2m)'],
+    ['  \u23bf  all of it', '', '\u23fa Done.'],
+  ], ['\u276f go', '\u23fa Bash(ls)', '\u23bf  all of it', '\u23fa Done.']],
+  ['the same command run again keeps both results', [
+    ['\u276f go', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
+    ['\u23fa Bash(ls)', '  \u23bf  b.txt', '', '\u23fa Done.'],
+  ], ['\u276f go', '\u23fa Bash(ls)', '\u23bf  a.txt', '\u23fa Bash(ls)', '\u23bf  b.txt', '\u23fa Done.']],
+  ['a read group after another call is a new group', [
+    ['\u276f go', '', '\u23fa Read 1 file (ctrl+o to expand)', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
+    ['\u23fa Read 2 files (ctrl+o to expand)', '', '\u23fa All done.'],
+  ], ['\u276f go', '\u23fa Read 1 file (ctrl+o to expand)', '\u23fa Bash(ls)', '\u23bf  a.txt', '\u23fa Read 2 files (ctrl+o to expand)', '\u23fa All done.']],
+  ['a reply after a tool does not grow the one before it', [
+    ['\u276f go', '', '\u23fa Let me check', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
+    ['\u23fa Let me check the tests too.'],
+  ], ['\u276f go', '\u23fa Let me check', '\u23fa Bash(ls)', '\u23bf  a.txt', '\u23fa Let me check the tests too.']],
+  ['a thought after a tool does not grow the one before it', [
+    ['\u276f go', '', '\u2234 Checking logs', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
+    ['\u2234 Checking logs for crash', '', '\u23fa Found it.'],
+  ], ['\u276f go', '\u2234 Checking logs', '\u23fa Bash(ls)', '\u23bf  a.txt', '\u2234 Checking logs for crash', '\u23fa Found it.']],
+  ['a shorter prompt is not the longer one half drawn', [
+    ['\u276f check the build', '', '\u23fa Bash(ls)', '  \u23bf  Interrupted'],
+    ['\u276f check'],
+  ], ['\u276f check the build', '\u23fa Bash(ls)', '\u23bf  Interrupted', '\u276f check']],
+  ['a cleared screen between two frames does not hide that the next is old', [
+    ['\u276f hi', '', '\u23fa Hello', '  you', '', '\u276f bye', '', '\u23fa Goodbye'],
+    [],
+    ['\u276f hi'],
+    ['\u2722 Boogieing\u2026'],
+    ['\u276f hi', '', '\u23fa Hello'],
+    ['\u276f hi', '', '\u23fa Hello', '  you', '', '\u276f bye', '', '\u23fa Goodbye'],
+  ], ['\u276f hi', '\u23fa Hello\nyou', '\u276f bye', '\u23fa Goodbye']],
+  ['a reply that quotes the scroll pill is recorded', [
+    ['\u276f hi', '', '\u23fa Hello'],
+    ['\u276f hi', '', '\u23fa Hello', '', '\u276f what?', '', '\u23fa It shows Jump to bottom \u2193'],
+  ], ['\u276f hi', '\u23fa Hello', '\u276f what?', '\u23fa It shows Jump to bottom \u2193']],
+  ['the pill is not part of the row it covers', [
+    ['\u276f hi', PILL('\u23fa Hello', '3 new messages')],
+  ], ['\u276f hi', '\u23fa Hello']],
+  ['tree output is a result, not a reply', [
+    ['\u276f go', '', '\u23fa Bash(tree)', '', '  \u23bf  src/', '     \u2514 index.js'],
+  ], ['\u276f go', '\u23fa Bash(tree)', '\u23bf  src/', '\u2514 index.js']],
+  ['prose that opens with a call stays prose, and keeps its own bullets', [
+    ['\u276f go', '', '\u25cf Light: \u25cf on', '', '  Read(path) loads bytes.'],
+  ], ['\u276f go', '\u23fa Light: \u25cf on\n\nRead(path) loads bytes.']],
+  ['two commands that both say Running are two commands', [
+    ['\u276f go', '', '\u23fa Bash(one)', '  \u23bf  Running\u2026'],
+    ['\u23fa Bash(one)', '  \u23bf  first', '', '\u23fa Next.', '', '\u23fa Bash(two)', '  \u23bf  Running\u2026'],
+  ], ['\u276f go', '\u23fa Bash(one)', '\u23bf  first', '\u23fa Next.', '\u23fa Bash(two)', '\u23bf  Running\u2026']],
+  ['the same command under a cut-off row keeps both results', [
+    ['\u276f go', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
+    ['  rest of a reply', '', '\u23fa Bash(ls)', '  \u23bf  b.txt', '', '\u23fa Done.'],
+  ], ['\u276f go', '\u23fa Bash(ls)', '\u23bf  a.txt', 'rest of a reply', '\u23fa Bash(ls)', '\u23bf  b.txt', '\u23fa Done.']],
+  ['a row that comes into view when output shrinks goes above the rows it sits on', [
+    ['\u276f one', '', '\u23fa first'],
+    ['\u23fa Sure.', '', '\u23fa Bash(ls)', '  \u23bf  a', '     b', '     (5s)'],
+    ['\u276f two', '', '\u23fa Sure.', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
+  ], ['\u276f one', '\u23fa first', '\u276f two', '\u23fa Sure.', '\u23fa Bash(ls)', '\u23bf  a.txt']],
 ];
 for (const [name, frames, want] of SCREEN_CASES) {
   test('screen: ' + name, () => {

@@ -284,7 +284,8 @@ function createThreadStore(stateDir) {
     let rec = original.filter(m => msgKey(m) !== transKey);
     const liveMain = live.filter(m => msgKey(m) !== transKey);
     const stale = MuxThreads.staleFrame(leaf.lastLive, liveMain);
-    leaf.lastLive = stale || liveMain.map(m => ({ role: m.role, text: m.text }));
+    // A cleared screen on its way to being redrawn says nothing; the frame before it is still the reference.
+    if (liveMain.length) leaf.lastLive = stale || liveMain.map(m => ({ role: m.role, text: m.text }));
     let changed = false;
     const continued = stale ? rec : MuxThreads.continueRecord(rec, liveMain, m => {
       changed = true;
