@@ -3403,7 +3403,7 @@ class Session:
         # send at once instead of always waiting a fixed tick. The old fixed 12ms sleep rounded up to the
         # Windows ~15.6ms system timer, which WAS the bulk of measured "local" latency (p50 15.5ms, of
         # which output 13.8ms). A single echo now goes out immediately; a burst still coalesces.
-        self.wake = None                                            # asyncio.Event, bound when the loop starts
+        self.wake = None                                            # asyncio.Event, bound at creation / restore
         self.local = set()                                          # local (muxctl) viewer queues — fanned the same output
         self.local_sizes = {}
         self.remote_size_active = False
@@ -3526,8 +3526,8 @@ class Session:
         return chunk
 
     def wake_pump(self):
-        # Called from the PTY reader THREAD, so hand the wake to the loop thread. The event may not be
-        # bound yet (only flush_out binds it), which is fine: the periodic fallback still runs.
+        # Called from the PTY reader THREAD, so hand the wake to the loop thread. Sessions bind the
+        # shared event at creation; if it is still None the pump's idle-window fallback drains it.
         ev = self.wake
         if ev is None: return
         try: self.loop.call_soon_threadsafe(ev.set)
@@ -3828,7 +3828,7 @@ class OwnerSession:
         self.deaths = []
         self.loop, self.outq = loop, outq
         self.pending = bytearray(); self.plock = threading.Lock()
-        self.wake = None       # asyncio.Event, bound by flush_out; ingest() wakes the pump directly
+        self.wake = None       # asyncio.Event, bound at creation; ingest() wakes the pump directly
         self.local = set()
         self.local_sizes = {}
         self.remote_size_active = False
@@ -3909,8 +3909,8 @@ class OwnerSession:
         return chunk
 
     def wake_pump(self):
-        # Called from the PTY reader THREAD, so hand the wake to the loop thread. The event may not be
-        # bound yet (only flush_out binds it), which is fine: the periodic fallback still runs.
+        # Called from the PTY reader THREAD, so hand the wake to the loop thread. Sessions bind the
+        # shared event at creation; if it is still None the pump's idle-window fallback drains it.
         ev = self.wake
         if ev is None: return
         try: self.loop.call_soon_threadsafe(ev.set)
@@ -5381,10 +5381,45 @@ async def terminate_session_off_loop(s, by_user=True, timeout=12, release_claim_
     return result[0], result[1]
 
 
+# Idle wait of the output flush pump. It is an EVENT wait, not a sleep: output wakes it immediately
+# from the reader thread, so this only bounds how often an idle pump re-checks. Windows' asyncio
+# timer resolution is the ~15.6ms system tick, and a timeout shorter than one tick (the old 4ms) is
+# treated as already expired — the pump then returns immediately on every iteration and spins a full
+# CPU core. 250ms keeps idle iterations at ~4/s while active output still ships on its wake.
+FLUSH_IDLE_WINDOW = 0.25
+
+async def flush_output_loop(session_map, wake, outq):
+    """The muxd output pump: wait for a reader wake (bounded by FLUSH_IDLE_WINDOW), drain every
+    session, coalesce into frames. Extracted so tests drive the real loop, not a copy."""
+    while True:
+        try:
+            await asyncio.wait_for(wake.wait(), FLUSH_IDLE_WINDOW)
+        except asyncio.TimeoutError:
+            pass
+        wake.clear()
+        for s in list(session_map.values()):
+            if s.wake is None: s.wake = wake
+            chunk = s.drain()
+            if chunk:
+                # spec section 6.5: an unwatched stream owner still drains (the ring and replay state
+                # must stay current for the next attach), but its bytes do not cross the relay. A
+                # normal session has no watcher concept and is always forwarded.
+                if getattr(s, "watched", True):
+                    outq.put_nowait(("o", s.name, chunk))
+                else:
+                    note_parked = getattr(s, "note_parked", None)
+                    if note_parked:
+                        note_parked(len(chunk))
+                fanout_local_output(s, chunk)
+
 async def main():
     start_watchdog_thread()
     threading.Thread(target=_guardian_keepalive, name="guardian-keepalive", daemon=True).start()
     loop = asyncio.get_running_loop()
+    # Shared wake for the output flush pump. Bound to every session at CREATION (not only on the
+    # pump's next pass) so a new session's first output wakes the pump at once instead of waiting
+    # out the idle window.
+    flush_wake = asyncio.Event()
     outq = RelayOutQueue()
     launch_locks = {}
     intent_locks = {}
@@ -5959,6 +5994,7 @@ async def main():
                 stream=stream,
                 watch_ack=bool(first.get("watchAck", False)),
             )
+            owner.wake = flush_wake
             owner._launch_claim = claim
             owner.claim_paths = list(claim.paths) if claim is not None else []
             # A reconnect inherits the epoch its row carried, and never goes below wall time, so a relay
@@ -6160,6 +6196,7 @@ async def main():
                 name, cmd, cwd, cols, rows, loop, outq, heal=requested_heal, spawn_now=False,
                 ids=candidate_ids, session_id=canonical_id, aliases=identity_aliases
             )
+            created.wake = flush_wake
             created._launch_claim = claim
             created.claim_paths = list(claim.paths) if claim is not None else []
             created.identity_pending = requested_identity_pending
@@ -6460,6 +6497,10 @@ async def main():
     # freezes and hosted sessions drop. Always hop to a worker thread.
     boot_manifest = manifest_load()
     boot_names = restore_manifest_sessions(boot_manifest, sessions, loop, outq)
+    # Restored rows are constructed before the flush pump starts; bind them now so any boot-healed
+    # spawn's first output wakes the pump immediately rather than waiting out the idle window.
+    for s in list(sessions.values()):
+        s.wake = flush_wake
 
     # Reconcile only after every durable record is represented in memory. Any save below is therefore
     # authoritative for the whole manifest and cannot erase entries that happened to sort later.
@@ -6589,39 +6630,16 @@ async def main():
     start_supervised_background(background_tasks, "custody-gc", custody_gc_tick)
 
     async def flush_out():
-        # Output coalescing, but wake-driven rather than tick-driven. The old shape slept a fixed 12ms and
-        # only then shipped whatever had arrived, so a single echo waited out a whole tick — and on Windows
-        # a 12ms sleep rounds up to the ~15.6ms system timer, which was most of the measured "local"
-        # latency (p50 15.5ms, output 13.8ms of it). Now: flush the instant output arrives; a burst still
-        # coalesces, because after a flush we wait up to the burst window for the next bytes before sending
-        # again. Byte-identical output, same framing — just no forced wait on a quiet line.
-        wake = asyncio.Event()
-        # Bind every current AND future session's wake to this one event. New sessions register their own.
+        # Output coalescing, wake-driven rather than tick-driven. The old shape slept a fixed 12ms and
+        # then shipped whatever had arrived (a 12ms sleep rounds up to the Windows ~15.6ms timer). Now
+        # output wakes the pump immediately and a burst is merged at drain time. The idle wait is
+        # FLUSH_IDLE_WINDOW: a wait shorter than the Windows timer tick is treated as already expired
+        # and spins the loop on a full core.
+        wake = flush_wake
+        # Bind every current session's wake to the shared event; new sessions get it at creation.
         for s in list(sessions.values()):
             s.wake = wake
-        BURST_WINDOW = 0.004   # merge output arriving within 4ms of a flush; a lone echo goes out at once
-        while True:
-            # Wait for the reader to signal new output, but never longer than the burst window so a
-            # coalesced burst still ships promptly.
-            try:
-                await asyncio.wait_for(wake.wait(), BURST_WINDOW)
-            except asyncio.TimeoutError:
-                pass
-            wake.clear()
-            for s in list(sessions.values()):
-                if s.wake is None: s.wake = wake
-                chunk = s.drain()
-                if chunk:
-                    # spec section 6.5: an unwatched stream owner still drains (the ring and replay state
-                    # must stay current for the next attach), but its bytes do not cross the relay. A
-                    # normal session has no watcher concept and is always forwarded.
-                    if getattr(s, "watched", True):
-                        outq.put_nowait(("o", s.name, chunk))
-                    else:
-                        note_parked = getattr(s, "note_parked", None)
-                        if note_parked:
-                            note_parked(len(chunk))
-                    fanout_local_output(s, chunk)
+        await flush_output_loop(sessions, wake, outq)
     start_supervised_background(background_tasks, "output-flush", flush_out)
 
     # ---- LOCAL attach server (muxctl): loopback-only, no token — a raw console client streams a session
