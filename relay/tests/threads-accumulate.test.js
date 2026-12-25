@@ -3576,6 +3576,7 @@ test('every window of a growing conversation is remembered once, in order', () =
 // (shapes read from the gateway's own components), because that is where tool rows get their real roles.
 const RULE = '\u2500'.repeat(40);
 const COMPOSER = ['', RULE, '\u276f ', RULE, '\u23f5\u23f5 bypass permissions on (shift+tab to cycle)'];
+const RULE80 = '\u2500'.repeat(80);
 const PILL = (row, words) => row.padEnd(80).slice(0, Math.floor((78 - words.length - 2) / 2)) + ' ' + words + ' \u2193 ';
 const SCREEN_CASES = [
   ['a tool result replaces its Running row', [
@@ -3674,6 +3675,21 @@ const SCREEN_CASES = [
     ['\u23fa Sure.', '', '\u23fa Bash(ls)', '  \u23bf  a', '     b', '     (5s)'],
     ['\u276f two', '', '\u23fa Sure.', '', '\u23fa Bash(ls)', '  \u23bf  a.txt'],
   ], ['\u276f one', '\u23fa first', '\u276f two', '\u23fa Sure.', '\u23fa Bash(ls)', '\u23bf  a.txt']],
+  ['scrolling up is recognised when the pill covers a rule or typographic prose', [
+    ['\u276f one', '', '\u25cf first', '', '\u276f two', '', '\u25cf second'],
+    ['\u276f one', RULE80.slice(0, 31) + ' Jump to bottom \u2193 ' + RULE80.slice(49)],
+    ['\u276f one', PILL('\u25cf \u201calpha\u201d \u2014 \u201cbeta\u201d \u2014 done', 'Jump to bottom')],
+    ['\u276f one', PILL('\u25cf \u6f22\u5b57', 'Jump to bottom').replace(/ {2}(?= Jump)/, ''), '  \u25fb a task', '  \u25fb another task'],
+  ], ['\u276f one', '\u23fa first', '\u276f two', '\u23fa second']],
+  ['a centred quote of the pill does not stop later turns being recorded', [
+    ['\u276f hi', '', '\u23fa Hello'],
+    ['\u276f hi', '', '\u23fa Hello', '', PILL('\u276f what does it do, this', 'Jump to bottom'), '', '\u23fa It scrolls.'],
+    ['\u276f hi', '', '\u23fa Hello', '', PILL('\u276f what does it do, this', 'Jump to bottom'), '', '\u23fa It scrolls.', '', '\u276f thanks'],
+  ], ['\u276f hi', '\u23fa Hello', '\u276f what does it do, this    Jump to bottom \u2193', '\u23fa It scrolls.', '\u276f thanks']],
+  ['a result with no call on screen does not finish an earlier parallel one', [
+    ['\u276f both', '', '\u23fa Bash(one)', '  \u23bf  Running\u2026', '', '\u23fa Bash(two)', '  \u23bf  done2'],
+    ['  \u23bf  done3', '', '\u23fa All finished.'],
+  ], ['\u276f both', '\u23fa Bash(one)', '\u23bf  Running\u2026', '\u23fa Bash(two)', '\u23bf  done2', '\u23bf  done3', '\u23fa All finished.']],
 ];
 for (const [name, frames, want] of SCREEN_CASES) {
   test('screen: ' + name, () => {

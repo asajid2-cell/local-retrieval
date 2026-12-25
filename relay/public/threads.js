@@ -457,7 +457,9 @@
     function becomes(i, j, underPair, pairAtTop) {
       var r = rec[i], l = live[j];
       if (r.role !== l.role) return false;
-      if (r.role === 'tool') return UNFINISHED.test(r.text) || (underPair && !pairAtTop);
+      if (r.role === 'tool' && underPair && !pairAtTop) return true;
+      // With its call scrolled off, a running row is known by being last or by the row under it matching.
+      if (r.role === 'tool') return UNFINISHED.test(r.text) && (underPair || i === n - 1 || (j + 1 < m && weight(i + 1, j + 1) > 0));
       return r.role === 'toolcall' && EXPAND_HINT.test(r.text) && EXPAND_HINT.test(l.text) && (underPair || i === n - 1);
     }
     var best = [];
@@ -506,7 +508,7 @@
       if (!rec.slice(s).some(function (r) { return r.role === 'assistant'; })) return false;
       for (var t = 0; t < n - 1 - s; t++) if (steps[t][0] < 0 || steps[t][1] < 0) return false;
       for (var u = 0; u < first; u++) {
-        for (var v = lo; v < n; v++) if (messageCompatible(rec[v], live[u])) return false;
+        for (var v = 0; v < n; v++) if ((v >= lo || conv(rec[v])) && messageCompatible(rec[v], live[u])) return false;
       }
       return true;
     }
@@ -1825,17 +1827,26 @@
   var BULLET = '\u23fa';
 
   // Scrolled up into history, the app floats a pill over the last conversation row, centred on the screen.
-  // Only the position tells it from a reply that quotes it. Returns where it is, or null.
+  // Only the position tells it from a reply that quotes it: centred, with no turn below it (the task list
+  // can be). Returns where it is, or null.
   var SCROLL_PILL = /(?:^|\s)(?:Jump to bottom|\d+ new messages?)(?: \([^)]*\))? \u2193(?=\s|$)/;
+  // Characters a terminal draws two columns wide.
+  var WIDE = /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/g;
   function findScrollPill(rows, cols) {
-    for (var i = rows.length - 1; i >= Math.max(0, rows.length - 30); i--) {
+    var sandwich = findComposerSandwich(rows), end = sandwich ? sandwich.start : rows.length;
+    for (var i = end - 1; i >= Math.max(0, end - 30); i--) {
       var t = String((rows[i] && rows[i].text) || ''), m = SCROLL_PILL.exec(t);
-      if (!m) continue;
+      if (!m) {
+        if (isFurniture(t)) continue;
+        var below = classify(t).kind;
+        if (below === 'user' || below === 'assistant' || below === 'toolcall' || below === 'tool' || below === 'thought') return null;
+        continue;
+      }
       var words = m[0].trim(), at = m.index + m[0].length - words.length;
       var before = t.slice(0, at), want = Math.floor((cols - words.length - 2) / 2) + 1;
       // A double-width character is one character of text over two columns.
-      var col = at + (before.match(/[\u1100-\uffdc]/g) || []).length;
-      if (cols ? Math.abs(col - want) > 2 : /\S\s?$/.test(before)) continue;
+      var col = at + (before.match(WIDE) || []).length;
+      if (cols ? Math.abs(col - want) > 2 : /\S\s?$/.test(before)) return null;
       return { row: i, text: (before + ' '.repeat(words.length) + t.slice(at + words.length)).replace(/\s+$/, '') };
     }
     return null;
