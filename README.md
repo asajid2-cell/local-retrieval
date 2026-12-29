@@ -4,7 +4,7 @@
 
 ![Desktop and phone browsers synced on one live PC session with grid-width handoff](docs/media/multiplex-side-by-side.gif)
 
-*Real browser capture against the relay — full 1080p demos at [ahmedsajid.ca/multiplex](https://ahmedsajid.ca/multiplex/).*
+*Browser capture against the isolated loopback relay harness with synthetic demo sessions — full 1080p demos at [ahmedsajid.ca/multiplex](https://ahmedsajid.ca/multiplex/).*
 
 ## Run it
 
@@ -15,10 +15,10 @@ cd relay && npm ci
 npm test
 ```
 
-To run the relay locally against a PC host (`muxd/muxd.py`):
+To run the relay locally against a PC host (`muxd/muxd.py`), matching the host's `MUX_HOST_TOKEN`:
 
 ```sh
-PORT=7682 MUX_HOST_TOKEN=replace-me node relay/server.js
+cd relay && PORT=7682 MUX_HOST_TOKEN=replace-me node server.js
 ```
 
 ---
