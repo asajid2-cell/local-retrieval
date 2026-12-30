@@ -28,6 +28,7 @@ public class MuxLinkReconnectTests
         StallUpgrade,         // accept TCP, read the HTTP request, never answer it
         Close1011AfterHello,  // upgrade, read the owner hello, then send 1011 keepalive ping timeout
         WatchThenStallRead,   // upgrade, hello, send watch, then never read another byte
+        HoldSilent,           // upgrade, hello, then never read (so no pong is ever answered)
         Hold,                 // upgrade, read hellos, keep the socket open
     }
 
@@ -37,6 +38,7 @@ public class MuxLinkReconnectTests
         private readonly CancellationTokenSource _cts = new();
         private readonly Queue<Behavior> _script;
         private readonly List<TcpClient> _clients = new();
+        private readonly List<Task> _handlers = new();
         private readonly List<string> _hellos = new();
         private readonly SemaphoreSlim _helloSlots = new(0);
         private readonly TaskCompletionSource<bool> _firstAccepted =
@@ -82,7 +84,7 @@ public class MuxLinkReconnectTests
                 Behavior behavior;
                 lock (_script) behavior = _script.Count > 0 ? _script.Dequeue() : Behavior.Hold;
                 lock (_clients) _clients.Add(client);
-                _ = Task.Run(() => HandleAsync(client, behavior));
+                lock (_handlers) _handlers.Add(Task.Run(() => HandleAsync(client, behavior)));
             }
         }
 
@@ -90,6 +92,12 @@ public class MuxLinkReconnectTests
         {
             try
             {
+                if (behavior == Behavior.WatchThenStallRead)
+                {
+                    // Shrink the receive window so the send side blocks after a few hundred KB instead
+                    // of depending on whatever the loopback buffers happen to be.
+                    try { client.Client.ReceiveBufferSize = 4096; } catch { }
+                }
                 NetworkStream stream = client.GetStream();
                 string request = await ReadHeadersAsync(stream, _cts.Token);
 
@@ -139,6 +147,13 @@ public class MuxLinkReconnectTests
                         // and nothing is draining the socket.
                         byte[] watch = Encoding.UTF8.GetBytes("{\"t\":\"watch\"}");
                         await ws.SendAsync(watch, WebSocketMessageType.Text, true, _cts.Token);
+                        try { await Task.Delay(Timeout.Infinite, _cts.Token); } catch { }
+                        return;
+                    }
+                    if (behavior == Behavior.HoldSilent)
+                    {
+                        // A frozen muxd that stopped reading: no pong is ever answered, so only the
+                        // client's websocket keepalive deadline can abort the socket.
                         try { await Task.Delay(Timeout.Infinite, _cts.Token); } catch { }
                         return;
                     }
@@ -203,6 +218,9 @@ public class MuxLinkReconnectTests
                 }
             }
             try { _acceptLoop.Wait(1000); } catch { }
+            Task[] handlers;
+            lock (_handlers) handlers = _handlers.ToArray();
+            try { Task.WaitAll(handlers, 2000); } catch { }
             _cts.Dispose();
         }
     }
@@ -219,7 +237,9 @@ public class MuxLinkReconnectTests
     private static Task WaitRegisteredAsync(MuxLink link, TimeSpan timeout)
     {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        link.RegisteredChanged += () => { if (link.Registered) tcs.TrySetResult(true); };
+        // RegisteredChanged fires only on a rising registration edge; count the edge, never re-read
+        // link.Registered here (the socket can be dropped again before this callback runs).
+        link.RegisteredChanged += () => tcs.TrySetResult(true);
         if (link.Registered) tcs.TrySetResult(true);
         return tcs.Task.WaitAsync(timeout);
     }
@@ -229,10 +249,18 @@ public class MuxLinkReconnectTests
         try { await task; }
         catch (TimeoutException)
         {
-            string dump;
-            lock (logs) dump = string.Join(" | ", logs);
-            Assert.Fail(what + " (logs: " + dump + ")");
+            Assert.Fail(what + " (logs: " + Dump(logs) + ")");
         }
+    }
+
+    private static string Dump(List<string> logs)
+    {
+        lock (logs) return string.Join(" | ", logs);
+    }
+
+    private static bool HasLog(List<string> logs, string fragment)
+    {
+        lock (logs) return logs.Exists(l => l.Contains(fragment, StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -246,12 +274,14 @@ public class MuxLinkReconnectTests
 
         await AwaitOrFail(registered, logs, "link never re-registered after a stalled upgrade");
         string hello = await server.NextHelloAsync(TimeSpan.FromSeconds(2));
-        Assert.IsGreaterThanOrEqualTo(server.Accepted, 2,
+        Assert.IsGreaterThanOrEqualTo(2, server.Accepted,
             "the stalled attempt must be followed by a second connection");
         using var doc = System.Text.Json.JsonDocument.Parse(hello);
         Assert.AreEqual("owner", doc.RootElement.GetProperty("t").GetString());
         Assert.AreEqual("test-tab", doc.RootElement.GetProperty("s").GetString());
         Assert.IsTrue(link.Registered);
+        Assert.IsTrue(HasLog(logs, "connect timed out"),
+            "the retry must be driven by the handshake deadline: " + Dump(logs));
     }
 
     [TestMethod]
@@ -265,8 +295,7 @@ public class MuxLinkReconnectTests
         var second = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         link.RegisteredChanged += () =>
         {
-            if (link.Registered && Interlocked.Increment(ref registrations) >= 2)
-                second.TrySetResult(true);
+            if (Interlocked.Increment(ref registrations) >= 2) second.TrySetResult(true);
         };
         link.Start();
 
@@ -276,8 +305,10 @@ public class MuxLinkReconnectTests
             "link never re-registered after a 1011 close followed by a stalled upgrade");
         string hello2 = await server.NextHelloAsync(TimeSpan.FromSeconds(2));
         StringAssert.Contains(hello2, "\"t\":\"owner\"");
-        Assert.IsGreaterThanOrEqualTo(server.Accepted, 3,
+        Assert.IsGreaterThanOrEqualTo(3, server.Accepted,
             "close -> stalled upgrade -> recovery needs three connections");
+        Assert.IsTrue(HasLog(logs, "peer closed InternalServerError"),
+            "the 1011 close should be logged with its status: " + Dump(logs));
     }
 
     [TestMethod]
@@ -285,7 +316,7 @@ public class MuxLinkReconnectTests
     {
         using var server = new ScriptedServer(Behavior.StallUpgrade, Behavior.Hold);
         var logs = new List<string>();
-        var link = NewLink(server, logs, connectTimeoutMs: 30000);
+        using var link = NewLink(server, logs, connectTimeoutMs: 30000);
         link.Start();
         await server.FirstAccepted.WaitAsync(TimeSpan.FromSeconds(3));
 
@@ -297,6 +328,25 @@ public class MuxLinkReconnectTests
         await Task.Delay(1200);
         Assert.AreEqual(1, server.Accepted, "a disposed link must not keep reconnecting");
         Assert.IsFalse(link.Registered);
+    }
+
+    // Dispose racing the publication right after a successful hello must reject publication: no
+    // registered flag, no published socket, no retry.
+    [TestMethod]
+    public async Task Dispose_BetweenHelloAndPublication_RejectsPublication()
+    {
+        using var server = new ScriptedServer(Behavior.Hold, Behavior.Hold);
+        var logs = new List<string>();
+        using var link = NewLink(server, logs);
+        link.BeforePublish = () => link.Dispose();
+        link.Start();
+
+        string hello = await server.NextHelloAsync(TimeSpan.FromSeconds(3));
+        StringAssert.Contains(hello, "\"t\":\"owner\"");
+        await Task.Delay(500);
+        Assert.IsFalse(link.Registered, "publication after Dispose must be rejected");
+        Assert.IsNull(link.CurrentSocket, "no socket may remain published after Dispose");
+        Assert.AreEqual(1, server.Accepted, "a disposed link must not retry");
     }
 
     // A connected peer that freezes WITHOUT closing must not strand the send loop in a blocked
@@ -313,8 +363,7 @@ public class MuxLinkReconnectTests
         var watched = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         link.RegisteredChanged += () =>
         {
-            if (link.Registered && Interlocked.Increment(ref registrations) >= 2)
-                second.TrySetResult(true);
+            if (Interlocked.Increment(ref registrations) >= 2) second.TrySetResult(true);
         };
         link.WatchChanged += () => watched.TrySetResult(true);
         link.Start();
@@ -323,15 +372,44 @@ public class MuxLinkReconnectTests
         await AwaitOrFail(watched.Task.WaitAsync(TimeSpan.FromSeconds(3)), logs,
             "link never processed the watch frame");
 
-        // Enough frames to fill the loopback send buffer while the peer reads nothing.
+        // Enough frames to fill the shrunken receive window while the peer reads nothing.
         var frame = new byte[256 * 1024];
         frame[0] = (byte)'x';
-        for (int i = 0; i < 32; i++) link.Enqueue(frame);
+        for (int i = 0; i < 16; i++) link.Enqueue(frame);
 
         await AwaitOrFail(second.Task.WaitAsync(TimeSpan.FromSeconds(8)), logs,
             "link never reconnected after a stalled send");
         string hello2 = await server.NextHelloAsync(TimeSpan.FromSeconds(2));
         StringAssert.Contains(hello2, "\"t\":\"owner\"");
+        Assert.IsTrue(HasLog(logs, "send timed out"),
+            "reconnect must be driven by the send deadline: " + Dump(logs));
+    }
+
+    // An idle, unwatched tab has no outbound frames; only keepalive notices a frozen peer that
+    // never answers pings.
+    [TestMethod]
+    public async Task KeepAliveTimeoutOnAnIdleFrozenPeer_Reconnects()
+    {
+        using var server = new ScriptedServer(Behavior.HoldSilent, Behavior.Hold);
+        var logs = new List<string>();
+        using var link = NewLink(server, logs);
+        link.KeepAliveInterval = TimeSpan.FromMilliseconds(200);
+        link.KeepAliveTimeout = TimeSpan.FromMilliseconds(200);
+        int registrations = 0;
+        var second = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        link.RegisteredChanged += () =>
+        {
+            if (Interlocked.Increment(ref registrations) >= 2) second.TrySetResult(true);
+        };
+        link.Start();
+
+        string hello1 = await server.NextHelloAsync(TimeSpan.FromSeconds(3));
+        StringAssert.Contains(hello1, "\"t\":\"owner\"");
+        await AwaitOrFail(second.Task.WaitAsync(TimeSpan.FromSeconds(8)), logs,
+            "link never reconnected after the keepalive timeout");
+        string hello2 = await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        StringAssert.Contains(hello2, "\"t\":\"owner\"");
+        Assert.IsGreaterThanOrEqualTo(2, server.Accepted);
     }
 
     [TestMethod]
@@ -362,5 +440,36 @@ public class MuxLinkReconnectTests
         Assert.IsTrue(link.Registered, "stale DropLink(old) must not unregister the replacement");
         Assert.AreSame(fresh, link.CurrentSocket);
         Assert.AreEqual(WebSocketState.Open, fresh!.State);
+    }
+
+    // A text frame decoded on the old socket but processed after the replacement must not touch the
+    // new link's watch gate; the same frame on the current socket still works.
+    [TestMethod]
+    public async Task StaleTextFromOldSocket_DoesNotTouchTheReplacement()
+    {
+        using var server = new ScriptedServer(Behavior.Hold, Behavior.Hold);
+        var logs = new List<string>();
+        using var link = NewLink(server, logs);
+        var first = WaitRegisteredAsync(link, TimeSpan.FromSeconds(3));
+        link.Start();
+        await AwaitOrFail(first, logs, "link never registered");
+        await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        var old = link.CurrentSocket!;
+        int oldGen = link.CurrentGeneration;
+
+        link.DropLink(old);
+        var again = WaitRegisteredAsync(link, TimeSpan.FromSeconds(4));
+        await AwaitOrFail(again, logs, "link never re-registered after a drop");
+        await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        var fresh = link.CurrentSocket!;
+        int freshGen = link.CurrentGeneration;
+
+        byte[] watch = Encoding.UTF8.GetBytes("{\"t\":\"watch\"}");
+        link.HandleText(watch, old, oldGen);
+        Assert.IsFalse(link.Watched, "a watch frame from the old socket must not open the new link's gate");
+        Assert.AreEqual(freshGen, link.CurrentGeneration);
+
+        link.HandleText(watch, fresh, freshGen);
+        Assert.IsTrue(link.Watched, "a watch frame on the current socket still opens the gate");
     }
 }

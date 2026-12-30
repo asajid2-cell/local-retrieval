@@ -48,9 +48,10 @@ internal sealed class MuxLink : IDisposable
     internal TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     // Websocket-level keepalive. Without a bounded pong wait a frozen peer leaves the socket half-open
-    // and the tee only notices when it next writes; matching muxd's ping timeout aborts it in the stack.
-    internal TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(10);
-    internal TimeSpan KeepAliveTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    // and the tee only notices when it next writes. muxd's server uses ping_interval=20s/ping_timeout=20s,
+    // so match that envelope instead of aborting links muxd itself would have kept.
+    internal TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(20);
+    internal TimeSpan KeepAliveTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
     // Consecutive send-loop failure count for the capped reconnect backoff (SendLoop is its only writer).
     private int _connectFailures;
@@ -80,12 +81,21 @@ internal sealed class MuxLink : IDisposable
     private readonly long _outCap = 1024 * 1024;
 
     private readonly CancellationTokenSource _cts = new();
+    // Socket lifecycle state. `_ws`, `_registered`, `_watched`, `_generation` and `_closed` are
+    // published together under `_gate`; publication, fenced removal and shutdown are one critical
+    // section so a stale receive-side failure can never clear the flags of a newer socket, and a
+    // publication can never land after Dispose. `_ws` itself is also read lock-free on the hot paths.
+    private readonly object _gate = new();
     private ClientWebSocket? _ws;
+    private int _generation;
+    private bool _closed;
     private Task? _send, _recv;
 
-    // Test seams: the current socket and a fence-aware drop, internal so tests can prove a stale
-    // failure on an old socket cannot tear down the replacement.
-    internal ClientWebSocket? CurrentSocket => Volatile.Read(ref _ws);
+    // Test seams (internal for MuxTee.Tests): the current socket, its generation, and a hook that runs
+    // right after the hello and before publication so a test can race Dispose against publication.
+    internal ClientWebSocket? CurrentSocket { get { lock (_gate) return _ws; } }
+    internal int CurrentGeneration { get { lock (_gate) return _generation; } }
+    internal Action? BeforePublish;
     private volatile bool _registered;
     // spec section 6.5: muxd tells us when a relay viewer is actually watching this tab. Until then -
     // and again once the last viewer leaves - we skip the frame copy entirely, because bytes nobody is
@@ -217,8 +227,9 @@ internal sealed class MuxLink : IDisposable
     // muxd -> tee: the owning device asked for a geometry. The engine applies it, then this answers
     // sizeAck and clears the ring (kind 0x03, empty) - pre-resize bytes are at another width and
     // cannot be honestly replayed. Never blocks T1: this runs on the receive half.
-    private void HandleResize(JsonElement root)
+    private void HandleResize(JsonElement root, ClientWebSocket ws, int generation)
     {
+        lock (_gate) { if (!IsCurrentLocked(ws, generation)) return; }
         int cols = root.TryGetProperty("cols", out var c) && c.TryGetInt32(out var ci) ? ci : 0;
         int rows = root.TryGetProperty("rows", out var r) && r.TryGetInt32(out var ri) ? ri : 0;
         long epoch = root.TryGetProperty("epoch", out var e) && e.TryGetInt64(out var el) ? el : 0;
@@ -240,7 +251,13 @@ internal sealed class MuxLink : IDisposable
             catch (Exception ex) { _log("mux link resize failed: " + ex.Message); }
         }
         var ack = SizeAckFrame(epoch, result.Ok, result.Cols, result.Rows, result.PaneCols, result.PaneRows);
-        _outText.Enqueue(ack);
+        bool current;
+        lock (_gate)
+        {
+            current = IsCurrentLocked(ws, generation);
+            if (current) _outText.Enqueue(ack);
+        }
+        if (!current) return;
         try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
@@ -279,10 +296,16 @@ internal sealed class MuxLink : IDisposable
     }
 
     // A protocol reply that carries no pty bytes (today: the watch ack). Text, and queued ahead of the
-    // binary ingest backlog, so a reply about the feed is never stuck behind the feed itself.
-    private void SendText(string frame)
+    // binary ingest backlog, so a reply about the feed is never stuck behind the feed itself. A
+    // non-negative generation fences the reply to the socket whose frame produced it.
+    private void SendText(string frame, int generation = -1)
     {
-        var ws = _ws;
+        ClientWebSocket? ws;
+        lock (_gate)
+        {
+            if (generation >= 0 && generation != _generation) return;
+            ws = _ws;
+        }
         if (ws is null || ws.State != WebSocketState.Open) return;
         _outText.Enqueue(frame);
         try { _outWake.Release(); } catch (SemaphoreFullException) { }
@@ -331,16 +354,42 @@ internal sealed class MuxLink : IDisposable
         try { _log(message); } catch { }
     }
 
-    private static string Seconds(TimeSpan t) => t.TotalSeconds.ToString("0.###") + "s";
+    private static string Seconds(TimeSpan t)
+        => t.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "s";
 
-    // Capped exponential backoff for consecutive send-loop failures. Reset once a connect registers, so
-    // a long healthy session reconnects promptly after the next drop.
+    // Capped exponential backoff for consecutive send-loop failures (failed handshakes, sends or socket
+    // errors). Reset once a connect registers, so a long healthy session reconnects promptly after the
+    // next drop; a repeated immediate peer close is not covered here and is bounded by muxd instead.
+    // A small jitter keeps multiple tabs from retrying in lockstep after a shared muxd restart.
     private TimeSpan NextBackoff()
     {
         int n = Math.Min(_connectFailures, 5);
-        _connectFailures++;
-        return TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << n)));
+        _connectFailures = Math.Min(_connectFailures + 1, 5);
+        int ms = Math.Min(5000, 250 * (1 << n)) + Random.Shared.Next(0, 100);
+        return TimeSpan.FromMilliseconds(ms);
     }
+
+    // Caller holds _gate. Detaches the current socket (only if it matches `expected` when given),
+    // clears its registration/watch flags in the same critical section, and drops its stale queues.
+    // Returns the detached socket for the caller to dispose outside the lock.
+    private ClientWebSocket? DetachLocked(ClientWebSocket? expected)
+    {
+        if (expected is not null && !ReferenceEquals(_ws, expected)) return null;
+        var current = _ws;
+        Volatile.Write(ref _ws, null);
+        _registered = false;
+        _watched = false;
+        if (current is not null) _generation++;
+        // Frames queued for the link we just lost are stale screen: never replay a torn stream on the
+        // replacement socket's hell/registration.
+        while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
+        while (_outText.TryDequeue(out _)) { }
+        return current;
+    }
+
+    // Caller holds _gate. True when the socket/generation pair is still the published link.
+    private bool IsCurrentLocked(ClientWebSocket ws, int generation)
+        => _generation == generation && ReferenceEquals(_ws, ws);
 
     // Every frame send is deadline-bounded: a connected peer that stops reading must cost one socket,
     // not the only reconnecter.
@@ -409,14 +458,15 @@ internal sealed class MuxLink : IDisposable
     private async Task Connect(CancellationToken ct)
     {
         // A socket that is present but not Open is a corpse: only DropLink disposes the live one, so a
-        // socket left half-open (say the receive half saw a Close first) would otherwise linger. Clear it
-        // before dialing its replacement.
-        var previous = Volatile.Read(ref _ws);
-        if (previous is not null)
+        // socket left half-open (say the receive half saw a Close first) would otherwise linger. Detach
+        // it under the state lock (clearing its flags and queued frames) before dialing its replacement.
+        ClientWebSocket? previous;
+        lock (_gate)
         {
-            Interlocked.CompareExchange(ref _ws, null, previous);
-            try { previous.Dispose(); } catch { }
+            if (_closed) throw new OperationCanceledException(ct);
+            previous = DetachLocked(expected: null);
         }
+        try { previous?.Dispose(); } catch { }
 
         var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = KeepAliveInterval;
@@ -431,7 +481,6 @@ internal sealed class MuxLink : IDisposable
 
             // A fresh muxd knows nothing about us: the gate starts closed, and frames queued for the link
             // we just lost are stale screen, so drop them rather than replay them into the new ring.
-            _watched = false;
             while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
             // An ack for a frame from the link we just lost means nothing to the new one, and the old
             // muxd already timed the write out.
@@ -459,18 +508,29 @@ internal sealed class MuxLink : IDisposable
             throw;
         }
 
-        // Dispose may have run while the hello was in flight: never publish a socket nobody will close.
-        if (ct.IsCancellationRequested)
+        // Test seam: runs after the hello, before publication, so a test can race Dispose against it.
+        BeforePublish?.Invoke();
+
+        // Publication is atomic with shutdown and with the flag reset: either a live link is published
+        // and visible in one step, or the link is closed and the socket is disposed instead.
+        bool reject;
+        lock (_gate)
+        {
+            reject = _closed || ct.IsCancellationRequested;
+            if (!reject)
+            {
+                _registered = true;
+                _watched = false;
+                Volatile.Write(ref _ws, ws);
+                _generation++;
+            }
+        }
+        if (reject)
         {
             try { ws.Dispose(); } catch { }
             throw new OperationCanceledException(ct);
         }
 
-        // Publish registration BEFORE the socket: the receive half polls _ws, so it must never observe a
-        // socket whose registration flag has not been set yet (otherwise it could tear the fresh socket
-        // down and Connect would then mark a dead link registered).
-        _registered = true;
-        Volatile.Write(ref _ws, ws);
         _connectFailures = 0;
         LogLine("mux link registered stream owner " + _name + " at " + _uri);
         try { RegisteredChanged?.Invoke(); } catch (Exception ex) { LogLine("registered hook: " + ex.Message); }
@@ -482,18 +542,9 @@ internal sealed class MuxLink : IDisposable
     // dispose the replacement, which would knock a freshly reconnected tab straight back off.
     internal void DropLink(ClientWebSocket? expected = null)
     {
-        while (true)
-        {
-            var current = Volatile.Read(ref _ws);
-            if (expected is not null && !ReferenceEquals(current, expected)) return;
-            if (ReferenceEquals(Interlocked.CompareExchange(ref _ws, null, current), current))
-            {
-                _registered = false;
-                _watched = false;
-                try { current?.Dispose(); } catch { }
-                return;
-            }
-        }
+        ClientWebSocket? dropped;
+        lock (_gate) { dropped = DetachLocked(expected); }
+        try { dropped?.Dispose(); } catch { }
     }
 
     private async Task RecvLoop()
@@ -532,10 +583,16 @@ internal sealed class MuxLink : IDisposable
                 if (closed) { DropLink(ws); continue; }
 
                 if (r.MessageType != WebSocketMessageType.Text) continue;
-                // A frame from a socket the send loop already replaced must not touch the new link's
-                // watch gate or answer its acks.
-                if (!ReferenceEquals(ws, Volatile.Read(ref _ws))) continue;
-                HandleText(ms.ToArray());
+                // Bind the frame to the socket generation that received it: HandleText re-checks this
+                // generation under the state lock at every mutation, so a frame decoded on a replaced
+                // socket cannot touch the new link's watch gate, input queue, or acks.
+                int generation;
+                lock (_gate)
+                {
+                    if (!ReferenceEquals(_ws, ws)) continue;
+                    generation = _generation;
+                }
+                HandleText(ms.ToArray(), ws, generation);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
@@ -547,7 +604,7 @@ internal sealed class MuxLink : IDisposable
         }
     }
 
-    private void HandleText(byte[] payload)
+    internal void HandleText(byte[] payload, ClientWebSocket ws, int generation)
     {
         try
         {
@@ -567,7 +624,13 @@ internal sealed class MuxLink : IDisposable
                             var rid = root.TryGetProperty("rid", out var r) && r.ValueKind == JsonValueKind.String
                                 ? r.GetString()
                                 : null;
-                            _input.Enqueue(data, rid);
+                            // Check and enqueue in one critical section: stale-socket input must never
+                            // reach the child as if it arrived on the new link.
+                            lock (_gate)
+                            {
+                                if (!IsCurrentLocked(ws, generation)) return;
+                                _input.Enqueue(data, rid);
+                            }
                         }
                     }
                     break;
@@ -581,50 +644,72 @@ internal sealed class MuxLink : IDisposable
                     // tee never stopped watching - and answering that with another full ring snapshot
                     // would replace a ring that is already correct. So the ack says whether a snapshot was
                     // actually sent, and the relay decides from that instead of assuming one is coming.
-                    if (!_watched)
+                    bool fire;
+                    lock (_gate)
                     {
-                        _watched = true;
+                        if (!IsCurrentLocked(ws, generation)) return;
+                        fire = !_watched;
+                        if (fire) _watched = true;
+                    }
+                    if (fire)
+                    {
                         bool sent = false;
-                        try { WatchChanged?.Invoke(); sent = true; } catch (Exception ex) { _log("watch hook: " + ex.Message); }
-                        SendText("{\"t\":\"watchAck\",\"snapshot\":" + (sent ? "true" : "false") + "}");
+                        try { WatchChanged?.Invoke(); sent = true; } catch (Exception ex) { LogLine("watch hook: " + ex.Message); }
+                        SendText("{\"t\":\"watchAck\",\"snapshot\":" + (sent ? "true" : "false") + "}", generation);
                     }
                     else
                     {
-                        SendText("{\"t\":\"watchAck\",\"snapshot\":false}");
+                        SendText("{\"t\":\"watchAck\",\"snapshot\":false}", generation);
                     }
                     break;
                 case "unwatch":
                     // Last viewer left. Stop copying, and drop whatever is queued so a reattach starts
                     // clean rather than replaying a burst of stale screen.
-                    _watched = false;
-                    while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
+                    lock (_gate)
+                    {
+                        if (!IsCurrentLocked(ws, generation)) return;
+                        _watched = false;
+                        while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
+                    }
                     break;
                 case "redraw":
                     // muxd saw the screen and its ring disagree; the caller re-sends history.
-                    try { WatchChanged?.Invoke(); } catch (Exception ex) { _log("redraw hook: " + ex.Message); }
+                    lock (_gate) { if (!IsCurrentLocked(ws, generation)) return; }
+                    try { WatchChanged?.Invoke(); } catch (Exception ex) { LogLine("redraw hook: " + ex.Message); }
                     break;
                 case "resize":
                     // The device that owns the grid changed size (or reclaimed it). Only muxd issues
                     // this; the engine applies it and the ack echoes the epoch it satisfies.
-                    HandleResize(root);
+                    HandleResize(root, ws, generation);
                     break;
                 case "kill":
                     // Remote kill of a local tab is not wired in P2; the local terminal owns its lifetime.
-                    _log("mux link received kill; ignoring for a stream owner");
+                    lock (_gate) { if (!IsCurrentLocked(ws, generation)) return; }
+                    LogLine("mux link received kill; ignoring for a stream owner");
                     break;
             }
         }
         catch (Exception ex)
         {
-            _log("mux link bad frame: " + ex.Message);
+            LogLine("mux link bad frame: " + ex.Message);
         }
     }
 
     public void Dispose()
     {
         try { _input.Written -= OnRemoteInputWritten; } catch { }
+        ClientWebSocket? ws;
+        lock (_gate)
+        {
+            _closed = true;
+            ws = _ws;
+            Volatile.Write(ref _ws, null);
+            _registered = false;
+            _watched = false;
+            if (ws is not null) _generation++;
+        }
         try { _cts.Cancel(); } catch { }
-        try { _ws?.Dispose(); } catch { }
+        try { ws?.Dispose(); } catch { }
         // A local write must never be delayed by the link going away, so this does not wait on the tasks.
     }
 }
