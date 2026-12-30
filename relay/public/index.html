@@ -6300,8 +6300,9 @@ function connect(name, isRetry){
   // the previous session can no longer repaint or restore its viewport after this attachment begins.
   afterTerminalParserDrain(generation, ()=>{
     const hadResetPending = threadResetPending;
-    if (!isRetry || hadResetPending) term.reset();
+    if (!isRetry) term.reset();
     resetTerminalSurface();
+    if (isRetry && hadResetPending) term.reset();
     threadResetPending = false;
     mouseGuard.reset(prevName === name);   // same session keeps the modes its app already armed; a
                                            // different session starts clean (see reset() for why)
