@@ -412,6 +412,40 @@ test('transcript pages carry additive role/kind/ordinal/truncated metadata throu
   });
 });
 
+test('older-history pagination batches stay in a side slot and never overwrite the latest capture', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-pages';
+    const head = await enqueueFetch(h, sessionId);
+    assert.equal(head.status, 200);
+    const [headLease] = await leaseCommands(h);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'newest head message', ordinal: 9 }]),
+      truncated: true, before: 5, totalMessages: 10,
+    }, { [BRIDGE_HEADER]: headLease.bridgeToken })).status, 200);
+
+    const older = await enqueueFetch(h, sessionId, { before: 5, intentId: 'older-batch-1' });
+    assert.equal(older.status, 200);
+    const leases = await leaseCommands(h);
+    const olderLease = leases.find(c => c.id === older.body.id);
+    assert.equal(olderLease.before, 5);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'user', text: 'oldest side message', ordinal: 1 }]),
+      truncated: false, before: 0, totalMessages: 10,
+    }, { [BRIDGE_HEADER]: olderLease.bridgeToken })).status, 200);
+
+    const latest = await h.json('GET', `/api/transcripts/${sessionId}`);
+    assert.equal(latest.messages[0].text, 'newest head message', 'default GET still serves the latest head');
+    assert.equal(latest.before, 5);
+    assert.equal(latest.truncated, true);
+    assert.equal(latest.requestedBefore, 0);
+    const side = await h.json('GET', `/api/transcripts/${sessionId}?fetchId=${encodeURIComponent(older.body.id)}`);
+    assert.equal(side.messages[0].text, 'oldest side message');
+    assert.equal(side.before, 0);
+    assert.equal(side.truncated, false);
+    assert.equal(side.requestedBefore, 5);
+  });
+});
+
 test('an oversized page is rejected and leaves the stored capture intact', async () => {
   await withHarness(async h => {
     const sessionId = 's-huge';

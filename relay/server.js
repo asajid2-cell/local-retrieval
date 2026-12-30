@@ -3419,6 +3419,7 @@ let _transcripts = [];
     expiresAt: Number(record.expiresAt) || 0,
     truncated: record.truncated === true,
     before: Number.isFinite(Number(record.before)) ? Math.max(0, Math.trunc(Number(record.before))) : 0,
+    requestedBefore: Number.isFinite(Number(record.requestedBefore)) ? Math.max(0, Math.trunc(Number(record.requestedBefore))) : 0,
     totalMessages: Number.isFinite(Number(record.totalMessages)) ? Math.max(0, Math.trunc(Number(record.totalMessages))) : 0,
     pageList: (Array.isArray(record.pageList) ? record.pageList : [])
       .filter(page => page && typeof page === 'object' && Number.isInteger(Number(page.page)))
@@ -3522,9 +3523,9 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
   const authorizing = authorizingTranscriptFetch(sessionId, now);
   if (!authorizing) return res.status(409).json({ error: 'no live transcriptfetch request for this session' });
   const others = liveTranscripts(now).filter(record => record.sessionId !== sessionId);
-  const prior = liveTranscripts(now).find(record => record.sessionId === sessionId);
+  const prior = liveTranscripts(now).find(record => record.sessionId === sessionId && record.fetchId === authorizing.id);
   // A different authorizing fetch (or a re-page) means the old capture is stale — keep only the newest.
-  const reuse = prior && prior.fetchId === authorizing.id && prior.pages === Number(body.pages);
+  const reuse = prior && prior.pages === Number(body.pages);
   const stored = { page: Number(body.page), bytes: 0, messages: normalizeTranscriptMessages(body.messages) };
   stored.bytes = Buffer.byteLength(JSON.stringify(stored), 'utf8');
   const pageList = (reuse ? prior.pageList : []).filter(page => page.page !== stored.page).concat([stored])
@@ -3532,9 +3533,11 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
   const bytes = pageList.reduce((sum, page) => sum + (Number(page.bytes) || 0), 0);
   if (bytes > TRANSCRIPT_MAX_SESSION_BYTES)
     return res.status(413).json({ error: 'transcript exceeds the per-session byte budget' });
+  const requestedBefore = Number(authorizing.before) || 0;
   const record = {
     sessionId,
     fetchId: authorizing.id,
+    requestedBefore,
     pages: Number(body.pages),
     bytes,
     truncated: body.truncated === true,
@@ -3544,8 +3547,19 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
     expiresAt: now + TRANSCRIPT_TTL_MS,
     pageList,
   };
+  // Older-history batches live in a side slot so the latest head capture (requestedBefore===0) is never
+  // overwritten; a new head fetch discards all prior captures for the session.
+  let sessionRecords;
+  if (requestedBefore > 0) {
+    const head = liveTranscripts(now).find(entry =>
+      entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) === 0
+      && entry.fetchId !== record.fetchId);
+    sessionRecords = head ? [head, record] : [record];
+  } else {
+    sessionRecords = [record];
+  }
   const candidate = enforceTranscriptRetention(
-    [...others, record]
+    [...others, ...sessionRecords]
       .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
       .slice(0, TRANSCRIPT_MAX_SESSIONS),
     now,
@@ -3569,7 +3583,12 @@ app.get('/api/transcripts/:sessionId', (req, res) => {   // owner-gated by the g
   const sessionId = opaqueIdentity(req.params.sessionId);
   if (!sessionId) return res.status(400).json({ error: 'invalid session identity' });
   const now = Date.now();
-  const record = liveTranscripts(now).find(entry => entry.sessionId === sessionId);
+  const fetchKey = req.query.fetchId === undefined ? '' : opaqueIdentity(String(req.query.fetchId));
+  if (req.query.fetchId !== undefined && !fetchKey) return res.status(400).json({ error: 'invalid fetch identity' });
+  let record;
+  if (fetchKey) record = liveTranscripts(now).find(entry => entry.sessionId === sessionId && entry.fetchId === fetchKey);
+  else record = liveTranscripts(now).find(entry => entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) === 0)
+    || liveTranscripts(now).find(entry => entry.sessionId === sessionId);
   if (!record) return res.status(404).json({ error: 'no transcript pages for this session' });
   const available = record.pageList.map(page => page.page).sort((a, b) => a - b);
   const requested = req.query.page === undefined ? available[0] : Number(req.query.page);
@@ -3580,6 +3599,7 @@ app.get('/api/transcripts/:sessionId', (req, res) => {   // owner-gated by the g
     schemaVersion: TRANSCRIPT_SCHEMA_VERSION,
     sessionId,
     fetchId: record.fetchId,
+    requestedBefore: Number(record.requestedBefore) || 0,
     page: found.page,
     pages: record.pages,
     availablePages: available,

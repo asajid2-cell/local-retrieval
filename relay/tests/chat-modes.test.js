@@ -341,7 +341,7 @@ test('Transcript mode windows long history and Load earlier keeps the reader at 
 });
 
 test('older-history pagination loads the next batch and merges it into one clean transcript', async t => {
-  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+  await withPage(t, { width: 390, height: 844 }, async ({ host, page }) => {
     await page.evaluate(() => {
       window.__olderCalls = [];
       const newest = Array.from({ length: 5 }, (_, i) => ({
@@ -359,9 +359,9 @@ test('older-history pagination loads the next batch and merges it into one clean
         window.__olderCalls.push(opts);
         return {
           ok: true, verified: true,
-          pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-older', page: 1, pages: 1,
+          pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, page: 1, pages: 1,
             truncated: false, before: 0, totalMessages: 10, messages: older }],
-          sessionId: sid, fetchId: 'fetch-older', totalPages: 1, truncated: false, before: 0, totalMessages: 10,
+          sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, totalPages: 1, truncated: false, before: 0, totalMessages: 10,
         };
       };
     });
@@ -377,12 +377,17 @@ test('older-history pagination loads the next batch and merges it into one clean
     }));
     assert.equal(first.older, 'Load older history');
     assert.equal(first.bodies.length, 5);
+    await sendBottom(host, page, A, ['❯ live update', '⏺ something new after transcript load', '', '─'.repeat(60), '❯ ', '─'.repeat(60)]);
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(() => !!document.querySelector('#threads .th-updated')), true,
+      'new live output raises the Refresh pill');
     await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
     await page.waitForTimeout(700);
     const after = await page.evaluate(() => ({
       calls: window.__olderCalls,
       bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
       olderBtn: !!document.querySelector('#threads .tchip.older'),
+      pill: !!document.querySelector('#threads .th-updated'),
     }));
     assert.equal(after.calls.length, 1);
     assert.equal(after.calls[0].before, 5, 'the older fetch passes the cursor from the capture');
@@ -390,6 +395,58 @@ test('older-history pagination loads the next batch and merges it into one clean
     assert.match(after.bodies[0], /oldest turn 0/);
     assert.match(after.bodies[after.bodies.length - 1], /newest turn 9/);
     assert.equal(after.olderBtn, false, 'the control disappears once the oldest history is loaded');
+    assert.equal(after.pill, true, 'loading older history must not dismiss the pending live-update Refresh pill');
+  });
+});
+
+test('an incomplete older-history batch is rejected without advancing the cursor or merging pages', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => {
+      window.__olderCalls = 0;
+      const newest = Array.from({ length: 5 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', text: `newest turn ${i + 5}`, ordinal: i + 5, ts: 1000 + i,
+      }));
+      const older = Array.from({ length: 2 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', text: `partial older turn ${i}`, ordinal: i, ts: 100 + i,
+      }));
+      MuxReader.loadPages = async sid => ({
+        pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-newest', page: 1, pages: 1,
+          truncated: true, before: 5, totalMessages: 10, messages: newest }],
+        sessionId: sid, fetchId: 'fetch-newest', totalPages: 1, truncated: true, before: 5, totalMessages: 10,
+      });
+      MuxReader.refresh = async (sid) => {
+        window.__olderCalls++;
+        return {
+          ok: true, verified: true,
+          pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, page: 1, pages: 3,
+            truncated: false, before: 0, totalMessages: 10, messages: older }],
+          sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, totalPages: 3, truncated: false, before: 0, totalMessages: 10,
+        };
+      };
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(500);
+    await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
+    await page.waitForTimeout(700);
+    const state = await page.evaluate(() => ({
+      calls: window.__olderCalls,
+      bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+      note: (document.querySelector('#threads .th-statusnote') || {}).textContent || '',
+      btn: document.querySelector('#threads .tchip.older') ? {
+        text: document.querySelector('#threads .tchip.older').textContent,
+        disabled: document.querySelector('#threads .tchip.older').disabled,
+      } : null,
+      cursor: (typeof transcriptState !== 'undefined' && transcriptState['chat-alpha-1']) ? transcriptState['chat-alpha-1'].olderBefore : null,
+    }));
+    assert.equal(state.calls, 1);
+    assert.equal(state.bodies.length, 5, 'incomplete older batch is not merged');
+    assert.match(state.note, /incomplete/);
+    assert.ok(state.btn && state.btn.text === 'Load older history' && state.btn.disabled === false);
+    assert.equal(state.cursor, 5, 'cursor stays at the unmerged boundary');
   });
 });
 

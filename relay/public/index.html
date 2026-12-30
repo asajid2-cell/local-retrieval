@@ -651,9 +651,15 @@
     border:none; background:transparent; border-radius:0; color:var(--muted); font-size:13px;
   }
   #threads .th-statusnote {
+    display:flex; flex-wrap:wrap; align-items:center; gap:var(--sp2);
     margin:0 0 var(--sp3); padding:var(--sp2) var(--sp3); border:1px solid var(--line);
     border-radius:var(--r-m); background:var(--panel); color:var(--muted); font-size:12.5px;
   }
+  #threads .th-statusnote .tchip.older {
+    min-height:32px; padding:0 var(--sp3); border:1px solid var(--line); border-radius:999px;
+    background:var(--panel-2); color:var(--muted); font:600 12px/1 inherit; cursor:pointer;
+  }
+  #threads .th-statusnote .tchip.older:disabled { opacity:.5; }
   #threads .th-updated {
     position:sticky; bottom:8px; align-self:center; margin-top:var(--sp2); min-height:34px;
     padding:0 var(--sp3); border:1px solid var(--rose); border-radius:999px; background:var(--panel);
@@ -1791,9 +1797,12 @@ function tapThreadLeaf(leaf, idx, leaves){
   const now=(bar && bar.leaves) || [];
   // A label can repeat in the carousel. Keep the tapped item's ordinal occurrence among same-label items
   // in the bar that was drawn, instead of always clicking the first match.
-  const occurrence=(Array.isArray(leaves)?leaves.slice(0, idx):[]).filter(l=>l.label===leaf.label).length;
+  const drawn=Array.isArray(leaves)?leaves:[];
+  const occurrence=drawn.slice(0, idx).filter(l=>l.label===leaf.label).length;
   const same=now.filter(l=>l.label===leaf.label);
-  if(same.length>1){ flash('That leaf label is ambiguous on the live screen — open the terminal to pick it'); return; }
+  if(drawn.filter(l=>l.label===leaf.label).length>1 || same.length>1){
+    flash('That leaf label is ambiguous on the live screen — open the terminal to pick it'); return;
+  }
   if(occurrence>=same.length){ flash('That leaf is no longer on the live screen'); return; }
   const lf=same[0] || null;
   if(!lf){ flash('That leaf is no longer on the live screen'); return; }
@@ -1887,8 +1896,9 @@ async function loadTranscript(sessionId, opts){
   const force=!!(opts && opts.force);
   const existing=transcriptInFlight.get(sessionId);
   if(existing && (!force || existing.force)) return existing;
-  // A forced Refresh supersedes a passive cached/auto load in flight; bumping seq invalidates its
-  // late callbacks so the stale load can never overwrite the refreshed capture.
+  // A forced Refresh supersedes a passive/older load in flight; bumping seq invalidates its late
+  // callbacks so the stale load can never overwrite the refreshed capture, and releases olderLoading.
+  st.olderLoading=false;
   const seq=++st.seq;
   const still=()=> st.seq===seq;
   if(!window.MuxReader || typeof MuxReader.loadPages!=='function' || typeof MuxReader.refresh!=='function'){
@@ -1975,55 +1985,91 @@ function refreshTranscript(){
 }
 async function loadOlderTranscript(){
   const sessionId=transcriptSessionIdFor(current);
-  if(!sessionId) return;
+  if(!sessionId) return null;
   const st=transcriptEntry(sessionId);
-  if(!st || st.olderLoading || !(st.olderBefore>0)) return;
+  if(!st || st.olderLoading || !(st.olderBefore>0)) return null;
   if(!window.MuxReader || typeof MuxReader.refresh!=='function'){
-    st.olderError='Transcript reader is unavailable in this page build.'; scheduleTranscriptRender(); return;
+    st.olderError='Transcript reader is unavailable in this page build.'; scheduleTranscriptRender(); return null;
   }
+  const existing=transcriptInFlight.get(sessionId);
+  if(existing) return existing;
   const cursor=Number(st.olderBefore)||0;
-  st.olderLoading=true; st.olderError=''; scheduleTranscriptRender();
-  const seq=++st.seq; const still=()=>st.seq===seq;
-  const originName=current; const originSeq=sessionOutputCount(originName);
-  st.status='refreshing'; scheduleTranscriptRender();
-  try{
-    const result=await MuxReader.refresh(sessionId, {before:cursor, timeoutMs:60000, intervalMs:1200});
-    if(!still()) return;
-    if(result && result.ok && Array.isArray(result.pages) && result.pages.length){
-      const offset=st.pages.reduce((m,p)=>Math.max(m, Number(p && p.page)||1), 0);
-      const fetchId=st.fetchId || String(result.fetchId||'');
-      const older=result.pages.map(p=>Object.assign({}, p, {
-        page: offset + (Number(p && p.page)||1), pages: 0, fetchId,
-      }));
-      const oldWindowKey='tr#'+sessionId+'#'+(st.fetchId||'');
-      const oldViewLen=st.view.length;
-      const merged=st.pages.concat(older);
-      setTranscriptPages(st, merged, Object.assign({}, result, {
-        fetchId, totalPages:0, before:Number(result.before)||0,
-        truncated:!!(result.truncated || Number(result.before)>0),
-      }));
-      if(Object.prototype.hasOwnProperty.call(transcriptWindowStart,oldWindowKey)
-        && transcriptWindowStart[oldWindowKey]!=null && st.view.length>oldViewLen){
-        transcriptWindowStart[oldWindowKey]+=(st.view.length-oldViewLen);
+  let job=null;
+  job=(async()=>{
+    await Promise.resolve();
+    st.olderLoading=true; st.olderError=''; scheduleTranscriptRender();
+    const seq=++st.seq; const still=()=>st.seq===seq;
+    st.status='refreshing'; scheduleTranscriptRender();
+    try{
+      const result=await MuxReader.refresh(sessionId, {before:cursor, timeoutMs:60000, intervalMs:1200});
+      if(!still()) return {ok:false};
+      if(result && result.ok && Array.isArray(result.pages) && result.pages.length){
+        const headPage=result.pages.find(p=>p && p.page===1) || result.pages[0] || {};
+        const nextBefore=Number(result.before || headPage.before || 0)||0;
+        const nextTruncated=!!(result.truncated || headPage.truncated || nextBefore>0);
+        const nextIncomplete=!!(result.incomplete
+          || (Number(result.totalPages || headPage.pages || 0) > result.pages.length));
+        const returnedFetch=String(result.fetchId || headPage.fetchId || '');
+        const returnedRequested=Number(result.requestedBefore !== undefined ? result.requestedBefore : headPage.requestedBefore) || 0;
+        // Identity + completeness fencing before touching existing pages/cursor: a response for another
+        // cursor/batch, a missing fetch identity, an incomplete batch, or a cursor that does not move
+        // strictly older must be rejected without merging or normalizing IDs.
+        const returnedMsgs=[];
+        result.pages.forEach(p=>{ if(p && Array.isArray(p.messages)) p.messages.forEach(m=>returnedMsgs.push(m)); });
+        const currentOrds=st.view.map(m=>m && m.ordinal).filter(n=>Number.isFinite(n));
+        const retOrds=returnedMsgs.map(m=>m && m.ordinal).filter(n=>Number.isFinite(n));
+        let rejected='';
+        if(!returnedFetch) rejected='Older-history response has no fetch identity';
+        else if(returnedRequested!==cursor) rejected='Older-history response did not match the requested cursor';
+        else if(nextIncomplete) rejected='The older-history batch is incomplete — try Load older history again';
+        else if(!(nextBefore<cursor)) rejected='The older-history batch did not progress to an earlier cursor';
+        else if(currentOrds.length && retOrds.length
+          && Math.max.apply(null,retOrds)>=Math.min.apply(null,currentOrds))
+          rejected='The older-history batch overlaps newer messages — refusing to merge';
+        if(rejected){
+          st.status='ready'; st.olderError=rejected;
+          return {ok:false};
+        }
+        const offset=st.pages.reduce((m,p)=>Math.max(m, Number(p && p.page)||1), 0);
+        const fetchId=st.fetchId || returnedFetch;
+        const older=result.pages.map(p=>Object.assign({}, p, {
+          page: offset + (Number(p && p.page)||1), pages: 0, fetchId: fetchId || returnedFetch,
+        }));
+        const oldWindowKey='tr#'+sessionId+'#'+(st.fetchId||'');
+        const oldViewLen=st.view.length;
+        const merged=st.pages.concat(older);
+        setTranscriptPages(st, merged, Object.assign({}, result, {
+          fetchId, totalPages:0, before:nextBefore, truncated:nextTruncated, incomplete:false,
+        }));
+        if(Object.prototype.hasOwnProperty.call(transcriptWindowStart,oldWindowKey)
+          && transcriptWindowStart[oldWindowKey]!=null && st.view.length>oldViewLen){
+          transcriptWindowStart[oldWindowKey]+=(st.view.length-oldViewLen);
+        }
+        st.olderBefore=nextBefore;
+        st.truncated=nextTruncated;
+        // Older-history fetches never change the live tail, so leave st.liveSeq untouched.
+        st.status='ready'; st.updatedAt=Date.now();
+        return {ok:true};
       }
-      st.olderBefore=Number(result.before)||0;
-      st.truncated=!!result.truncated || st.olderBefore>0;
-      st.liveSeq=originSeq;
-      st.status='ready'; st.updatedAt=Date.now();
-    } else {
       st.status='ready';
       st.olderError=transcriptLoadErrorText(result) || ((result && result.error) || 'Could not fetch older history');
-    }
-  }catch(e){
-    if(still()){ st.status='ready'; st.olderError='Could not fetch older history: '+((e && e.message) || e); }
-  }finally{
-    if(still()){
-      st.olderLoading=false;
-      if(transcriptSessionIdFor(current)===sessionId){
-        threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender();
+      return {ok:false};
+    }catch(e){
+      if(still()){ st.status='ready'; st.olderError='Could not fetch older history: '+((e && e.message) || e); }
+      return {ok:false};
+    }finally{
+      if(still()){
+        st.olderLoading=false;
+        if(transcriptSessionIdFor(current)===sessionId){
+          threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender();
+        }
       }
+      if(job && transcriptInFlight.get(sessionId)===job) transcriptInFlight.delete(sessionId);
     }
-  }
+  })();
+  job.force=false; job.older=true;
+  transcriptInFlight.set(sessionId, job);
+  return job;
 }
 function updateComposerForMode(){
   const ta=$('#threadinput'); if(!ta) return;
@@ -2284,6 +2330,7 @@ function threadMsgSig(m){
 }
 const THREAD_OVERLAP = 20;
 let forceBottomRender=false;
+let forwardPagingRender=false;
 function liveWindowList(msgs, accKey){
   const len=msgs.length;
   let start=0, end=len;
@@ -2300,23 +2347,37 @@ function liveWindowList(msgs, accKey){
 // Element-anchored scroll: keep the first visible message at the same viewport offset across a patch or a
 // prepend; never write scrollTop while the reader is parked at the bottom of an append-only update. When
 // the anchored node leaves the bounded window (retention trim or paging), use the nearest surviving node.
-function captureAnchor(host, keepIds){
+function captureAnchor(host, keepIds, forward){
+  const box=host.getBoundingClientRect();
+  const top=box.top, bottom=box.bottom;
   const stick=host.scrollHeight-host.scrollTop-host.clientHeight<80;
-  if(stick) return { stick:true };
-  const top=host.getBoundingClientRect().top;
+  if(stick && !forward) return { stick:true };
   const nodes=[...host.querySelectorAll('[data-id]')];
-  let chosen=nodes.find(n=>n.getBoundingClientRect().bottom>top+1);
-  if(!chosen) return { stick:false, id:'', top:0 };
-  if(keepIds && !keepIds.has(String(chosen.dataset.id||''))){
-    let best=null, bestDist=Infinity;
-    for(const n of nodes){
-      if(!keepIds.has(String(n.dataset.id||''))) continue;
-      const dist=Math.abs(n.getBoundingClientRect().top-top);
-      if(dist<bestDist){ bestDist=dist; best=n; }
+  let chosen;
+  if(forward){
+    // Forward paging is clicked from the bottom of the window; anchor the last visible overlapping
+    // message so the reader sees the new tail below it instead of jumping to the bottom.
+    const visible=nodes.filter(n=>{ const r=n.getBoundingClientRect(); return r.bottom>top+1 && r.top<bottom-1; });
+    chosen=visible.length ? visible[visible.length-1] : nodes[nodes.length-1];
+    if(!chosen) return { stick:false, id:'', top:0 };
+    if(keepIds && !keepIds.has(String(chosen.dataset.id||''))){
+      const survivors=nodes.filter(n=>keepIds.has(String(n.dataset.id||'')));
+      chosen=survivors.length ? survivors[survivors.length-1] : null;
     }
-    if(!best) return { stick:false, id:'', top:0 };
-    chosen=best;
+  } else {
+    chosen=nodes.find(n=>n.getBoundingClientRect().bottom>top+1);
+    if(!chosen) return { stick:false, id:'', top:0 };
+    if(keepIds && !keepIds.has(String(chosen.dataset.id||''))){
+      let best=null, bestDist=Infinity;
+      for(const n of nodes){
+        if(!keepIds.has(String(n.dataset.id||''))) continue;
+        const dist=Math.abs(n.getBoundingClientRect().top-top);
+        if(dist<bestDist){ bestDist=dist; best=n; }
+      }
+      chosen=best;
+    }
   }
+  if(!chosen) return { stick:false, id:'', top:0 };
   return { stick:false, id:chosen.dataset.id||'', top:chosen.getBoundingClientRect().top-top };
 }
 function restoreAnchor(host, anchor){
@@ -2370,14 +2431,21 @@ function renderThreads(force){
   // WHICH LEAF IS THIS? A leaf switch inside one multiplex session is a different agent's conversation, so
   // the accumulation and the rendered list are keyed by session AND leaf. Without that, switching leaves
   // left the previous leaf's turns on screen and merged the two transcripts.
-  const activeLeaf=((screen.chrome&&screen.chrome.leafBar&&screen.chrome.leafBar.leaves)||[]).find(l=>l.active);
+  const leafList=(screen.chrome&&screen.chrome.leafBar&&screen.chrome.leafBar.leaves)||[];
+  const activeIdx=leafList.findIndex(l=>l.active);
+  const activeLeaf=activeIdx>=0?leafList[activeIdx]:null;
+  const activeBase=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : '';
+  const activeDups=activeLeaf ? leafList.filter(l=>l.label===activeLeaf.label) : [];
+  const activeOrd=activeLeaf ? leafList.slice(0,activeIdx).filter(l=>l.label===activeLeaf.label).length : 0;
   // A leaf change is real only when the active leaf is POSITIVELY identified (its box drawn inverse). A
   // frame with no inverse - the bar mid-repaint, or hidden under a picker - says nothing about which leaf
   // this is, so the current key stands. Keying such a frame '' wiped the list, jumped a scrolled reader to
   // the bottom, and pooled every unidentified frame into one transcript. The kept key is only ever this
   // session's own: a session switch starts again from ''.
   const sameSession=threadsRenderedFor===current+'#'+threadLeafKey;
-  const leafKey=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : (sameSession ? threadLeafKey : '');
+  const leafKey=activeLeaf
+    ? (activeDups.length>1 ? activeBase+'~'+activeDups.length+':'+activeOrd : activeBase)
+    : (sameSession ? threadLeafKey : '');
   const accKey=current+'#'+leafKey;
   if(threadLeafKey!==leafKey || threadsRenderedFor!==accKey){
     threadLeafKey=leafKey; threadsRenderedFor=accKey;
@@ -2438,7 +2506,7 @@ function renderThreads(force){
     const pi=msgs.findIndex(m=>String(m.id)===String(threadWindowFirst[accKey]));
     if(pi<0 || Math.min(msgs.length,pi+THREAD_WINDOW)>=msgs.length) delete threadWindowFirst[accKey];
   }
-  if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey] && !liveAtBottom){
+  if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey] && !liveAtBottom && !forwardPagingRender){
     const prior=threadNodes[accKey]||[];
     const firstId=prior.length && prior[0] && prior[0].dataset ? prior[0].dataset.id : '';
     if(firstId && msgs.some(m=>String(m.id)===firstId)) threadWindowFirst[accKey]=firstId;
@@ -2449,7 +2517,7 @@ function renderThreads(force){
   if(!force && sig===threadsLastSig) return;      // nothing changed: do not rebuild the list under a finger
   threadsLastSig=sig;
   const keepIds=new Set(list.map(m=>String(m.id||'')));
-  const anchor=captureAnchor(host, keepIds);
+  const anchor=captureAnchor(host, keepIds, forwardPagingRender);
   // THE LIST IS PATCHED, NOT REBUILT. The keep-prefix compares the message signature too, so a reply whose
   // text grew in place (same id) IS redrawn; and an open thought block keeps its open state across the
   // replacement. Only the changed tail is rebuilt.
@@ -2499,8 +2567,9 @@ function renderThreads(force){
     const maxStart=Math.max(0,msgs.length-THREAD_WINDOW);
     const nextStart=Math.min(win.start+(THREAD_WINDOW-THREAD_OVERLAP),maxStart);
     addBottomWindowButton(host,'th-later','Load newer ('+more+' more)',()=>{
-      if(nextStart>=maxStart){ delete threadWindowFirst[accKey]; forceBottomRender=true; }
+      if(nextStart>=maxStart) delete threadWindowFirst[accKey];
       else threadWindowFirst[accKey]=String(msgs[nextStart].id);
+      forwardPagingRender=true;
       renderThreads(true);
     });
     addBottomWindowButton(host,'th-latest','Jump to latest ('+more+' newer)',()=>{
@@ -2510,6 +2579,7 @@ function renderThreads(force){
   }
   restoreAnchor(host, anchor);
   if(forceBottomRender){ host.scrollTop=host.scrollHeight; forceBottomRender=false; }
+  forwardPagingRender=false;
 }
 
 // ---- Transcript mode render (HAR-56) -------------------------------------------------------------
@@ -2596,7 +2666,7 @@ function renderTranscriptThreads(force){
     if(ds.length) oldOpen[String(n.dataset.id||'')]=ds.map(d=>d.open);
   });
   const keepIds=new Set(list.map(m=>String(m.id||'')));
-  const anchor=(sameView && host.querySelector('[data-id]')) ? captureAnchor(host, keepIds) : null;
+  const anchor=(sameView && host.querySelector('[data-id]')) ? captureAnchor(host, keepIds, forwardPagingRender) : null;
   host.innerHTML='';
   transcriptNodesKey=windowKey;
   const restoreOpen=(node)=>{
@@ -2674,6 +2744,7 @@ function renderTranscriptThreads(force){
     const nextStart=Math.min(start+(THREAD_WINDOW-THREAD_OVERLAP),maxStart);
     addBottomWindowButton(host,'th-later','Load newer ('+more+' more)',()=>{
       transcriptWindowStart[windowKey]=nextStart;
+      forwardPagingRender=true;
       renderTranscriptThreads(true);
     });
     addBottomWindowButton(host,'th-latest','Jump to latest ('+more+' newer)',()=>{
@@ -2688,6 +2759,7 @@ function renderTranscriptThreads(force){
   }
   if(anchor) restoreAnchor(host, anchor); else host.scrollTop=host.scrollHeight;
   if(forceBottomRender){ host.scrollTop=host.scrollHeight; forceBottomRender=false; }
+  forwardPagingRender=false;
 }
 function threadSafeToRender(){
   try{ return chatSurfaceActive(); }catch(e){ return false; }

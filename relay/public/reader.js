@@ -192,8 +192,10 @@
   }
   READER.readHealth = readHealth;
 
-  async function loadPages(sessionId, onPage) {
-    const url = apiBase() + '/api/transcripts/' + encodeURIComponent(sessionId);
+  async function loadPages(sessionId, onPage, options) {
+    const fetchId = options && options.fetchId ? String(options.fetchId) : '';
+    const url = apiBase() + '/api/transcripts/' + encodeURIComponent(sessionId)
+      + (fetchId ? '?fetchId=' + encodeURIComponent(fetchId) : '');
     const first = await theFetch()(url, { headers: JSON_HEADERS });
     if (first && first.status === 404) return { pages: [], expired: true };
     if (!first || !first.ok) throw new Error('transcript HTTP ' + (first && first.status));
@@ -204,7 +206,7 @@
     const headGen = String(head.fetchId || '');
     let arrived = 1;
     for (const page of rest) {
-      const response = await theFetch()(url + '?page=' + encodeURIComponent(page), { headers: JSON_HEADERS });
+      const response = await theFetch()(url + (fetchId ? '&' : '?') + 'page=' + encodeURIComponent(page), { headers: JSON_HEADERS });
       if (!response || !response.ok) throw new Error('transcript page ' + page + ' HTTP ' + (response && response.status));
       const loaded = await response.json();
       // A newer fetch can replace the capture mid-load; never mix generations into a silent partial.
@@ -219,6 +221,7 @@
       fetchId: head.fetchId || '', truncated: !!head.truncated,
       incomplete: Number(head.pages || 0) > pages.length,
       before: Number(head.before) || 0,
+      requestedBefore: Number(head.requestedBefore) || 0,
       totalMessages: Number.isFinite(Number(head.totalMessages)) ? Number(head.totalMessages) : 0,
     };
   }
@@ -311,7 +314,7 @@
     if (!settled) return { ok: false, requested: true, pending: true, id: queued && queued.id };
     if (settled.status !== 'done') return { ok: false, requested: true, failed: true, detail: String(settled.detail || '') };
 
-    const loaded = await loadPages(sessionId);
+    const loaded = await loadPages(sessionId, undefined, { fetchId: queued && queued.id });
     return { ok: true, verified: true, detail: String(settled.detail || ''), ...loaded };
   }
   READER.refresh = refresh;
