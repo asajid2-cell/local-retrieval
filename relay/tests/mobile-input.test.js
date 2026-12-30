@@ -493,6 +493,13 @@ test('the keyboard inset is the visual viewport height loss, never the pan offse
   assert.match(upd, /kb-open/, `${impact}: the inset must drive the kb-open class`);
   assert.match(upd, /return inset/, `${impact}: updateKeyboardInset must hand the inset to applyViewport (one formula)`);
   assert.doesNotMatch(upd, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  assert.match(upd, /height\s*>\s*0/, `${impact}: a 0-height geometry sample must not read as a keyboard dismissal`);
+  assert.match(upd, /refillReanchor\s*\(/, `${impact}: a valid dismissal refills the re-anchor budget`);
+  const refill = stripJsComments(functionSection('refillReanchor', impact));
+  assert.match(refill, /clearTimeout/, `${impact}: a dismissal drops a pending retry timer`);
+  assert.match(refill, /cancelAnimationFrame/, `${impact}: a dismissal drops a pending check frame`);
+  assert.ok(source.indexOf('const REANCHOR_MAX') < source.indexOf('function updateKeyboardInset'),
+    `${impact}: the re-anchor state must be declared before updateKeyboardInset can touch it`);
   const apply = stripJsComments(functionSection('applyViewport', impact));
   assert.match(apply, /updateKeyboardInset\s*\(/, `${impact}: applyViewport must take its inset from updateKeyboardInset`);
   assert.doesNotMatch(apply, /offsetTop/, `${impact}: applyViewport must not compute a pan-aware inset of its own`);

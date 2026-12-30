@@ -4927,18 +4927,30 @@ function doFit(){ scheduleViewportFit(0); }
 // flapped as the pan animated). The keyboard is the height the visual viewport loses; that is true no
 // matter where Safari put the visible window. vv.height is LAYOUT CSS px only at scale 1: a pinch divides
 // it, so undo the scale (a zoomed page must not read as a giant keyboard and a half-height shell).
+const REANCHOR_MAX = 4;
+let _reanchorRaf = 0, _reanchorTimer = 0, _reanchorTries = 0;
+// A valid dismissal (inset back under the threshold on a real geometry sample) ends the presentation:
+// the re-anchor budget refills and any pending retry is dropped. The next presentation starts clean.
+function refillReanchor(){
+  _reanchorTries = 0;
+  if(_reanchorRaf){ try{ cancelAnimationFrame(_reanchorRaf); }catch(e){} _reanchorRaf = 0; }
+  if(_reanchorTimer){ try{ clearTimeout(_reanchorTimer); }catch(e){} _reanchorTimer = 0; }
+}
 function keyboardInset(vv){
   if(!vv || !(vv.height>0)) return 0;
   const vs=vv.scale>0 ? vv.scale : 1;
   return Math.max(0, Math.round((window.innerHeight||0) - vv.height*vs));
 }
 function updateKeyboardInset(){
-  const vv=window.visualViewport; if(!vv) return 0;
+  const vv=window.visualViewport;
+  // A 0/absent geometry sample (backgrounding, rotation, a WebView handover) is not information: keep the
+  // last valid keyboard state and the re-anchor budget instead of reading it as "keyboard dismissed".
+  if(!vv || !(vv.height>0)) return 0;
   const inset=keyboardInset(vv);
   const open=inset>140;
   const root=document.documentElement;
   if(root.classList.contains('kb-open')!==open) root.classList.toggle('kb-open', open);
-  if(!open) _reanchorTries=0;   // a new keyboard presentation gets a fresh re-anchor budget
+  if(!open) refillReanchor();   // a valid dismissal starts a fresh per-presentation re-anchor budget
   return inset;
 }
 
@@ -4952,8 +4964,6 @@ function updateKeyboardInset(){
 // left alone. SCOPED: only the mobile Type sheet with the prompt bar focused and the keyboard up, never
 // another sheet section, never desktop. COALESCED: one pending check at a time. BOUNDED: REANCHOR_MAX
 // attempts per keyboard presentation - a reset Safari ignores is not retried forever.
-const REANCHOR_MAX = 4;
-let _reanchorRaf = 0, _reanchorTimer = 0, _reanchorTries = 0;
 function reanchorWanted(){
   const vv=window.visualViewport;
   if(!vv || !isMobile()) return false;
@@ -4971,8 +4981,8 @@ function reanchorVisualViewport(){
     if(_reanchorTries>=REANCHOR_MAX || !reanchorWanted()) return;
     _reanchorTries++;
     try{ window.scrollTo(0,0); }catch(e){}
-    // Safari can re-apply the pan a moment later (the keyboard animation, or the next keystroke), so
-    // look once more after it settles; the per-presentation budget above keeps this bounded.
+    // Safari can re-apply the pan a moment later while the keyboard is still settling, so look once
+    // more after that; the per-presentation budget above keeps this bounded.
     if(_reanchorTries<REANCHOR_MAX) _reanchorTimer = setTimeout(()=>{ _reanchorTimer=0; reanchorVisualViewport(); }, 180);
   });
 }
@@ -5010,10 +5020,10 @@ if (window.visualViewport){
   // re-measures the grid, so every scroll became a PTY resize. The keyboard changes the viewport
   // HEIGHT, and 'resize' is what reports that.
 }
-// Safari's pan can land AFTER the last 'resize' (the keyboard finishes settling, or a later keystroke
-// re-pans the field into view). Check once more shortly after the prompt bar takes focus - and after the
-// keyboard settles while Type is the active section - so a delayed pan is re-anchored too. The same
-// reanchorWanted() gates apply, so a desktop focus or another section costs one no-op check.
+// Safari's pan can land AFTER the last 'resize' (the keyboard finishes settling, or switching back to Type
+// re-focuses the prompt bar). Check once more 320ms after the prompt bar takes focus, so a delayed pan is
+// re-anchored too. The same reanchorWanted() gates apply, so a desktop focus or another section costs one
+// no-op check.
 $('#sheettext') && $('#sheettext').addEventListener('focus', ()=>{ setTimeout(reanchorVisualViewport, 320); });
 new ResizeObserver(()=>scheduleViewportFit(0)).observe($('#term'));
 window.addEventListener('orientationchange', ()=>setTimeout(applyViewport,250));
