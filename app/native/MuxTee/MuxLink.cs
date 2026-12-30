@@ -34,13 +34,26 @@ internal sealed class MuxLink : IDisposable
 
     // Bounds one connect handshake. A muxd that accepts the TCP socket but never finishes the websocket
     // handshake must not wedge the send loop - the tab still has to re-register within a bounded time.
-    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+    // Instance-level so a unit test can shorten it without mutating shared static state.
+    internal TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     // The send loop waits for a frame, but never longer than this. An UNWATCHED tab produces no frames
     // at all (Enqueue skips the copy), so a bare wait would sleep straight through a muxd restart and the
     // tab would never notice the socket had died. The timeout just re-runs the loop, which re-checks the
     // socket state - that is how a dead socket is detected with no outbound frame to fail on.
     private static readonly TimeSpan ReconnectPoll = TimeSpan.FromSeconds(1);
+
+    // A connected peer that stops reading (a frozen muxd event loop) must not strand SendLoop inside one
+    // SendAsync forever: every frame gets a finite deadline and a timeout drops the link for a retry.
+    internal TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    // Websocket-level keepalive. Without a bounded pong wait a frozen peer leaves the socket half-open
+    // and the tee only notices when it next writes; matching muxd's ping timeout aborts it in the stack.
+    internal TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(10);
+    internal TimeSpan KeepAliveTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    // Consecutive send-loop failure count for the capped reconnect backoff (SendLoop is its only writer).
+    private int _connectFailures;
 
     private readonly string _name;
     private readonly string _ownerKey;
@@ -69,6 +82,10 @@ internal sealed class MuxLink : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private ClientWebSocket? _ws;
     private Task? _send, _recv;
+
+    // Test seams: the current socket and a fence-aware drop, internal so tests can prove a stale
+    // failure on an old socket cannot tear down the replacement.
+    internal ClientWebSocket? CurrentSocket => Volatile.Read(ref _ws);
     private volatile bool _registered;
     // spec section 6.5: muxd tells us when a relay viewer is actually watching this tab. Until then -
     // and again once the last viewer leaves - we skip the frame copy entirely, because bytes nobody is
@@ -308,58 +325,105 @@ internal sealed class MuxLink : IDisposable
         try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
+    // A failing log sink must never take a link loop down with it.
+    private void LogLine(string message)
+    {
+        try { _log(message); } catch { }
+    }
+
+    private static string Seconds(TimeSpan t) => t.TotalSeconds.ToString("0.###") + "s";
+
+    // Capped exponential backoff for consecutive send-loop failures. Reset once a connect registers, so
+    // a long healthy session reconnects promptly after the next drop.
+    private TimeSpan NextBackoff()
+    {
+        int n = Math.Min(_connectFailures, 5);
+        _connectFailures++;
+        return TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << n)));
+    }
+
+    // Every frame send is deadline-bounded: a connected peer that stops reading must cost one socket,
+    // not the only reconnecter.
+    private async Task SendWithTimeout(ClientWebSocket ws, ReadOnlyMemory<byte> payload,
+        WebSocketMessageType type, CancellationToken ct)
+    {
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        attempt.CancelAfter(SendTimeout);
+        try
+        {
+            await ws.SendAsync(payload, type, true, attempt.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
+        {
+            throw new TimeoutException("send timed out after " + Seconds(SendTimeout));
+        }
+    }
+
     private async Task SendLoop()
     {
-        while (!_cts.IsCancellationRequested)
+        // Capture once: Dispose cancels _cts, and the token outlives any disposal of the source.
+        var ct = _cts.Token;
+        while (!ct.IsCancellationRequested)
         {
+            ClientWebSocket? ws = null;
             try
             {
-                var ws = _ws;
+                ws = Volatile.Read(ref _ws);
                 if (ws is null || ws.State != WebSocketState.Open)
                 {
-                    await Connect();
-                    ws = _ws;
+                    await Connect(ct);
+                    ws = Volatile.Read(ref _ws);
                 }
 
                 // Wait for a frame, but never indefinitely (see ReconnectPoll). Timing out is not an
                 // error: it is the tick that lets an idle tab notice its socket is gone.
-                await _outWake.WaitAsync(ReconnectPoll, _cts.Token);
-                // Send on the socket captured for THIS iteration, never on _ws: the receive half can drop
-                // the link and null _ws mid-send, and dereferencing it here would be a needless NRE.
-                while (ws is not null && _outText.TryDequeue(out var text))
-                    await ws.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, _cts.Token);
-                while (ws is not null && _out.TryDequeue(out var frame))
+                await _outWake.WaitAsync(ReconnectPoll, ct);
+
+                // Re-check BEFORE dequeuing: the receive half may have dropped or replaced this socket
+                // while we waited, and a frame must not be popped into a corpse or sent on an old link.
+                if (ws is null || ws.State != WebSocketState.Open ||
+                    !ReferenceEquals(ws, Volatile.Read(ref _ws)))
+                    continue;
+
+                while (_outText.TryDequeue(out var text))
+                    await SendWithTimeout(ws, Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, ct);
+                while (_out.TryDequeue(out var frame))
                 {
                     Interlocked.Add(ref _outBytes, -frame.Length);
-                    await ws.SendAsync(frame, WebSocketMessageType.Binary, true, _cts.Token);
+                    await SendWithTimeout(ws, frame, WebSocketMessageType.Binary, ct);
                 }
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                _log("mux link send loop: " + ex.Message);
-                DropLink();
-                try { await Task.Delay(1000, _cts.Token); } catch { break; }
+                // Anything else - a handshake deadline timeout, a send timeout, a socket abort - is a
+                // lost link to retry, NOT a shutdown. Catching every OperationCanceledException here
+                // is what silently killed the reconnecter during the 2026-12-30 muxd freeze.
+                LogLine("mux link send loop: " + ex.Message);
+                DropLink(ws);
+                try { await Task.Delay(NextBackoff(), ct); } catch (OperationCanceledException) { break; }
             }
         }
     }
 
-    private async Task Connect()
+    private async Task Connect(CancellationToken ct)
     {
         // A socket that is present but not Open is a corpse: only DropLink disposes the live one, so a
         // socket left half-open (say the receive half saw a Close first) would otherwise linger. Clear it
         // before dialing its replacement.
-        var previous = _ws;
+        var previous = Volatile.Read(ref _ws);
         if (previous is not null)
         {
-            _ws = null;
+            Interlocked.CompareExchange(ref _ws, null, previous);
             try { previous.Dispose(); } catch { }
         }
 
         var ws = new ClientWebSocket();
+        ws.Options.KeepAliveInterval = KeepAliveInterval;
+        ws.Options.KeepAliveTimeout = KeepAliveTimeout;
         // Bound the handshake only. Reusing this token for the established socket's I/O is the trap that
         // makes a live tab go deaf: the deadline fires mid-session and every receive throws.
-        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
         attempt.CancelAfter(ConnectTimeout);
         try
         {
@@ -380,6 +444,13 @@ internal sealed class MuxLink : IDisposable
             var bytes = JsonSerializer.SerializeToUtf8Bytes(HelloPayload());
             await ws.SendAsync(bytes, WebSocketMessageType.Text, true, attempt.Token);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
+        {
+            // The handshake deadline, not a dispose: report it as a timeout so the retry log says what
+            // happened instead of looking like shutdown noise.
+            try { ws.Dispose(); } catch { }
+            throw new TimeoutException("connect timed out after " + Seconds(ConnectTimeout));
+        }
         catch
         {
             // The handshake or the hello never completed, so this socket is not the link: dispose it and
@@ -388,32 +459,53 @@ internal sealed class MuxLink : IDisposable
             throw;
         }
 
-        _ws = ws;
+        // Dispose may have run while the hello was in flight: never publish a socket nobody will close.
+        if (ct.IsCancellationRequested)
+        {
+            try { ws.Dispose(); } catch { }
+            throw new OperationCanceledException(ct);
+        }
+
+        // Publish registration BEFORE the socket: the receive half polls _ws, so it must never observe a
+        // socket whose registration flag has not been set yet (otherwise it could tear the fresh socket
+        // down and Connect would then mark a dead link registered).
         _registered = true;
-        _log("mux link registered stream owner " + _name + " at " + _uri);
-        try { RegisteredChanged?.Invoke(); } catch (Exception ex) { _log("registered hook: " + ex.Message); }
+        Volatile.Write(ref _ws, ws);
+        _connectFailures = 0;
+        LogLine("mux link registered stream owner " + _name + " at " + _uri);
+        try { RegisteredChanged?.Invoke(); } catch (Exception ex) { LogLine("registered hook: " + ex.Message); }
     }
 
     // The one place a lost socket is recorded. Both loops call it, so whichever half sees the failure
-    // first leaves the same clean state for the other to reconnect from.
-    private void DropLink()
+    // first leaves the same clean state for the other to reconnect from. `expected` fences socket
+    // generations: a late failure from a socket the send loop already replaced must not clear or
+    // dispose the replacement, which would knock a freshly reconnected tab straight back off.
+    internal void DropLink(ClientWebSocket? expected = null)
     {
-        _registered = false;
-        _watched = false;
-        var ws = _ws;
-        _ws = null;
-        try { ws?.Dispose(); } catch { }
+        while (true)
+        {
+            var current = Volatile.Read(ref _ws);
+            if (expected is not null && !ReferenceEquals(current, expected)) return;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _ws, null, current), current))
+            {
+                _registered = false;
+                _watched = false;
+                try { current?.Dispose(); } catch { }
+                return;
+            }
+        }
     }
 
     private async Task RecvLoop()
     {
+        var ct = _cts.Token;
         var buffer = new byte[8192];
-        while (!_cts.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)
         {
-            var ws = _ws;
+            var ws = Volatile.Read(ref _ws);
             if (ws is null || ws.State != WebSocketState.Open)
             {
-                try { await Task.Delay(200, _cts.Token); } catch { break; }
+                try { await Task.Delay(200, ct); } catch (OperationCanceledException) { break; }
                 continue;
             }
             try
@@ -423,25 +515,34 @@ internal sealed class MuxLink : IDisposable
                 var closed = false;
                 do
                 {
-                    r = await ws.ReceiveAsync(buffer, _cts.Token);
-                    if (r.MessageType == WebSocketMessageType.Close) { closed = true; break; }
+                    r = await ws.ReceiveAsync(buffer, ct);
+                    if (r.MessageType == WebSocketMessageType.Close)
+                    {
+                        closed = true;
+                        LogLine("mux link recv loop: peer closed " + ws.CloseStatus + " " +
+                                ws.CloseStatusDescription);
+                        break;
+                    }
                     ms.Write(buffer, 0, r.Count);
                 } while (!r.EndOfMessage);
 
-                // A Close frame ends THIS socket, not the loop. Null the link and go round, so the send
-                // half dials a fresh one. `return` here is what used to leave a tab permanently deaf
+                // A Close frame ends THIS socket, not the loop. Drop only this socket and go round, so the
+                // send half dials a fresh one. `return` here is what used to leave a tab permanently deaf
                 // after muxd restarted.
-                if (closed) { DropLink(); continue; }
+                if (closed) { DropLink(ws); continue; }
 
                 if (r.MessageType != WebSocketMessageType.Text) continue;
+                // A frame from a socket the send loop already replaced must not touch the new link's
+                // watch gate or answer its acks.
+                if (!ReferenceEquals(ws, Volatile.Read(ref _ws))) continue;
                 HandleText(ms.ToArray());
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                _log("mux link recv loop: " + ex.Message);
-                DropLink();
-                try { await Task.Delay(500, _cts.Token); } catch { break; }
+                LogLine("mux link recv loop: " + ex.Message);
+                DropLink(ws);
+                try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
             }
         }
     }
