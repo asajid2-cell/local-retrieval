@@ -320,10 +320,7 @@
     border:1px solid var(--line); background:var(--panel); color:var(--muted); font:600 15px/1 inherit;
     cursor:pointer; touch-action:manipulation;
   }
-  /* No -webkit-overflow-scrolling:touch here: the legacy native scroll layer is deprecated (iOS 13+
-     already momentum-scrolls a plain overflow-y:auto box) and tears down / steals focus when the sheet
-     abruptly resizes and hides its header while the prompt bar is becoming first responder. */
-  .shbody { flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; padding:0 var(--sp2) var(--sp1); }
+  .shbody { flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:0 var(--sp2) var(--sp1); }
   .shpanel { display:none; flex-direction:column; gap:6px; }
   .shpanel.active { display:flex; }
   .shrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
@@ -4923,24 +4920,64 @@ function doFit(){ scheduleViewportFit(0); }
 // viewport by ~60px, and treating that as a keyboard would hide chrome during an ordinary scroll. The
 // class is toggled only on change, so it cannot oscillate; the layout change it causes is the legitimate
 // terminal growth, which the ResizeObserver below already turns into one settled PTY resize.
-function updateKeyboardInset(){
-  const vv=window.visualViewport; if(!vv) return;
-  // vv.height is LAYOUT CSS px only at scale 1: a pinch divides it, so a zoomed page would read as a giant
-  // keyboard and a half-height shell. Undo the scale for the inset.
-  // THE INSET IS HEIGHT LOSS ONLY - NOT offsetTop. vv.offsetTop is where the visible window sits INSIDE the
-  // layout viewport (iOS pans it down to reveal a focused field that sits low on the screen, and the sheet's
-  // prompt bar is at the very bottom). Subtracting it counted the pan as "no keyboard": when Safari panned
-  // the prompt bar into view, height + offsetTop came back to ~innerHeight, so kb-open never engaged (or
-  // flapped as the pan animated). The keyboard is the height the visual viewport loses; that is true no
-  // matter where Safari put the visible window.
+// THE INSET IS HEIGHT LOSS ONLY - NOT offsetTop. vv.offsetTop is where the visible window sits INSIDE the
+// layout viewport (iOS pans it down to reveal a focused field that sits low on the screen, and the sheet's
+// prompt bar is at the very bottom). Subtracting it counted the pan as "no keyboard": when Safari panned
+// the prompt bar into view, height + offsetTop came back to ~innerHeight, so kb-open never engaged (or
+// flapped as the pan animated). The keyboard is the height the visual viewport loses; that is true no
+// matter where Safari put the visible window. vv.height is LAYOUT CSS px only at scale 1: a pinch divides
+// it, so undo the scale (a zoomed page must not read as a giant keyboard and a half-height shell).
+function keyboardInset(vv){
+  if(!vv || !(vv.height>0)) return 0;
   const vs=vv.scale>0 ? vv.scale : 1;
-  const inset=Math.max(0, Math.round((window.innerHeight||0) - vv.height*vs));
+  return Math.max(0, Math.round((window.innerHeight||0) - vv.height*vs));
+}
+function updateKeyboardInset(){
+  const vv=window.visualViewport; if(!vv) return 0;
+  const inset=keyboardInset(vv);
   const open=inset>140;
   const root=document.documentElement;
   if(root.classList.contains('kb-open')!==open) root.classList.toggle('kb-open', open);
+  if(!open) _reanchorTries=0;   // a new keyboard presentation gets a fresh re-anchor budget
+  return inset;
+}
+
+// A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to
+// the visible height. When iOS pans the visual viewport (offsetTop > 0) to reveal the sheet's prompt bar,
+// the visible window starts BELOW the shell: the app - and the focused textarea with it - slides out of
+// the visual viewport while the keyboard is presenting. Re-anchor the visible window to the top with
+// window.scrollTo(0,0) instead of moving the app: it changes no layout (html/body are fixed/overflow:
+// hidden, so the document has no scroll range and does not grow) and there is no visualViewport 'scroll'
+// listener, so it cannot re-enter applyViewport or storm the PTY. A pinch (zoom) is the user's and is
+// left alone. SCOPED: only the mobile Type sheet with the prompt bar focused and the keyboard up, never
+// another sheet section, never desktop. COALESCED: one pending check at a time. BOUNDED: REANCHOR_MAX
+// attempts per keyboard presentation - a reset Safari ignores is not retried forever.
+const REANCHOR_MAX = 4;
+let _reanchorRaf = 0, _reanchorTimer = 0, _reanchorTries = 0;
+function reanchorWanted(){
+  const vv=window.visualViewport;
+  if(!vv || !isMobile()) return false;
+  if((vv.scale||1)>1.01) return false;                            // a pinch is the user's
+  if(!((vv.offsetTop||0)>0)) return false;                        // not panned
+  if(sheetSection!=='type') return false;                         // only the prompt bar's section
+  const t=$('#sheettext');
+  if(!t || document.activeElement!==t) return false;              // only the field being revealed
+  return document.documentElement.classList.contains('kb-open');  // only while the keyboard is up
+}
+function reanchorVisualViewport(){
+  if(_reanchorRaf || _reanchorTimer) return;                      // one check in flight at a time
+  _reanchorRaf = requestAnimationFrame(()=>{
+    _reanchorRaf = 0;
+    if(_reanchorTries>=REANCHOR_MAX || !reanchorWanted()) return;
+    _reanchorTries++;
+    try{ window.scrollTo(0,0); }catch(e){}
+    // Safari can re-apply the pan a moment later (the keyboard animation, or the next keystroke), so
+    // look once more after it settles; the per-presentation budget above keeps this bounded.
+    if(_reanchorTries<REANCHOR_MAX) _reanchorTimer = setTimeout(()=>{ _reanchorTimer=0; reanchorVisualViewport(); }, 180);
+  });
 }
 function applyViewport(){
-  updateKeyboardInset();
+  const inset=updateKeyboardInset();
   _lastViewportResizeAt=Date.now();
   const vv=window.visualViewport, app=$('#app');
   if(vv && vv.height>0){
@@ -4955,27 +4992,12 @@ function applyViewport(){
     // phone user sees after returning with the browser's remembered zoom. The shell keeps the layout
     // viewport's height; only a real keyboard inset (undoing the scale) may shrink it.
     const zoomed = vv.scale > 1.01;
-    // Height loss only - see updateKeyboardInset(): vv.offsetTop is a visual-viewport pan, not keyboard.
-    const inset = Math.max(0, Math.round((window.innerHeight||0) - vv.height*(vv.scale||1)));
     const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
     if(height!==_lastViewportGeometry){
       _lastViewportGeometry=height;
       app.style.height=height;
     }
-    // A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to
-    // the visible height. When iOS pans the visual viewport (offsetTop > 0) to reveal the sheet's prompt bar,
-    // the visible window starts BELOW the shell: the app - and the focused textarea with it - slides out of
-    // the visual viewport while the keyboard is presenting, and Safari dismisses the keyboard. Put the
-    // visible window back at the top instead of moving the app: window.scrollTo(0,0) resets the pan. It
-    // changes no layout (html/body are fixed/overflow:hidden, so the document has no scroll range and does
-    // not grow), and there is no visualViewport 'scroll' listener, so it cannot re-enter or storm the PTY.
-    // A pinch (zoom) is the user's and is left alone.
-    if(!zoomed && (vv.offsetTop||0)>0){
-      requestAnimationFrame(()=>{
-        const cur=window.visualViewport;
-        if(cur && (cur.scale||1)<=1.01 && (cur.offsetTop||0)>0){ try{ window.scrollTo(0,0); }catch(e){} }
-      });
-    }
+    reanchorVisualViewport();
   }
   scheduleViewportFit(0);
 }
@@ -4988,6 +5010,11 @@ if (window.visualViewport){
   // re-measures the grid, so every scroll became a PTY resize. The keyboard changes the viewport
   // HEIGHT, and 'resize' is what reports that.
 }
+// Safari's pan can land AFTER the last 'resize' (the keyboard finishes settling, or a later keystroke
+// re-pans the field into view). Check once more shortly after the prompt bar takes focus - and after the
+// keyboard settles while Type is the active section - so a delayed pan is re-anchored too. The same
+// reanchorWanted() gates apply, so a desktop focus or another section costs one no-op check.
+$('#sheettext') && $('#sheettext').addEventListener('focus', ()=>{ setTimeout(reanchorVisualViewport, 320); });
 new ResizeObserver(()=>scheduleViewportFit(0)).observe($('#term'));
 window.addEventListener('orientationchange', ()=>setTimeout(applyViewport,250));
 

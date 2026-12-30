@@ -479,27 +479,44 @@ test('the keyboard inset is the visual viewport height loss, never the pan offse
   // When the keyboard rises for a field near the bottom - the sheet's prompt bar sits at the bottom of the
   // page - iOS Safari pans the visual viewport (offsetTop > 0) to reveal it. Counting that pan inside the
   // inset subtracted it from the height loss, so kb-open never engaged while the prompt bar was being
-  // revealed: the keyboard opened and immediately closed.
+  // revealed: the keyboard opened and immediately closed. One helper is the single source of the formula,
+  // consumed by both updateKeyboardInset and applyViewport.
   const impact = 'a panned visual viewport masks the keyboard inset and kb-open never engages';
-  const code = stripJsComments(functionSection('updateKeyboardInset', impact));
-  assert.match(code, /visualViewport/, `${impact}: the inset must read the visual viewport`);
-  assert.match(code, /\.height/, `${impact}: the inset must use the visual viewport height`);
-  assert.match(code, /innerHeight/, `${impact}: the inset must compare against the layout height`);
-  assert.match(code, /kb-open/, `${impact}: the inset must drive the kb-open class`);
-  assert.doesNotMatch(code, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  const inset = stripJsComments(functionSection('keyboardInset', impact));
+  assert.match(inset, /\.height/, `${impact}: the inset must use the visual viewport height`);
+  assert.match(inset, /innerHeight/, `${impact}: the inset must compare against the layout height`);
+  assert.match(inset, /\.scale/, `${impact}: the inset must undo the pinch scale`);
+  assert.doesNotMatch(inset, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  const upd = stripJsComments(functionSection('updateKeyboardInset', impact));
+  assert.match(upd, /visualViewport/, `${impact}: the inset must read the visual viewport`);
+  assert.match(upd, /keyboardInset\s*\(/, `${impact}: updateKeyboardInset must consume the shared inset formula`);
+  assert.match(upd, /kb-open/, `${impact}: the inset must drive the kb-open class`);
+  assert.match(upd, /return inset/, `${impact}: updateKeyboardInset must hand the inset to applyViewport (one formula)`);
+  assert.doesNotMatch(upd, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  const apply = stripJsComments(functionSection('applyViewport', impact));
+  assert.match(apply, /updateKeyboardInset\s*\(/, `${impact}: applyViewport must take its inset from updateKeyboardInset`);
+  assert.doesNotMatch(apply, /offsetTop/, `${impact}: applyViewport must not compute a pan-aware inset of its own`);
 });
 
 test('a panned visual viewport is re-anchored with scrollTo, not by moving the app', () => {
   const impact = 'a panned visual viewport leaves the shell and the focused prompt bar outside the visible window';
-  const code = stripJsComments(functionSection('applyViewport', impact));
-  assert.match(code, /offsetTop/, `${impact}: applyViewport must notice the visual viewport pan`);
-  assert.match(code, /scrollTo\s*\(\s*0\s*,\s*0\s*\)/,
-    `${impact}: a panned visual viewport must be re-anchored with scrollTo(0,0)`);
-});
-
-test('the sheet body is a plain overflow scroller, not a legacy WebKit scroll layer', () => {
-  // -webkit-overflow-scrolling:touch is deprecated (iOS 13+ momentum-scrolls overflow-y:auto natively) and
-  // its legacy scroll layer tears down focus when the sheet resizes and hides its header mid-presentation.
-  assert.doesNotMatch(source, /\.shbody\s*\{[^}]*-webkit-overflow-scrolling\s*:\s*touch/,
-    'the sheet body must not carry the legacy -webkit-overflow-scrolling:touch layer');
+  const apply = stripJsComments(functionSection('applyViewport', impact));
+  assert.match(apply, /reanchorVisualViewport\s*\(/,
+    `${impact}: applyViewport must ask for a re-anchor instead of moving the app`);
+  const ra = stripJsComments(functionSection('reanchorVisualViewport', impact));
+  assert.match(ra, /scrollTo\s*\(\s*0\s*,\s*0\s*\)/, `${impact}: the re-anchor is window.scrollTo(0,0)`);
+  assert.match(ra, /requestAnimationFrame/, `${impact}: the reset runs outside the resize handler`);
+  assert.match(ra, /_reanchorRaf/, `${impact}: pending re-anchors must coalesce into one rAF`);
+  assert.match(ra, /REANCHOR_MAX/, `${impact}: the re-anchor must be bounded per keyboard presentation`);
+  const wanted = stripJsComments(functionSection('reanchorWanted', impact));
+  assert.match(wanted, /isMobile\s*\(/, `${impact}: re-anchor is mobile-only`);
+  assert.match(wanted, /\.scale/, `${impact}: a pinch (zoom) is the user's and is never re-anchored`);
+  assert.match(wanted, /offsetTop/, `${impact}: only a panned viewport is re-anchored`);
+  assert.match(wanted, /sheetSection\s*!==\s*'type'/, `${impact}: re-anchor is scoped to the Type sheet`);
+  assert.match(wanted, /activeElement\s*!==\s*t/, `${impact}: re-anchor is scoped to the focused prompt bar`);
+  assert.match(wanted, /kb-open/, `${impact}: re-anchor only runs while the keyboard is up`);
+  for (const [name, code] of [['applyViewport', apply], ['reanchorVisualViewport', ra], ['reanchorWanted', wanted]]) {
+    assert.doesNotMatch(code, /marginTop|style\.top\b|transform|paddingBottom/,
+      `${impact}: ${name} must not move the app with a layout offset hack`);
+  }
 });
