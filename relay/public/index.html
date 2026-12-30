@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-30-har56-chat-modes';</script>
+<script>window.__muxBuild='2026-12-30-har53-kb-inset';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -320,7 +320,10 @@
     border:1px solid var(--line); background:var(--panel); color:var(--muted); font:600 15px/1 inherit;
     cursor:pointer; touch-action:manipulation;
   }
-  .shbody { flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:0 var(--sp2) var(--sp1); }
+  /* No -webkit-overflow-scrolling:touch here: the legacy native scroll layer is deprecated (iOS 13+
+     already momentum-scrolls a plain overflow-y:auto box) and tears down / steals focus when the sheet
+     abruptly resizes and hides its header while the prompt bar is becoming first responder. */
+  .shbody { flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; padding:0 var(--sp2) var(--sp1); }
   .shpanel { display:none; flex-direction:column; gap:6px; }
   .shpanel.active { display:flex; }
   .shrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
@@ -3583,7 +3586,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-30-har56-chat-modes';
+window.__muxBuild = window.__muxBuild || '2026-12-30-har53-kb-inset';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -4922,10 +4925,16 @@ function doFit(){ scheduleViewportFit(0); }
 // terminal growth, which the ResizeObserver below already turns into one settled PTY resize.
 function updateKeyboardInset(){
   const vv=window.visualViewport; if(!vv) return;
-  // vv.height/offsetTop are LAYOUT CSS px only at scale 1: a pinch divides them, so a zoomed page would
-  // read as a giant keyboard and a half-height shell. Undo the scale for the inset.
+  // vv.height is LAYOUT CSS px only at scale 1: a pinch divides it, so a zoomed page would read as a giant
+  // keyboard and a half-height shell. Undo the scale for the inset.
+  // THE INSET IS HEIGHT LOSS ONLY - NOT offsetTop. vv.offsetTop is where the visible window sits INSIDE the
+  // layout viewport (iOS pans it down to reveal a focused field that sits low on the screen, and the sheet's
+  // prompt bar is at the very bottom). Subtracting it counted the pan as "no keyboard": when Safari panned
+  // the prompt bar into view, height + offsetTop came back to ~innerHeight, so kb-open never engaged (or
+  // flapped as the pan animated). The keyboard is the height the visual viewport loses; that is true no
+  // matter where Safari put the visible window.
   const vs=vv.scale>0 ? vv.scale : 1;
-  const inset=Math.max(0, Math.round((window.innerHeight||0) - (vv.height*vs + (vv.offsetTop||0)*vs)));
+  const inset=Math.max(0, Math.round((window.innerHeight||0) - vv.height*vs));
   const open=inset>140;
   const root=document.documentElement;
   if(root.classList.contains('kb-open')!==open) root.classList.toggle('kb-open', open);
@@ -4946,11 +4955,26 @@ function applyViewport(){
     // phone user sees after returning with the browser's remembered zoom. The shell keeps the layout
     // viewport's height; only a real keyboard inset (undoing the scale) may shrink it.
     const zoomed = vv.scale > 1.01;
-    const inset = Math.max(0, Math.round((window.innerHeight||0) - (vv.height*(vv.scale||1) + (vv.offsetTop||0)*(vv.scale||1))));
+    // Height loss only - see updateKeyboardInset(): vv.offsetTop is a visual-viewport pan, not keyboard.
+    const inset = Math.max(0, Math.round((window.innerHeight||0) - vv.height*(vv.scale||1)));
     const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
     if(height!==_lastViewportGeometry){
       _lastViewportGeometry=height;
       app.style.height=height;
+    }
+    // A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to
+    // the visible height. When iOS pans the visual viewport (offsetTop > 0) to reveal the sheet's prompt bar,
+    // the visible window starts BELOW the shell: the app - and the focused textarea with it - slides out of
+    // the visual viewport while the keyboard is presenting, and Safari dismisses the keyboard. Put the
+    // visible window back at the top instead of moving the app: window.scrollTo(0,0) resets the pan. It
+    // changes no layout (html/body are fixed/overflow:hidden, so the document has no scroll range and does
+    // not grow), and there is no visualViewport 'scroll' listener, so it cannot re-enter or storm the PTY.
+    // A pinch (zoom) is the user's and is left alone.
+    if(!zoomed && (vv.offsetTop||0)>0){
+      requestAnimationFrame(()=>{
+        const cur=window.visualViewport;
+        if(cur && (cur.scale||1)<=1.01 && (cur.offsetTop||0)>0){ try{ window.scrollTo(0,0); }catch(e){} }
+      });
     }
   }
   scheduleViewportFit(0);

@@ -435,3 +435,119 @@ test('opening the sheet on Type focuses the prompt bar synchronously inside the 
   assert.equal(await page.evaluate(() => window.__focusAfterOpen), 'sheettext',
     'opening the sheet on Type must focus #sheettext synchronously in the click (iOS needs the gesture)');
 });
+
+// ---------------------------------------------------------------------------------------------------
+// 6. The iOS keyboard on a PANNED visual viewport. When the keyboard rises for a field near the bottom -
+// the sheet's prompt bar sits at the very bottom of the page - Safari also pans the visual viewport down
+// (offsetTop > 0) to reveal the field. The keyboard inset is the HEIGHT the visual viewport loses;
+// counting the pan inside the inset made height + offsetTop come back to ~innerHeight, so kb-open never
+// engaged while the prompt bar was being revealed, and the shell (sized at layout y = 0) slid out of the
+// visible window together with the focused textarea. Live report: the keyboard opens and immediately
+// closes. Chromium headless has no soft keyboard, so these tests stub the real visualViewport's metrics and
+// dispatch its own 'resize' event through the page's real handler.
+async function iosKeyboard(page, step) {
+  await page.evaluate(({ innerHeight, height, offsetTop }) => {
+    const vv = window.visualViewport;
+    if (!window.__kbSpy) {
+      window.__kbSpy = { scrolls: [] };
+      window.scrollTo = function (...a) { window.__kbSpy.scrolls.push(a); };
+    }
+    Object.defineProperty(vv, 'height', { value: height, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: 1, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+  }, step);
+}
+
+test('a rising, panned keyboard keeps kb-open on and the Type prompt bar focused and in view', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await page.locator('#sheetbtn').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'sheettext',
+      'the sheet opens on Type with the prompt bar focused');
+
+    // The keyboard rises in steps; at each step the visual viewport shrinks AND Safari pans it down to
+    // reveal the low prompt bar (height + offsetTop never equals a plain inset).
+    for (const step of [
+      { innerHeight: 844, height: 760, offsetTop: 20 },   // 84px loss: under the 140px keyboard threshold
+      { innerHeight: 844, height: 650, offsetTop: 120 },  // 194px loss: keyboard, even with the pan
+      { innerHeight: 844, height: 560, offsetTop: 200 },  // 284px
+      { innerHeight: 844, height: 504, offsetTop: 230 },  // 340px, settled
+    ]) {
+      await iosKeyboard(page, step);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(520);   // past the open's 60ms/360ms refits and the rAF re-anchor
+    const st = await page.evaluate(() => {
+      const t = document.getElementById('sheettext');
+      const r = t.getBoundingClientRect();
+      return {
+        focused: document.activeElement === t,
+        kbOpen: document.documentElement.classList.contains('kb-open'),
+        appH: document.getElementById('app').style.height,
+        rect: { top: Math.round(r.top), bottom: Math.round(r.bottom) },
+        scrolls: (window.__kbSpy && window.__kbSpy.scrolls) || [],
+      };
+    });
+    assert.equal(st.focused, true, 'the prompt bar must keep focus through the keyboard viewport change');
+    assert.equal(st.kbOpen, true, 'the keyboard inset is the visual viewport HEIGHT LOSS; a pan must not cancel it');
+    assert.equal(st.appH, '504px', 'the shell takes the visible height');
+    assert.ok(st.rect.top >= 0 && st.rect.bottom <= 504 + 1,
+      `the prompt bar must stay inside the visible viewport (504px), got ${JSON.stringify(st.rect)}`);
+    assert.ok(st.scrolls.some(a => a[0] === 0 && a[1] === 0),
+      'a panned visual viewport must be re-anchored to the top with window.scrollTo(0,0)');
+
+    // Typing reaches the prompt: keys land in the focused prompt bar, not the terminal.
+    await page.keyboard.type('hi there');
+    assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'hi there',
+      'typing must reach the focused prompt bar');
+
+    // Dismissing the keyboard restores the shell and drops kb-open without stealing focus.
+    await iosKeyboard(page, { innerHeight: 844, height: 844, offsetTop: 0 });
+    await page.waitForTimeout(120);
+    const after = await page.evaluate(() => ({
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+      appH: document.getElementById('app').style.height,
+      header: document.querySelector('#actionsheet .sheet-head').getBoundingClientRect().height,
+      focused: document.activeElement && document.activeElement.id,
+    }));
+    assert.equal(after.kbOpen, false, 'dismissing the keyboard drops kb-open');
+    assert.equal(after.appH, '844px', 'dismissing the keyboard restores the shell height');
+    assert.ok(after.header > 0, 'the sheet header returns when the keyboard is gone');
+    assert.equal(after.focused, 'sheettext', 'dismissing the keyboard does not steal focus from the prompt bar');
+  } finally { /* boot registers teardown */ }
+});
+
+test('tapping the prompt bar directly and a panning keyboard keeps it focused without kb-open flapping', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await openSheet(page);
+    await page.evaluate(() => document.getElementById('sheettext').blur());
+    assert.equal(await page.evaluate(() => document.activeElement === document.getElementById('sheettext')), false);
+    await page.locator('#sheettext').tap();
+    assert.equal(await page.evaluate(() => document.activeElement === document.getElementById('sheettext')), true,
+      'a direct tap focuses the prompt bar');
+    // Keyboard present + panning; kb-open must never flap off once the height loss passes the threshold.
+    const seen = [];
+    for (const step of [
+      { innerHeight: 844, height: 700, offsetTop: 60 },   // 144px loss
+      { innerHeight: 844, height: 600, offsetTop: 160 },  // 244px
+      { innerHeight: 844, height: 504, offsetTop: 260 },  // 340px
+    ]) {
+      await iosKeyboard(page, step);
+      await page.waitForTimeout(60);
+      seen.push(await page.evaluate(() => ({
+        kbOpen: document.documentElement.classList.contains('kb-open'),
+        focused: document.activeElement === document.getElementById('sheettext'),
+      })));
+    }
+    for (let i = 0; i < seen.length; i++) {
+      assert.equal(seen[i].kbOpen, true, `step ${i}: the keyboard must read as open once the height loss exceeds 140px`);
+      assert.equal(seen[i].focused, true, `step ${i}: focus must not be stolen during keyboard presentation`);
+    }
+  } finally { /* boot registers teardown */ }
+});

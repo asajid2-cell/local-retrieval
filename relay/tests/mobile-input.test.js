@@ -468,3 +468,38 @@ test('a display-only control never pulls focus into the terminal on a phone', ()
   assert.match(ladder, /refocusTerminal\(\s*\{\s*ownerTap\s*:\s*true\s*\}\s*\)/,
     'the size chip must hand the tap back rather than focusing the terminal');
 });
+
+// Strip JS comments before matching code tokens, so a comment explaining why something is NOT done never
+// reads as the thing itself.
+function stripJsComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+}
+
+test('the keyboard inset is the visual viewport height loss, never the pan offset', () => {
+  // When the keyboard rises for a field near the bottom - the sheet's prompt bar sits at the bottom of the
+  // page - iOS Safari pans the visual viewport (offsetTop > 0) to reveal it. Counting that pan inside the
+  // inset subtracted it from the height loss, so kb-open never engaged while the prompt bar was being
+  // revealed: the keyboard opened and immediately closed.
+  const impact = 'a panned visual viewport masks the keyboard inset and kb-open never engages';
+  const code = stripJsComments(functionSection('updateKeyboardInset', impact));
+  assert.match(code, /visualViewport/, `${impact}: the inset must read the visual viewport`);
+  assert.match(code, /\.height/, `${impact}: the inset must use the visual viewport height`);
+  assert.match(code, /innerHeight/, `${impact}: the inset must compare against the layout height`);
+  assert.match(code, /kb-open/, `${impact}: the inset must drive the kb-open class`);
+  assert.doesNotMatch(code, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+});
+
+test('a panned visual viewport is re-anchored with scrollTo, not by moving the app', () => {
+  const impact = 'a panned visual viewport leaves the shell and the focused prompt bar outside the visible window';
+  const code = stripJsComments(functionSection('applyViewport', impact));
+  assert.match(code, /offsetTop/, `${impact}: applyViewport must notice the visual viewport pan`);
+  assert.match(code, /scrollTo\s*\(\s*0\s*,\s*0\s*\)/,
+    `${impact}: a panned visual viewport must be re-anchored with scrollTo(0,0)`);
+});
+
+test('the sheet body is a plain overflow scroller, not a legacy WebKit scroll layer', () => {
+  // -webkit-overflow-scrolling:touch is deprecated (iOS 13+ momentum-scrolls overflow-y:auto natively) and
+  // its legacy scroll layer tears down focus when the sheet resizes and hides its header mid-presentation.
+  assert.doesNotMatch(source, /\.shbody\s*\{[^}]*-webkit-overflow-scrolling\s*:\s*touch/,
+    'the sheet body must not carry the legacy -webkit-overflow-scrolling:touch layer');
+});
