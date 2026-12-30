@@ -34,7 +34,7 @@ function inputSince(host, mark) {
     .join('');
 }
 
-async function withPage(t, viewport, fn) {
+async function withPage(t, viewport, fn, sessions) {
   if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return; }
   const harness = new RelayHarness();
   let host = null, context = null;
@@ -42,7 +42,7 @@ async function withPage(t, viewport, fn) {
     harness.fixedPort = await freePort();
     harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
     await harness.start();
-    host = await harness.connectHost([
+    host = await harness.connectHost(sessions || [
       { name: A, sessionId: CHAT_A, alive: true, created: Date.now(), cols: 100, rows: 30,
         owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
     ]);
@@ -224,14 +224,17 @@ test('phone Transcript mode streams parked pages, shows compactions, stays fetch
     await page.waitForTimeout(400);
     assert.equal(await page.evaluate(() => window.__loadCalls), 1, 'mode bounce reuses the loaded transcript');
 
-    // New live output must NOT auto-refetch; it raises the Refresh pill.
+    // New live output must NOT auto-refetch; it raises the Refresh pill. An open compaction summary
+    // survives that render.
+    await page.evaluate(() => { const d = document.querySelector('#threads details.th-compaction-summary'); d.open = true; });
     await sendBottom(host, page, A, ['⏺ something new happened on the live screen']);
     await page.waitForTimeout(500);
-    const pill = await page.evaluate(() => {
+    const pillState = await page.evaluate(() => {
       const b = document.querySelector('#threads .th-updated');
-      return b ? b.textContent : '';
+      return { pill: b ? b.textContent : '', open: document.querySelector('#threads details.th-compaction-summary')?.open };
     });
-    assert.equal(pill, 'Session updated — Refresh');
+    assert.equal(pillState.pill, 'Session updated — Refresh');
+    assert.equal(pillState.open, true, 'an open compaction summary must survive a re-render');
     assert.equal(await page.evaluate(() => window.__refreshCalls), 0, 'no background polling/refresh on output');
 
     await page.evaluate(() => document.querySelector('#threads .th-updated').click());
@@ -253,9 +256,9 @@ test('Transcript mode windows long history and Load earlier keeps the reader at 
       MuxReader.loadPages = async (sid, onPage) => {
         const messages = [];
         for (let i = 0; i < 250; i++) messages.push({ role: i % 2 ? 'assistant' : 'user', text: `message ${String(i).padStart(3, '0')} with some body text to make it tall enough to scroll comfortably`, ordinal: i, ts: 1000 + i });
-        const pages = [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-long', page: 1, pages: 1, truncated: false, totalMessages: 250, messages }];
+        const pages = [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-long', page: 1, pages: 1, truncated: true, totalMessages: 250, messages }];
         if (typeof onPage === 'function') onPage(pages[0], 1);
-        return { pages, sessionId: sid, totalPages: 1, fetchId: 'fetch-long', truncated: false, totalMessages: 250 };
+        return { pages, sessionId: sid, totalPages: 1, fetchId: 'fetch-long', truncated: true, totalMessages: 250 };
       };
       MuxReader.refresh = async () => ({ ok: true, pages: [] });
     });
@@ -265,14 +268,21 @@ test('Transcript mode windows long history and Load earlier keeps the reader at 
       [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
     });
     await page.waitForTimeout(500);
-    const first = await page.evaluate(() => ({
-      rendered: document.querySelectorAll('#threads .th-msg').length,
-      earlier: (document.querySelector('#threads .th-earlier') || {}).textContent || '',
-      firstId: document.querySelector('#threads .th-msg').dataset.id,
-    }));
+    const first = await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      const kids = [...host.children].slice(0, 2).map(el => el.className);
+      return {
+        rendered: host.querySelectorAll('.th-msg').length,
+        earlier: (host.querySelector('.th-earlier') || {}).textContent || '',
+        firstId: host.querySelector('.th-msg').dataset.id,
+        kids,
+      };
+    });
     assert.equal(first.rendered, 200, 'only the latest window is in the DOM');
     assert.equal(first.earlier, 'Load earlier (50 more)');
     assert.equal(first.firstId, 'o50');
+    assert.ok(/th-statusnote/.test(first.kids[0]) && /th-earlier/.test(first.kids[1]),
+      `the status/truncation banner stays above Load earlier: ${JSON.stringify(first.kids)}`);
 
     const before = await page.evaluate(() => {
       const host = document.querySelector('#threads');
@@ -300,5 +310,69 @@ test('Transcript mode windows long history and Load earlier keeps the reader at 
     assert.ok(after.scrollTop > before.scrollTop, 'scrollTop moves down with the prepended history');
     assert.ok(after.offset !== null && Math.abs(after.offset - before.offset) <= 2,
       `anchor stayed at the same viewport offset: before=${before.offset} after=${after.offset}`);
+  });
+});
+
+test('switching sessions in Live mode never folds the previous session screen into the new one', async t => {
+  const rows = [
+    { name: A, sessionId: CHAT_A, alive: true, created: Date.now(), cols: 100, rows: 30,
+      owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
+    { name: 'beta', sessionId: 'chat-beta-2', alive: true, created: Date.now(), cols: 100, rows: 30,
+      owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
+  ];
+  await withPage(t, { width: 390, height: 844 }, async ({ host, page }) => {
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await sendBottom(host, page, A, [
+      '❯ ALPHA QUESTION', '⏺ ALPHA UNIQUE ANSWER', '', '─'.repeat(60), '❯ ', '─'.repeat(60),
+    ]);
+    let text = await page.evaluate(() => document.querySelector('#threads').innerText);
+    assert.match(text, /ALPHA UNIQUE ANSWER/);
+
+    await page.evaluate(() => connect('beta'));
+    await page.waitForTimeout(500);
+    text = await page.evaluate(() => document.querySelector('#threads').innerText);
+    assert.doesNotMatch(text, /ALPHA UNIQUE ANSWER/, 'old session screen must be cleared before new output arrives');
+    await sendBottom(host, page, 'beta', [
+      '❯ BETA QUESTION', '⏺ BETA UNIQUE ANSWER', '', '─'.repeat(60), '❯ ', '─'.repeat(60),
+    ]);
+    text = await page.evaluate(() => document.querySelector('#threads').innerText);
+    assert.match(text, /BETA UNIQUE ANSWER/);
+    assert.doesNotMatch(text, /ALPHA UNIQUE ANSWER/, 'previous session history must not leak into beta');
+  }, rows);
+});
+
+test('an explicit Refresh supersedes an in-flight passive transcript load', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => {
+      window.__resolveLoad = null;
+      MuxReader.loadPages = () => new Promise(resolve => {
+        window.__resolveLoad = () => resolve({ pages: [{
+          schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'stale-fetch', page: 1, pages: 1,
+          messages: [{ role: 'assistant', text: 'stale cached transcript', ordinal: 1, ts: 1000 }],
+        }], sessionId: 'chat-alpha-1', fetchId: 'stale-fetch' });
+      });
+      MuxReader.refresh = async () => ({
+        ok: true, verified: true, pages: [{
+          schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'fresh-fetch', page: 1, pages: 1,
+          messages: [{ role: 'assistant', text: 'fresh after explicit refresh', ordinal: 2, ts: 2000 }],
+        }], sessionId: 'chat-alpha-1', fetchId: 'fresh-fetch',
+      });
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(300);
+    await page.evaluate(() => document.querySelector('#threadnav .tchip.refresh').click());
+    await page.waitForTimeout(500);
+    let text = await page.evaluate(() => document.querySelector('#threads').innerText);
+    assert.match(text, /fresh after explicit refresh/, 'forced Refresh must not be swallowed by the passive load');
+    await page.evaluate(() => { if (window.__resolveLoad) window.__resolveLoad(); });
+    await page.waitForTimeout(400);
+    text = await page.evaluate(() => document.querySelector('#threads').innerText);
+    assert.match(text, /fresh after explicit refresh/);
+    assert.doesNotMatch(text, /stale cached transcript/, 'the superseded load must not overwrite the fresh capture');
   });
 });

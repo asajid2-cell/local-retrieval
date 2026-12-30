@@ -352,8 +352,11 @@ test('a page for a session nobody requested is refused, and bad shapes are rejec
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ts: 'soon' }]), /ts must be numeric/],
       [{ ...pageBody(sessionId, 1, 1, []), truncated: 'yes' }, /truncated must be a boolean/],
       [{ ...pageBody(sessionId, 1, 1, []), totalMessages: -1 }, /totalMessages must be a non-negative integer/],
+      [{ ...pageBody(sessionId, 1, 1, []), totalMessages: '2' }, /totalMessages must be a non-negative integer/],
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', kind: 'Bad Kind' }]), /kind must be a short/],
-      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 'first' }]), /ordinal must be numeric/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 'first' }]), /ordinal must be a non-negative integer/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: -1 }]), /ordinal must be a non-negative integer/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 1.5 }]), /ordinal must be a non-negative integer/],
     ];
     for (const [body, pattern] of bad) {
       const res = await pushPage(h, sessionId, body);

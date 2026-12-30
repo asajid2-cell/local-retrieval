@@ -442,6 +442,52 @@ public sealed class TranscriptFetchTests
     }
 
     [TestMethod]
+    public async Task CodexRollout_ContextCompactedAndSummaryCarryKinds()
+    {
+        var path = WriteJsonl(
+            "{\"timestamp\":\"2026-07-01T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"before\"}}",
+            "{\"timestamp\":\"2026-07-01T00:00:01Z\",\"type\":\"compacted\",\"payload\":{\"message\":\"codified summary\",\"replacement_history\":[]}}",
+            "{\"timestamp\":\"2026-07-01T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"context_compacted\"}}",
+            "{\"timestamp\":\"2026-07-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"after\"}}");
+        try
+        {
+            var archive = NewArchive();
+            var session = new ArchiveSession { Id = Sid, Tool = "codex", SourcePath = path };
+
+            var extracted = await archive.ExtractReaderMessagesAsync(session, "all");
+            CollectionAssert.AreEqual(new[] { "user", "user", "system", "assistant" },
+                extracted.Select(m => m.Role).ToArray());
+            CollectionAssert.AreEqual(new[] { "user", "compaction_summary", "compaction_boundary", "assistant" },
+                extracted.Select(m => m.Kind).ToArray());
+            CollectionAssert.AreEqual(new[] { 0L, 1L, 2L, 3L }, extracted.Select(m => m.Ordinal).ToArray());
+            CollectionAssert.AreEqual(new[] { "before", "codified summary", "Conversation compacted", "after" },
+                extracted.Select(m => m.Text).ToArray());
+        }
+        finally { File.Delete(path); }
+    }
+
+    [TestMethod]
+    public async Task ClaudeCompactionBoundaryToleratesNonStringContentAndSummaryMentionsToolResult()
+    {
+        var path = WriteJsonl(
+            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"timestamp\":\"2026-07-01T00:00:00Z\",\"content\":[]}",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-01T00:00:01Z\",\"isCompactSummary\":true,\"message\":{\"role\":\"user\",\"content\":\"earlier tool_result was folded into this summary\"}}");
+        try
+        {
+            var archive = NewArchive();
+            var session = new ArchiveSession { Id = Sid, Tool = "claude", SourcePath = path };
+
+            var extracted = await archive.ExtractReaderMessagesAsync(session, "all");
+            Assert.AreEqual(2, extracted.Count);
+            Assert.AreEqual("compaction_boundary", extracted[0].Kind);
+            Assert.AreEqual("Conversation compacted", extracted[0].Text);
+            Assert.AreEqual("compaction_summary", extracted[1].Kind);
+            StringAssert.Contains(extracted[1].Text, "tool_result");
+        }
+        finally { File.Delete(path); }
+    }
+
+    [TestMethod]
     public async Task CodexRollout_WithTruncatedInFlightLastLine_ProjectsEverythingBeforeIt()
     {
         var path = WriteJsonl(

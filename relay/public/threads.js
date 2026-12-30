@@ -769,7 +769,8 @@
     var flat = [];
     list.forEach(function (page, pageIndex) {
       if (!page || !Array.isArray(page.messages)) return;
-      if (gen && page.fetchId && String(page.fetchId) !== gen) return;
+      // Once a generation is known, a page without that fetchId must not leak into it.
+      if (gen && String(page.fetchId || '') !== gen) return;
       var number = Number.isFinite(Number(page.page)) ? Number(page.page) : (pageIndex + 1);
       page.messages.forEach(function (message, index) {
         if (!message || typeof message !== 'object') return;
@@ -792,16 +793,23 @@
           text = label;
         }
         if (!text.trim() && kind !== 'compaction_boundary') return;
-        var ordinal = Number.isFinite(Number(message.ordinal)) ? Number(message.ordinal) : null;
+        // null/'' must not coerce to 0 (a real ts of 0 is a missing timestamp from the bridge).
+        var rawOrdinal = message.ordinal;
+        var ordNum = rawOrdinal === null || rawOrdinal === undefined || rawOrdinal === '' ? NaN : Number(rawOrdinal);
+        var ordinal = Number.isFinite(ordNum) && ordNum >= 0 ? ordNum : null;
+        var rawTs = message.ts;
+        var tsNum = rawTs === null || rawTs === undefined || rawTs === '' ? NaN : Number(rawTs);
+        var ts = Number.isFinite(tsNum) && tsNum > 0 ? tsNum : null;
         var id = ordinal !== null ? ('o' + ordinal) : ('p' + number + 'i' + index);
         flat.push({ id: id, page: number, seq: index,
-                    ts: Number.isFinite(Number(message.ts)) ? Number(message.ts) : null,
-                    role: role, kind: kind, text: text, ordinal: ordinal });
+                    ts: ts, role: role, kind: kind, text: text, ordinal: ordinal });
       });
     });
-    // Page 1 is newest, so descending page order is oldest-first; ts orders inside a page.
+    // Page 1 is newest, so descending page order is oldest-first. Within a page, the bridge's line
+    // ordinal is the most reliable order; positive ts is the fallback, then original array order.
     flat.sort(function (a, b) {
       if (a.page !== b.page) return b.page - a.page;
+      if (a.ordinal !== null && b.ordinal !== null && a.ordinal !== b.ordinal) return a.ordinal - b.ordinal;
       if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return a.ts - b.ts;
       return a.seq - b.seq;
     });

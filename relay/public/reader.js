@@ -201,11 +201,15 @@
     const pages = [head];
     if (typeof onPage === 'function') { try { onPage(head, 1); } catch (error) { /* progressive render is best-effort */ } }
     const rest = (Array.isArray(head.availablePages) ? head.availablePages : []).filter(p => p !== head.page);
+    const headGen = String(head.fetchId || '');
     let arrived = 1;
     for (const page of rest) {
       const response = await theFetch()(url + '?page=' + encodeURIComponent(page), { headers: JSON_HEADERS });
       if (!response || !response.ok) throw new Error('transcript page ' + page + ' HTTP ' + (response && response.status));
       const loaded = await response.json();
+      // A newer fetch can replace the capture mid-load; never mix generations into a silent partial.
+      if (String((loaded && loaded.fetchId) || '') !== headGen)
+        throw new Error('transcript changed while loading; press Refresh');
       pages.push(loaded);
       arrived++;
       if (typeof onPage === 'function') { try { onPage(loaded, arrived); } catch (error) { /* best-effort */ } }

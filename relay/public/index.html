@@ -702,7 +702,6 @@
   #threadnav .tchip[data-state="red"] .dot { background:var(--rose); }
   #threadnav .tchip.active { background:var(--rose-dim); border-color:var(--rose); color:var(--txt); }
   #threadnav .tchip .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #threadnav .tsep { flex:0 0 auto; width:1px; height:20px; background:var(--line); }
   /* Group captions: the bar carries two different switches (family MEMBERS and whole families). Without a
      label they read as one list, which is exactly how a leaf chip looked like a session tab. */
   #threadnav .tcap {
@@ -1484,11 +1483,11 @@ let mobileView = LS.get('mux_mobile_view','terminal');
 if(!MOBILE_VIEWS.includes(mobileView)) mobileView='terminal';
 // HAR-56: the chat surface has two reading modes and is available on desktop too. `chatMode` is the
 // selected mode (Live = element-map bubbles, Transcript = archive transcript stream); `chatViewOpen` is
-// the desktop surface toggle persisted per device; `sessionOutputSeq` counts live output frames so the
-// Transcript view can offer a Refresh pill instead of background-polling on every frame.
+// the desktop surface toggle persisted per device; `sessionOutputSeq` counts live output frames per
+// session name so the Transcript view can offer a Refresh pill without cross-session false positives.
 let chatMode = LS.get('mux_chat_mode','live')==='transcript' ? 'transcript' : 'live';
 let chatViewOpen = LS.get('mux_chat_view', false) === true;
-let sessionOutputSeq = 0;
+let sessionOutputSeq = {};
 // The one keyboard sheet's state: null (closed) or one of type|keys|scroll|pointer. Declared here because
 // setMobileView (below) closes the sheet on a view change and runs during boot, before the sheet's own
 // block is reached.
@@ -1830,6 +1829,9 @@ function transcriptEntry(sessionId){
   if(!sessionId) return null;
   return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', truncated:false, totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
 }
+function sessionOutputCount(name){
+  return Number(sessionOutputSeq[String(name||current||'')]||0);
+}
 function transcriptMessagesFor(st){
   if(!st || !Array.isArray(st.pages) || !st.pages.length) return [];
   if(window.MuxThreads && typeof MuxThreads.transcriptMessages==='function') return MuxThreads.transcriptMessages(st.pages);
@@ -1874,8 +1876,11 @@ function transcriptLoadErrorText(result){
 async function loadTranscript(sessionId, opts){
   const st=transcriptEntry(sessionId);
   if(!st || !sessionId) return null;
-  if(transcriptInFlight.has(sessionId)) return transcriptInFlight.get(sessionId);
   const force=!!(opts && opts.force);
+  const existing=transcriptInFlight.get(sessionId);
+  if(existing && (!force || existing.force)) return existing;
+  // A forced Refresh supersedes a passive cached/auto load in flight; bumping seq invalidates its
+  // late callbacks so the stale load can never overwrite the refreshed capture.
   const seq=++st.seq;
   const still=()=> st.seq===seq;
   if(!window.MuxReader || typeof MuxReader.loadPages!=='function' || typeof MuxReader.refresh!=='function'){
@@ -1890,12 +1895,16 @@ async function loadTranscript(sessionId, opts){
         const partial=[];
         const view=await MuxReader.loadPages(sessionId, (pg)=>{
           if(!still()) return;
-          partial.push(pg); st.pages=partial.slice(); st.view=transcriptMessagesFor(st); scheduleTranscriptRender();
+          partial.push(pg);
+          if(pg && pg.fetchId && !st.fetchId) st.fetchId=String(pg.fetchId);
+          if(pg && pg.truncated) st.truncated=true;
+          if(pg && Number(pg.totalMessages)>0) st.totalMessages=Number(pg.totalMessages);
+          st.pages=partial.slice(); st.view=transcriptMessagesFor(st); scheduleTranscriptRender();
         });
         if(!still()) return null;
         if(view && Array.isArray(view.pages) && view.pages.length){
           setTranscriptPages(st, view.pages, view);
-          st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=sessionOutputSeq;
+          st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=sessionOutputCount();
           return {ok:true};
         }
       }
@@ -1904,7 +1913,7 @@ async function loadTranscript(sessionId, opts){
       if(!still()) return null;
       if(result && result.ok){
         setTranscriptPages(st, result.pages, result);
-        st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=sessionOutputSeq;
+        st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=sessionOutputCount();
         return {ok:true};
       }
       if(result && result.offline){ st.status='offline'; st.detail=transcriptLoadErrorText(result); }
@@ -1917,9 +1926,12 @@ async function loadTranscript(sessionId, opts){
       return {ok:false};
     }finally{
       if(transcriptInFlight.get(sessionId)===job) transcriptInFlight.delete(sessionId);
-      if(still()){ threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender(); }
+      if(still() && transcriptSessionIdFor(current)===sessionId){
+        threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender();
+      }
     }
   })();
+  job.force=force;
   transcriptInFlight.set(sessionId, job);
   return job;
 }
@@ -1961,11 +1973,21 @@ function setChatMode(mode){
 function onChatSessionChange(prev, next){
   if(prev===next) return;
   threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={};
-  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig='';
-  if(chatSurfaceActive()){
-    if(chatMode==='transcript') ensureTranscriptLoaded();
+  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig='';
+  if(!chatSurfaceActive()) return;
+  if(chatMode==='transcript'){
+    ensureTranscriptLoaded();
     try{ renderThreads(true); }catch(e){}
+    return;
   }
+  // Live mode must NOT read the xterm buffer synchronously here: connect() sets current before it has
+  // cleared/reset the terminal, so threadRowsFromBuffer() would still hold the previous session's screen
+  // and merge it into the new session's history. Clear the surface and let the new session's first frame
+  // paint it.
+  const host=$('#threads'); if(host) host.innerHTML='<div class="th-empty">Connecting…</div>';
+  const nav=$('#threadnav'); if(nav) nav.innerHTML='';
+  const tui=$('#tuiControls'); if(tui){ tui.innerHTML=''; tui.classList.remove('on'); tui.setAttribute('aria-hidden','true'); }
+  hideSlashTray();
 }
 
 let threadNavSig='';
@@ -2039,7 +2061,6 @@ function renderThreadNav(name, chrome){
       next.onclick=()=>tapThreadArrow('next');
       host.appendChild(next);
     }
-    const sep=document.createElement('span'); sep.className='tsep'; host.appendChild(sep);
   }
 }
 
@@ -2199,7 +2220,7 @@ function captureAnchor(host){
   const stick=host.scrollHeight-host.scrollTop-host.clientHeight<80;
   if(stick) return { stick:true };
   const top=host.getBoundingClientRect().top;
-  const nodes=[...host.querySelectorAll('.th-msg')];
+  const nodes=[...host.querySelectorAll('[data-id]')];
   for(const n of nodes){
     const r=n.getBoundingClientRect();
     if(r.bottom>top+1) return { stick:false, id:n.dataset.id||'', top:r.top-top };
@@ -2209,7 +2230,7 @@ function captureAnchor(host){
 function restoreAnchor(host, anchor){
   if(!anchor) return;
   if(anchor.stick || !anchor.id){ host.scrollTop=host.scrollHeight; return; }
-  const nodes=[...host.querySelectorAll('.th-msg')];
+  const nodes=[...host.querySelectorAll('[data-id]')];
   const node=nodes.find(n=>n.dataset.id===anchor.id);
   if(!node){ host.scrollTop=host.scrollHeight; return; }
   const delta=(node.getBoundingClientRect().top-host.getBoundingClientRect().top)-anchor.top;
@@ -2219,6 +2240,12 @@ function insertEarlierButton(host, count, onLoad){
   let btn=host.querySelector('.th-earlier');
   if(count<=0){ if(btn) btn.remove(); return; }
   if(!btn){ btn=document.createElement('button'); btn.type='button'; btn.className='th-earlier'; host.insertBefore(btn, host.firstChild); }
+  // Keep status/truncation banners above the Load-earlier control.
+  const notes=host.querySelectorAll('.th-statusnote, .th-alt');
+  if(notes.length){
+    const last=notes[notes.length-1];
+    if(btn.previousElementSibling!==last) host.insertBefore(btn, last.nextSibling);
+  } else if(host.firstElementChild!==btn){ host.insertBefore(btn, host.firstChild); }
   btn.textContent='Load earlier ('+count+' more)';
   btn.setAttribute('aria-label','Load '+count+' earlier messages');
   btn.onclick=onLoad;
@@ -2298,6 +2325,14 @@ function renderThreads(force){
     }
     return;
   }
+  // When the history exceeds the DOM window and the reader is scrolled up, pin the rendered window to its
+  // current first id so below-only appends never evict the message they are reading.
+  if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey]){
+    const prior=threadNodes[accKey]||[];
+    const atBottom=host.scrollHeight-host.scrollTop-host.clientHeight<80;
+    const firstId=prior.length && prior[0] && prior[0].dataset ? prior[0].dataset.id : '';
+    if(!atBottom && firstId && msgs.some(m=>String(m.id)===firstId)) threadWindowFirst[accKey]=firstId;
+  }
   const win=liveWindowList(msgs, accKey);
   const list=win.list;
   const sig=accKey+'|'+win.start+'|'+list.map(m=>threadMsgSig(m)).join('\u0001');
@@ -2308,6 +2343,14 @@ function renderThreads(force){
   // text grew in place (same id) IS redrawn; and an open thought block keeps its open state across the
   // replacement. Only the changed tail is rebuilt.
   const cached=threadNodes[accKey]||[];
+  // A bottom-anchored window that slides forward drops only its evicted head nodes; the surviving suffix
+  // is still the same DOM so the patch stays incremental.
+  if(list.length && cached.length){
+    const listIds=new Set(list.map(m=>String(m.id||'')));
+    while(cached.length && !listIds.has(cached[0].dataset.id)){
+      const gone=cached.shift(); try{ gone.remove(); }catch(e){}
+    }
+  }
   let keep=0;
   while(keep<list.length && keep<cached.length
         && cached[keep].dataset.id===String(list[keep].id||'')
@@ -2382,6 +2425,12 @@ function transcriptNodeFor(m){
   wrap.appendChild(body);
   return wrap;
 }
+function nodeDetails(n){
+  const ds=[];
+  if(n.matches && n.matches('details')) ds.push(n);
+  if(n.querySelectorAll) n.querySelectorAll('details').forEach(d=>ds.push(d));
+  return ds;
+}
 function renderTranscriptThreads(force){
   const host=$('#threads'); if(!host) return;
   if(!chatSurfaceActive() || chatMode!=='transcript') return;
@@ -2409,14 +2458,25 @@ function renderTranscriptThreads(force){
     } else start=Math.max(0,view.length-THREAD_WINDOW);
     list=view.slice(start);
   }
-  const updated=status==='ready' && !!st && sessionOutputSeq>(st.liveSeq||0);
+  const updated=status==='ready' && !!st && sessionOutputCount()>(st.liveSeq||0);
   const sig='tr|'+sessionId+'|'+((st&&st.fetchId)||'')+'|'+start+'|'+status+'|'+(updated?'u':'')+'|'+(st&&st.truncated?'t':'')+'|'
     +list.map(m=>String(m.id||'')+':'+String(m.kind||'')+':'+String(m.text||'').length+':'+threadSigHash(String(m.text||''))).join('\u0001');
   if(!force && sig===transcriptRenderSig) return;
   transcriptRenderSig=sig;
-  const anchor=host.querySelector('.th-msg') ? captureAnchor(host) : null;
+  const oldOpen={};
+  host.querySelectorAll('[data-id]').forEach(n=>{
+    const ds=nodeDetails(n);
+    if(ds.length) oldOpen[String(n.dataset.id||'')]=ds.map(d=>d.open);
+  });
+  const anchor=host.querySelector('[data-id]') ? captureAnchor(host) : null;
   host.innerHTML='';
   transcriptNodesKey=windowKey;
+  const restoreOpen=(node)=>{
+    const flags=oldOpen[String(node.dataset.id||'')];
+    if(!flags) return;
+    const ds=nodeDetails(node);
+    ds.forEach((d,j)=>{ if(flags[j]) d.open=true; });
+  };
   if(status==='offline' || status==='error' || status==='pending'){
     const d=document.createElement('div'); d.className='th-alt';
     d.textContent=(st && (st.error || st.detail)) || transcriptStatusText(current);
@@ -2452,6 +2512,7 @@ function renderTranscriptThreads(force){
         const node=transcriptNodeFor(m);
         if(!node) continue;
         node.dataset.id=String(m.id||'');
+        restoreOpen(node);
         host.appendChild(node); prevSpeaker=''; continue;
       }
       const speaker=m.kind==='user'?'user':(m.kind==='assistant'?'assistant':'other');
@@ -2460,6 +2521,7 @@ function renderTranscriptThreads(force){
       if(!node) continue;
       node.dataset.id=String(m.id||'');
       node.dataset.sig=String(m.kind||'')+':'+String((m.text||'').length);
+      restoreOpen(node);
       host.appendChild(node);
       if(speaker!=='other') prevSpeaker=speaker;
     }
@@ -5422,8 +5484,9 @@ function sendMouseInput(data){
   return true;
 }
 // Called for every session-output frame (frozen or live) before anything else can swallow it.
-function noteSessionOutput(bytes){
-  sessionOutputSeq++;
+function noteSessionOutput(bytes, name){
+  const key = String(name || current || '');
+  if(key) sessionOutputSeq[key] = (sessionOutputSeq[key] || 0) + 1;
   const r = mouseGuard.ingestOutput(bytes, Date.now());
   if(r.leaked) sendMouseInput(MOUSE_DISABLE_SEQ);
   // The pad's affordance follows the same output stream that moves the arm state: a fresh DECSET can make
@@ -5979,7 +6042,7 @@ function connect(name, isRetry){
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
   current = name; LS.set('mux_last', name); markRead(name); syncUrl(name, prevName);
-  if(prevName && prevName!==name && typeof onChatSessionChange==='function') onChatSessionChange(prevName, name);
+  if(prevName!==name && typeof onChatSessionChange==='function') onChatSessionChange(prevName||'', name);
   $('#empty').style.display='none';
   clearTermWriteQueue();
   autoFreeze=false; selectMode=false; _frozenBuf=[]; _frozenBytes=0; _frozenLost=false;
@@ -6051,7 +6114,7 @@ function connect(name, isRetry){
     sock.onmessage = e => { if(!fresh()) return;
       if(typeof e.data==='string'){ onControl(e.data); return; }     // control frame: shared window size
       const out = new Uint8Array(e.data);
-      noteSessionOutput(out);   // mouse-mode tracking + leak detection, BEFORE the frozen path can swallow it
+      noteSessionOutput(out, name);   // mouse-mode tracking + leak detection, BEFORE the frozen path can swallow it
       if(isFrozen()){ bufferFrozenOutput(out); return; }   // FROZEN for selection: buffer output; a repaint would wipe the highlight
       const wasBottom=atBottom(); enqueueTermWrite(out); muxInstrPaint(); markReadLive();
       // The conversation view reads the buffer, and xterm pauses painting while #term is hidden, so the

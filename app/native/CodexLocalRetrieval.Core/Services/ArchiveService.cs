@@ -5622,7 +5622,8 @@ public sealed partial class ArchiveService
                             if (type == "system" && allRoles && root.TryGetProperty("subtype", out var subtype)
                                 && subtype.GetString() == "compact_boundary")
                             {
-                                var boundary = root.TryGetProperty("content", out var bc) ? bc.GetString() ?? "" : "";
+                                var boundary = root.TryGetProperty("content", out var bc)
+                                    && bc.ValueKind == JsonValueKind.String ? bc.GetString() ?? "" : "";
                                 if (string.IsNullOrWhiteSpace(boundary)) boundary = "Conversation compacted";
                                 list.Add(new ArchiveMessage
                                 {
@@ -5635,20 +5636,45 @@ public sealed partial class ArchiveService
                             isUser = type == "user";
                             if (!allRoles && isUser != wantUser) continue;
                             if (!root.TryGetProperty("message", out var msg)) continue;
-                            if (isUser)
+                            isCompactSummary = isUser && root.TryGetProperty("isCompactSummary", out var cs)
+                                && cs.ValueKind == JsonValueKind.True;
+                            if (isUser && !isCompactSummary)
                             {
                                 if (line.Contains("\"tool_result\"", StringComparison.Ordinal)) continue;   // tool results are role=user but not prompts
                                 if (!ClaudeContentIsRealText(msg)) continue;
                             }
-                            isCompactSummary = isUser && root.TryGetProperty("isCompactSummary", out var cs)
-                                && cs.ValueKind == JsonValueKind.True;
                             text = ClaudeMessageText(msg);
                         }
                         else
                         {
                             if (!root.TryGetProperty("payload", out var payload)) continue;
-                            if ((root.TryGetProperty("type", out var rt) ? rt.GetString() : null) != "event_msg") continue;
+                            var rtype = root.TryGetProperty("type", out var rtp) ? rtp.GetString() : null;
+                            if (rtype == "compacted")
+                            {
+                                if (!allRoles) continue;
+                                var summary = Field(payload, "message");
+                                if (!string.IsNullOrWhiteSpace(summary))
+                                    list.Add(new ArchiveMessage
+                                    {
+                                        Role = "user", Kind = "compaction_summary", Text = summary,
+                                        Timestamp = timestamp, Ordinal = lineOrdinal,
+                                    });
+                                continue;
+                            }
+                            if (rtype != "event_msg") continue;
                             var pt = payload.TryGetProperty("type", out var ptp) ? ptp.GetString() : null;
+                            if (pt == "context_compacted")
+                            {
+                                if (!allRoles) continue;
+                                var boundaryText = Field(payload, "message");
+                                if (string.IsNullOrWhiteSpace(boundaryText)) boundaryText = "Conversation compacted";
+                                list.Add(new ArchiveMessage
+                                {
+                                    Role = "system", Kind = "compaction_boundary", Text = boundaryText,
+                                    Timestamp = timestamp, Ordinal = lineOrdinal,
+                                });
+                                continue;
+                            }
                             if (pt != "user_message" && pt != "agent_message") continue;
                             isUser = pt == "user_message";
                             if (!allRoles && isUser != wantUser) continue;

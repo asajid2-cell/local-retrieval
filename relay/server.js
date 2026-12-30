@@ -3431,8 +3431,8 @@ function normalizeTranscriptMessages(messages) {
     // HAR-56: optional display hints. Older bridges omit them; transcripts stay readable either way.
     if (typeof message.kind === 'string' && /^[a-z0-9_]{1,64}$/.test(message.kind))
       kept.kind = message.kind;
-    if (message.ordinal !== undefined && message.ordinal !== null && Number.isFinite(Number(message.ordinal)))
-      kept.ordinal = Math.trunc(Number(message.ordinal));
+    if (typeof message.ordinal === 'number' && Number.isInteger(message.ordinal) && message.ordinal >= 0)
+      kept.ordinal = message.ordinal;
     return kept;
   });
 }
@@ -3454,7 +3454,7 @@ function transcriptPageProblem(body, sessionId) {
   if (!Number.isInteger(page) || page < 1 || page > pages) return 'page must be an integer in 1..pages';
   if (body.truncated !== undefined && typeof body.truncated !== 'boolean') return 'truncated must be a boolean';
   if (body.totalMessages !== undefined
-    && (!Number.isInteger(Number(body.totalMessages)) || Number(body.totalMessages) < 0))
+    && (typeof body.totalMessages !== 'number' || !Number.isInteger(body.totalMessages) || body.totalMessages < 0))
     return 'totalMessages must be a non-negative integer';
   if (!Array.isArray(body.messages)) return 'messages must be an array';
   for (const message of body.messages) {
@@ -3466,8 +3466,9 @@ function transcriptPageProblem(body, sessionId) {
     if (message.kind !== undefined
       && (typeof message.kind !== 'string' || !/^[a-z0-9_]{1,64}$/.test(message.kind)))
       return 'message kind must be a short lowercase identifier';
-    if (message.ordinal !== undefined && message.ordinal !== null && !Number.isFinite(Number(message.ordinal)))
-      return 'message ordinal must be numeric';
+    if (message.ordinal !== undefined && message.ordinal !== null
+      && (typeof message.ordinal !== 'number' || !Number.isInteger(message.ordinal) || message.ordinal < 0))
+      return 'message ordinal must be a non-negative integer';
   }
   return '';
 }

@@ -318,6 +318,15 @@ test('failed older page cannot silently produce a successful partial transcript'
   await assert.rejects(reader.loadPages('s1'), /transcript page 2 HTTP 503/);
 });
 
+test('a fetch generation rollover during load fails instead of mixing pages', async () => {
+  const reader = loadReader();
+  reader.base = '';
+  const head = { ...PAGE_TWO, fetchId: 'fetch-1' };
+  const older = { ...PAGE_ONE, fetchId: 'fetch-2' };
+  reader.fetch = async url => ({ ok: true, json: async () => url.includes('?page=2') ? older : head });
+  await assert.rejects(reader.loadPages('s1'), /transcript changed while loading/);
+});
+
 // ==== 4. the page itself, and its entry points ======================================================
 
 test('reader.html is a standalone owner-gated page wired to reader.js', () => {

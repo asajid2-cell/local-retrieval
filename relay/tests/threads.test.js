@@ -495,3 +495,23 @@ test('transcriptMessages recognises legacy compaction text without wire kind/ord
   assert.ok(out.every(m => m.id), 'every message carries a stable id');
   assert.equal(T.transcriptMessages([]).length, 0);
 });
+
+test('transcriptMessages prefers ordinals, ignores zero/empty timestamps, and drops pages missing the fetch generation', () => {
+  const T = load();
+  const pages = [
+    { page: 1, pages: 1, fetchId: 'f1', messages: [
+      { role: 'assistant', text: 'second by ordinal', ts: 0, ordinal: 2 },
+      { role: 'user', text: 'first by ordinal', ts: '', ordinal: 1 },
+      { role: 'assistant', text: 'third with bad ordinal string', ts: 500, ordinal: '' },
+    ] },
+    { page: 1, pages: 1, fetchId: '', messages: [{ role: 'user', text: 'missing generation page' }] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.text), [
+    'first by ordinal', 'second by ordinal', 'third with bad ordinal string',
+  ]);
+  assert.deepEqual(Array.from(out, m => m.id), ['o1', 'o2', 'p1i2']);
+  assert.equal(out[0].ts, null, 'empty ts is null, not coerced to 0');
+  assert.equal(out[1].ts, null, 'zero ts from the bridge is a missing timestamp');
+  assert.equal(out[2].ordinal, null, 'empty ordinal string is not ordinal 0');
+});
