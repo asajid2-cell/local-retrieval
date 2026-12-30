@@ -450,3 +450,68 @@ test('picker extraction works for non-first selection and alternate-screen menus
   const footer = T.inspectScreen(LIVE_FOOTER, 'normal');
   assert.match(footer.chrome.footerTasks, /171 tasks/);
 });
+
+test('transcriptMessages orders pages oldest-first, carries wire kinds/ordinals, and flags compactions', () => {
+  const T = load();
+  // Page 1 is newest; page 2 holds older messages. Ordinals are file line indexes and must key the ids.
+  const pages = [
+    { page: 1, pages: 2, fetchId: 'f1', messages: [
+      { role: 'assistant', text: 'after compaction', ts: 2000, ordinal: 12 },
+      { role: 'system', text: 'Conversation compacted', ts: 500, ordinal: 10, kind: 'compaction_boundary' },
+    ] },
+    { page: 2, pages: 2, fetchId: 'f1', messages: [
+      { role: 'user', text: 'before compaction', ts: 1000, ordinal: 1 },
+      { role: 'user', text: 'This session is being continued from a previous conversation that ran out of context.',
+        ts: 1500, ordinal: 11, kind: 'compaction_summary' },
+      { role: 'tool', text: 'tool output', ts: 1600, ordinal: 13 },
+    ] },
+    // A page from a different fetch generation must never be mixed into this view.
+    { page: 2, pages: 2, fetchId: 'f2', messages: [{ role: 'user', text: 'stale generation', ordinal: 99 }] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.kind), [
+    'user', 'compaction_summary', 'tool', 'compaction_boundary', 'assistant',
+  ]);
+  assert.deepEqual(Array.from(out, m => m.id), ['o1', 'o11', 'o13', 'o10', 'o12']);
+  assert.equal(out[1].text, 'This session is being continued from a previous conversation that ran out of context.');
+  assert.ok(!out.some(m => m.text === 'stale generation'), 'other fetch generation must be dropped');
+});
+
+test('transcriptMessages recognises legacy compaction text without wire kind/ordinal and keeps id ordering stable', () => {
+  const T = load();
+  const pages = [
+    { page: 1, pages: 1, messages: [
+      { role: 'system', text: 'context compacted' },
+      { role: 'user', text: 'This session is being continued from a previous conversation.' },
+      { role: 'human', text: 'hello' },
+      { role: 'weird', text: 'note' },
+      { role: 'assistant', text: '   ' },
+    ] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.kind), ['compaction_boundary', 'compaction_summary', 'user', 'other']);
+  assert.equal(out[0].text, 'context compacted');
+  assert.equal(out[2].role, 'user', 'human normalizes to user');
+  assert.ok(out.every(m => m.id), 'every message carries a stable id');
+  assert.equal(T.transcriptMessages([]).length, 0);
+});
+
+test('transcriptMessages prefers ordinals, ignores zero/empty timestamps, and drops pages missing the fetch generation', () => {
+  const T = load();
+  const pages = [
+    { page: 1, pages: 1, fetchId: 'f1', messages: [
+      { role: 'assistant', text: 'second by ordinal', ts: 0, ordinal: 2 },
+      { role: 'user', text: 'first by ordinal', ts: '', ordinal: 1 },
+      { role: 'assistant', text: 'third with bad ordinal string', ts: 500, ordinal: '' },
+    ] },
+    { page: 1, pages: 1, fetchId: '', messages: [{ role: 'user', text: 'missing generation page' }] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.text), [
+    'first by ordinal', 'second by ordinal', 'third with bad ordinal string',
+  ]);
+  assert.deepEqual(Array.from(out, m => m.id), ['o1', 'o2', 'p1i2']);
+  assert.equal(out[0].ts, null, 'empty ts is null, not coerced to 0');
+  assert.equal(out[1].ts, null, 'zero ts from the bridge is a missing timestamp');
+  assert.equal(out[2].ordinal, null, 'empty ordinal string is not ordinal 0');
+});

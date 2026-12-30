@@ -192,20 +192,40 @@
   }
   READER.readHealth = readHealth;
 
-  async function loadPages(sessionId) {
-    const url = apiBase() + '/api/transcripts/' + encodeURIComponent(sessionId);
+  async function loadPages(sessionId, onPage, options) {
+    const fetchId = options && options.fetchId ? String(options.fetchId) : '';
+    const url = apiBase() + '/api/transcripts/' + encodeURIComponent(sessionId)
+      + (fetchId ? '?fetchId=' + encodeURIComponent(fetchId) : '');
     const first = await theFetch()(url, { headers: JSON_HEADERS });
     if (first && first.status === 404) return { pages: [], expired: true };
     if (!first || !first.ok) throw new Error('transcript HTTP ' + (first && first.status));
     const head = await first.json();
     const pages = [head];
+    if (typeof onPage === 'function') { try { onPage(head, 1); } catch (error) { /* progressive render is best-effort */ } }
     const rest = (Array.isArray(head.availablePages) ? head.availablePages : []).filter(p => p !== head.page);
+    const headGen = String(head.fetchId || '');
+    let arrived = 1;
     for (const page of rest) {
-      const response = await theFetch()(url + '?page=' + encodeURIComponent(page), { headers: JSON_HEADERS });
+      const response = await theFetch()(url + (fetchId ? '&' : '?') + 'page=' + encodeURIComponent(page), { headers: JSON_HEADERS });
       if (!response || !response.ok) throw new Error('transcript page ' + page + ' HTTP ' + (response && response.status));
-      pages.push(await response.json());
+      const loaded = await response.json();
+      // A newer fetch can replace the capture mid-load; never mix generations into a silent partial.
+      if (String((loaded && loaded.fetchId) || '') !== headGen)
+        throw new Error('transcript changed while loading; press Refresh');
+      pages.push(loaded);
+      arrived++;
+      if (typeof onPage === 'function') { try { onPage(loaded, arrived); } catch (error) { /* best-effort */ } }
     }
-    return { pages, sessionId: head.sessionId, totalPages: head.pages, expiresAt: head.expiresAt };
+    return {
+      pages, sessionId: head.sessionId, totalPages: head.pages, expiresAt: head.expiresAt,
+      fetchId: head.fetchId || '', truncated: !!head.truncated,
+      incomplete: Number(head.pages || 0) > pages.length,
+      before: Number(head.before) || 0,
+      prefixFingerprint: String(head.prefixFingerprint || ''),
+      sourcePrefixFingerprint: String(head.sourcePrefixFingerprint || ''),
+      requestedBefore: Number(head.requestedBefore) || 0,
+      totalMessages: Number.isFinite(Number(head.totalMessages)) ? Number(head.totalMessages) : 0,
+    };
   }
   READER.loadPages = loadPages;
 
@@ -277,8 +297,10 @@
     if (!principalAuth) return { ok: false, error: 'Transcript authorization unavailable; no fetch was requested.' };
     let response;
     try {
+      const command = { type: 'transcriptfetch', sessionId: String(sessionId), principalAuth };
+      if (Number.isInteger(opts.before) && opts.before > 0) command.before = opts.before;
       response = await thePost()(apiBase() + '/api/app-commands',
-        { type: 'transcriptfetch', sessionId: String(sessionId), principalAuth },
+        command,
         'transcript-read');
     } catch (error) {
       return { ok: false, error: String((error && error.message) || error) };
@@ -294,7 +316,9 @@
     if (!settled) return { ok: false, requested: true, pending: true, id: queued && queued.id };
     if (settled.status !== 'done') return { ok: false, requested: true, failed: true, detail: String(settled.detail || '') };
 
-    const loaded = await loadPages(sessionId);
+    const loaded = await loadPages(sessionId, undefined, { fetchId: queued && queued.id });
+    if (loaded && loaded.expired)
+      return { ok: false, expired: true, error: 'This transcript capture was superseded or expired — press Refresh again.' };
     return { ok: true, verified: true, detail: String(settled.detail || ''), ...loaded };
   }
   READER.refresh = refresh;

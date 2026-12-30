@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -79,12 +80,15 @@ public static class TranscriptFetchProjection
 
     public sealed record TranscriptPage(int Page, int Pages, int MessageCount, string Json);
 
-    // Pack newest-first into <=MaxPageBytes pages, at most MaxPages of them.
+    // Pack newest-first into <=MaxPageBytes pages, at most MaxPages of them. `before` is the older-history
+    // cursor: when set, only the prefix messages[0..before) is eligible, so a subsequent fetch can page back
+    // through everything older than the first batch. `before` in the JSON output is the next cursor (0 = end).
     public static IReadOnlyList<TranscriptPage> BuildPages(
         string sessionId,
         string fetchId,
         IReadOnlyList<ArchiveMessage>? messages,
-        bool redact)
+        bool redact,
+        int? before = null)
     {
         var clean = new List<WireMessage>();
         foreach (var m in messages ?? (IReadOnlyList<ArchiveMessage>)Array.Empty<ArchiveMessage>())
@@ -92,14 +96,21 @@ public static class TranscriptFetchProjection
             var text = m?.Text ?? "";
             if (string.IsNullOrWhiteSpace(text)) continue;
             if (redact) text = SecretRedactor.Scrub(text);
-            clean.Add(new WireMessage(NormalizeRole(m!.Role), text,
-                DateTimeOffset.TryParse(m.Timestamp, out var timestamp) ? timestamp.ToUnixTimeMilliseconds() : 0));
+            var kind = (m!.Kind ?? "").Trim().ToLowerInvariant();
+            var wireKind = string.IsNullOrEmpty(kind) || kind == "user" || kind == "assistant" ? null : kind;
+            long? ordinal = m.Ordinal >= 0 ? m.Ordinal : null;
+            clean.Add(new WireMessage(NormalizeRole(m.Role), text,
+                DateTimeOffset.TryParse(m.Timestamp, out var timestamp) ? timestamp.ToUnixTimeMilliseconds() : 0,
+                wireKind, ordinal));
         }
 
         // Walk oldest->newest is wrong for a newest-first page 1: fill from the END backwards, so the
-        // last page we fill is the oldest and it is the one that gets dropped at the cap.
+        // last page we fill is the oldest and it is the one that gets dropped at the cap. With an older
+        // cursor, start at the end of the requested prefix instead of the end of the whole chat.
+        var limit = before.HasValue ? Math.Max(0, Math.Min(before.Value, clean.Count)) : clean.Count;
+        var sourcePrefixFingerprint = PrefixFingerprint(clean, limit);
         var slices = new List<List<WireMessage>>();
-        var index = clean.Count - 1;
+        var index = limit - 1;
         while (index >= 0 && slices.Count < MaxPages)
         {
             var slice = new List<WireMessage>();
@@ -117,8 +128,14 @@ public static class TranscriptFetchProjection
             slices.Add(slice);
         }
 
-        // Publish an authoritative empty capture so an older parked transcript is replaced.
+        // An authoritative empty capture so an older parked transcript is replaced.
         if (slices.Count == 0) slices.Add(new List<WireMessage>());
+        // Completeness metadata: `truncated` means older messages remain beyond this batch; `before` is the
+        // cursor (count of older messages still available) for the next older-history pagination request.
+        var nextBefore = index + 1;
+        var truncated = nextBefore > 0;
+        var prefixFingerprint = PrefixFingerprint(clean, nextBefore);
+        var totalMessages = clean.Count;
         var pages = new List<TranscriptPage>(slices.Count);
         for (var i = 0; i < slices.Count; i++)
         {
@@ -129,6 +146,11 @@ public static class TranscriptFetchProjection
                 fetchId,
                 page = i + 1,
                 pages = slices.Count,
+                truncated,
+                before = nextBefore,
+                prefixFingerprint,
+                sourcePrefixFingerprint,
+                totalMessages,
                 messages = slices[i],
             });
             pages.Add(new TranscriptPage(i + 1, slices.Count, slices[i].Count, json));
@@ -150,15 +172,47 @@ public static class TranscriptFetchProjection
     private sealed record WireMessage(
         [property: System.Text.Json.Serialization.JsonPropertyName("role")] string Role,
         [property: System.Text.Json.Serialization.JsonPropertyName("text")] string Text,
-        [property: System.Text.Json.Serialization.JsonPropertyName("ts")] long Ts);
+        [property: System.Text.Json.Serialization.JsonPropertyName("ts")] long Ts,
+        [property: System.Text.Json.Serialization.JsonPropertyName("kind")]
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Kind = null,
+        [property: System.Text.Json.Serialization.JsonPropertyName("ordinal")]
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? Ordinal = null);
 
     private static string NormalizeRole(string? role)
-        => string.Equals(role, "user", StringComparison.OrdinalIgnoreCase) ? "user" : "assistant";
+    {
+        var r = (role ?? "").Trim().ToLowerInvariant();
+        if (r == "user") return "user";
+        if (r == "system") return "system";
+        return "assistant";
+    }
 
     // Serialized cost of one message inside the array, measured on the real encoder so escaping
     // (newlines, quotes, non-ASCII) is counted rather than estimated.
     private static int MessageBytes(WireMessage m)
         => Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(m));
+
+    // A stable digest of the unreturned older prefix: it binds each cursor to the exact source prefix the
+    // previous batch saw, so a shortened or rewritten archive is rejected rather than skipped silently.
+    private static string PrefixFingerprint(List<WireMessage> clean, int count)
+    {
+        var n = Math.Max(0, Math.Min(count, clean.Count));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Feed(string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value ?? "");
+            hash.AppendData(BitConverter.GetBytes(bytes.Length));
+            hash.AppendData(bytes);
+        }
+        Feed("prefix:" + n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        for (var i = 0; i < n; i++)
+        {
+            var m = clean[i];
+            Feed(m.Role); Feed(m.Text);
+            Feed(m.Ts.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Feed(m.Kind ?? ""); Feed(m.Ordinal?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "");
+        }
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    }
 
     private static int EnvelopeOverhead(string sessionId, string fetchId)
         => Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new
@@ -168,6 +222,11 @@ public static class TranscriptFetchProjection
             fetchId,
             page = MaxPages,
             pages = MaxPages,
+            truncated = true,
+            before = int.MaxValue,
+            prefixFingerprint = new string('f', 64),
+            sourcePrefixFingerprint = new string('f', 64),
+            totalMessages = int.MaxValue,
             messages = Array.Empty<WireMessage>(),
         })) + 16;   // slack for the growing digits/brackets
 

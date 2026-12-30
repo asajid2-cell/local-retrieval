@@ -251,6 +251,15 @@ test('TRUST: a bridge-acked failure surfaces as failure, with its detail', async
   assert.match(result.detail, /session log not found/);
 });
 
+test('refresh treats an expired/superseded exact-fetch capture as failure, not empty success', async () => {
+  const { reader } = harness({ noPages: true });
+  const result = await reader.refresh('s1', { timeoutMs: 30000, intervalMs: 1000 });
+  assert.equal(result.ok, false, 'missing exact-fetch pages cannot be reported as success');
+  assert.equal(result.expired, true);
+  assert.equal(result.verified, undefined);
+  assert.match(result.error, /superseded or expired/);
+});
+
 test('refresh does not enqueue anything while the PC bridge is offline', async () => {
   const { reader, calls } = harness({ bridgeLive: false });
   const result = await reader.refresh('s1', { timeoutMs: 30000, intervalMs: 1000 });
@@ -316,6 +325,27 @@ test('failed older page cannot silently produce a successful partial transcript'
     ? { ok: false, status: 503 }
     : { ok: true, json: async () => PAGE_TWO };
   await assert.rejects(reader.loadPages('s1'), /transcript page 2 HTTP 503/);
+});
+
+test('a fetch generation rollover during load fails instead of mixing pages', async () => {
+  const reader = loadReader();
+  reader.base = '';
+  const head = { ...PAGE_TWO, fetchId: 'fetch-1' };
+  const older = { ...PAGE_ONE, fetchId: 'fetch-2' };
+  reader.fetch = async url => ({ ok: true, json: async () => url.includes('?page=2') ? older : head });
+  await assert.rejects(reader.loadPages('s1'), /transcript changed while loading/);
+});
+
+test('loadPages reports a capture with missing pages as incomplete and carries the older cursor', async () => {
+  const reader = loadReader();
+  reader.base = '';
+  const head = { ...PAGE_TWO, pages: 3, availablePages: [1], before: 41 };
+  reader.fetch = async () => ({ ok: true, json: async () => head });
+  const view = await reader.loadPages('s1');
+  assert.equal(view.pages.length, 1);
+  assert.equal(view.totalPages, 3);
+  assert.equal(view.incomplete, true);
+  assert.equal(view.before, 41);
 });
 
 // ==== 4. the page itself, and its entry points ======================================================

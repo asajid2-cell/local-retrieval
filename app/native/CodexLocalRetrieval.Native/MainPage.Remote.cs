@@ -789,7 +789,8 @@ public sealed partial class MainPage
                 var session = _archive.ResolveSessionByIdOrAlias(sessionId, c.tool);
                 if (session is null) return (false, "chat not in this app's archive");
                 var messages = await _archive.ExtractReaderMessagesAsync(session, "all", captureDeadline.Token);
-                pages = TranscriptFetchProjection.BuildPages(sessionId, c.id, messages, redact);
+                var olderCursor = c.before is int bv && bv > 0 ? bv : (int?)null;
+                pages = TranscriptFetchProjection.BuildPages(sessionId, c.id, messages, redact, olderCursor);
             }
             finally { _syncGate.Release(); }
         }
@@ -841,6 +842,7 @@ public sealed partial class MainPage
         public string type { get; set; } = "";
         public string replayPolicy { get; set; } = "";
         public string? sessionId { get; set; }
+        public int? before { get; set; }
         public string? tool { get; set; }
         public int pid { get; set; }
         public string? generationId { get; set; }

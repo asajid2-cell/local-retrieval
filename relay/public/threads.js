@@ -743,11 +743,90 @@
     return counts;
   }
 
+  // Archive transcript pages (the full chat from the PC archive) are a different shape from the live
+  // terminal screen: newest-first page numbers, role/text/ts messages, and optional compaction markers.
+  // This turns them into the same ordered, labelled message list the Live renderer uses, including
+  // compaction boundaries, so the chat surface can show full history cleanly. Legacy pages carry no
+  // kind/ordinal: the Claude compaction preamble arrives as an ordinary user turn and is recognised by
+  // its text. Pages from different fetch generations are never mixed.
+  var COMPACTION_PREAMBLE = /^\s*This session is being continued from a previous conversation\b/i;
+  var COMPACTION_MARK = /^\s*(?:context compacted|conversation compacted|conversation summarized)\b/i;
+  function normalizeTranscriptRole(role) {
+    var r = String(role == null ? '' : role).trim().toLowerCase();
+    if (r === 'human') return 'user';
+    if (r === 'ai' || r === 'model' || r === 'agent' || r === 'claude' || r === 'codex') return 'assistant';
+    if (r === 'tool' || r === 'tool_use' || r === 'tool_result' || r === 'function' || r === 'function_call') return 'tool';
+    if (r === 'user' || r === 'assistant' || r === 'system') return r;
+    return 'other';
+  }
+  function transcriptMessages(pages) {
+    var list = Array.isArray(pages) ? pages : [];
+    var gen = '';
+    for (var g = 0; g < list.length; g++) {
+      var fid = list[g] && list[g].fetchId;
+      if (fid) { gen = String(fid); break; }
+    }
+    var flat = [];
+    list.forEach(function (page, pageIndex) {
+      if (!page || !Array.isArray(page.messages)) return;
+      // Once a generation is known, a page without that fetchId must not leak into it.
+      if (gen && String(page.fetchId || '') !== gen) return;
+      var number = Number.isFinite(Number(page.page)) ? Number(page.page) : (pageIndex + 1);
+      page.messages.forEach(function (message, index) {
+        if (!message || typeof message !== 'object') return;
+        var role = normalizeTranscriptRole(message.role);
+        var rawKind = String(message.kind || '').trim().toLowerCase();
+        var text = String(message.text == null ? '' : message.text);
+        var kind;
+        if (rawKind === 'compaction' || rawKind === 'compaction_boundary' || rawKind === 'compaction-boundary') kind = 'compaction_boundary';
+        else if (rawKind === 'compaction_summary' || rawKind === 'compaction-summary') kind = 'compaction_summary';
+        else if (role === 'system' && (COMPACTION_MARK.test(text) || /(?:context|conversation)\s+compact|conversation\s+summarized/i.test(text))) kind = 'compaction_boundary';
+        else if (role === 'user' && COMPACTION_PREAMBLE.test(text)) kind = 'compaction_summary';
+        else if (role === 'user') kind = 'user';
+        else if (role === 'assistant') kind = 'assistant';
+        else if (role === 'tool') kind = 'tool';
+        else if (role === 'system') kind = 'system';
+        else kind = 'other';
+        if (kind === 'compaction_boundary') {
+          var label = text.trim() || 'Conversation compacted';
+          if (label.length > 90) label = label.slice(0, 87) + '\u2026';
+          text = label;
+        }
+        if (!text.trim() && kind !== 'compaction_boundary') return;
+        // null/'' must not coerce to 0 (a real ts of 0 is a missing timestamp from the bridge).
+        var rawOrdinal = message.ordinal;
+        var ordNum = rawOrdinal === null || rawOrdinal === undefined || rawOrdinal === '' ? NaN : Number(rawOrdinal);
+        var ordinal = Number.isFinite(ordNum) && ordNum >= 0 ? ordNum : null;
+        var rawTs = message.ts;
+        var tsNum = rawTs === null || rawTs === undefined || rawTs === '' ? NaN : Number(rawTs);
+        var ts = Number.isFinite(tsNum) && tsNum > 0 ? tsNum : null;
+        var id = ordinal !== null ? ('o' + ordinal) : ('p' + number + 'i' + index);
+        flat.push({ id: id, page: number, seq: index,
+                    ts: ts, role: role, kind: kind, text: text, ordinal: ordinal });
+      });
+    });
+    // Page 1 is newest, so descending page order is oldest-first. Within a page, the bridge's line
+    // ordinal is the most reliable order; positive ts is the fallback, then original array order.
+    flat.sort(function (a, b) {
+      if (a.page !== b.page) return b.page - a.page;
+      if (a.ordinal !== null && b.ordinal !== null && a.ordinal !== b.ordinal) return a.ordinal - b.ordinal;
+      if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return a.ts - b.ts;
+      return a.seq - b.seq;
+    });
+    var seen = {};
+    for (var i = 0; i < flat.length; i++) {
+      var base = flat[i].id, n = 1;
+      while (seen[flat[i].id]) flat[i].id = base + '-' + (n++);
+      seen[flat[i].id] = true;
+    }
+    return flat;
+  }
+
   // THE SEGMENTER AND THE PAGE ARE ONE BUILD. The page decides how to read a leaf carousel out of these
   // rows, and this file is what reads it; a page from one build with a segmenter from another silently
   // draws the old parse as if it were current - merged chips, taps on the wrong leaf, and no error
   // anywhere. The page refuses leaf chips unless this matches its own stamp, so the two can never drift.
-  var BUILD = '2026-12-14-prompt-bar-16px';
+  var BUILD = '2026-12-30-har56-chat-modes';
 
   global.MuxThreads = {
     BUILD: BUILD,
@@ -763,6 +842,8 @@
     summarize: summarize,
     chromeStart: chromeStart,
     grouped: grouped,
+    transcriptMessages: transcriptMessages,
+    normalizeTranscriptRole: normalizeTranscriptRole,
     LEAD: LEAD,
   };
 })(window);

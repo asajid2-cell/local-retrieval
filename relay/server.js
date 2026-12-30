@@ -2854,6 +2854,7 @@ function commandOutcomeDetail(type, status, onPc = false, uncertain = false, pcD
     } : {}),
     takeover: !!c.takeover,
     principalAuth: principalAuthEnvelope(c.principalAuth),
+    ...(type === 'transcriptfetch' && Number.isInteger(c.before) && c.before > 0 ? { before: c.before } : {}),
     ts: Number(c.ts) || 0,
     status,
     detail: commandOutcomeDetail(
@@ -2948,6 +2949,7 @@ function enqueueAppCommand(b) {
                   deckId: startChatFields.deckId,
                 } : {}),
                 principalAuth: principalAuthEnvelope(b.principalAuth),
+                ...(type === 'transcriptfetch' && Number.isInteger(b.before) && b.before > 0 ? { before: b.before } : {}),
                 ts: Date.now(), status: 'pending', detail: '', uncertain: false,
                 doneAt: 0, leaseOwner: '', leaseToken: '', leaseExpiresAt: 0, attempt: 0 };
   if (COMMAND_REQUIRES_PRINCIPAL_AUTH.has(type) && !cmd.principalAuth) {
@@ -3026,6 +3028,9 @@ app.post('/api/app-commands', (req, res) => {     // web (owner) enqueues
   if (b.type === 'kill' && !b.sessionId && !b.pid) return res.status(400).json({ error: 'sessionId or pid required' });
   if (b.type === 'transcript' && !b.sessionId) return res.status(400).json({ error: 'sessionId required' });
   if (b.type === 'transcriptfetch' && !b.sessionId) return res.status(400).json({ error: 'sessionId required' });
+  if (b.type === 'transcriptfetch' && Object.prototype.hasOwnProperty.call(b, 'before')
+    && (typeof b.before !== 'number' || !Number.isInteger(b.before) || b.before < 0))
+    return res.status(400).json({ error: 'before must be a non-negative integer' });
   if (b.type === 'transcriptfetch' && !validTranscriptGrant(b.principalAuth, b.sessionId, req))
     return res.status(403).json({ error: 'valid owner transcript grant required' });
   if (b.type === 'fetchfile' && !b.uploadId) return res.status(400).json({ error: 'uploadId required' });
@@ -3412,6 +3417,13 @@ let _transcripts = [];
     bytes: Number(record.bytes) || 0,
     updatedAt: Number(record.updatedAt) || 0,
     expiresAt: Number(record.expiresAt) || 0,
+    truncated: record.truncated === true,
+    before: Number.isFinite(Number(record.before)) ? Math.max(0, Math.trunc(Number(record.before))) : 0,
+    requestedBefore: Number.isFinite(Number(record.requestedBefore)) ? Math.max(0, Math.trunc(Number(record.requestedBefore))) : 0,
+    commandTs: Number.isFinite(Number(record.commandTs)) ? Math.max(0, Number(record.commandTs)) : 0,
+    prefixFingerprint: typeof record.prefixFingerprint === 'string' ? record.prefixFingerprint : '',
+    sourcePrefixFingerprint: typeof record.sourcePrefixFingerprint === 'string' ? record.sourcePrefixFingerprint : '',
+    totalMessages: Number.isFinite(Number(record.totalMessages)) ? Math.max(0, Math.trunc(Number(record.totalMessages))) : 0,
     pageList: (Array.isArray(record.pageList) ? record.pageList : [])
       .filter(page => page && typeof page === 'object' && Number.isInteger(Number(page.page)))
       .map(page => ({
@@ -3426,6 +3438,11 @@ function normalizeTranscriptMessages(messages) {
     const kept = { role: String(message.role || ''), text: String(message.text || '') };
     if (message.ts !== undefined && message.ts !== null && Number.isFinite(Number(message.ts)))
       kept.ts = Number(message.ts);
+    // HAR-56: optional display hints. Older bridges omit them; transcripts stay readable either way.
+    if (typeof message.kind === 'string' && /^[a-z0-9_]{1,64}$/.test(message.kind))
+      kept.kind = message.kind;
+    if (typeof message.ordinal === 'number' && Number.isInteger(message.ordinal) && message.ordinal >= 0)
+      kept.ordinal = message.ordinal;
     return kept;
   });
 }
@@ -3445,6 +3462,20 @@ function transcriptPageProblem(body, sessionId) {
   if (!Number.isInteger(pages) || pages < 1 || pages > TRANSCRIPT_MAX_PAGES)
     return 'pages must be an integer in 1..' + TRANSCRIPT_MAX_PAGES;
   if (!Number.isInteger(page) || page < 1 || page > pages) return 'page must be an integer in 1..pages';
+  if (body.truncated !== undefined && typeof body.truncated !== 'boolean') return 'truncated must be a boolean';
+  if (body.fetchId !== undefined && typeof body.fetchId !== 'string') return 'fetchId must be a string';
+  if (body.prefixFingerprint !== undefined
+    && (typeof body.prefixFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(body.prefixFingerprint)))
+    return 'prefixFingerprint must be a 64-char hex digest';
+  if (body.sourcePrefixFingerprint !== undefined
+    && (typeof body.sourcePrefixFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(body.sourcePrefixFingerprint)))
+    return 'sourcePrefixFingerprint must be a 64-char hex digest';
+  if (body.before !== undefined
+    && (typeof body.before !== 'number' || !Number.isInteger(body.before) || body.before < 0))
+    return 'before must be a non-negative integer';
+  if (body.totalMessages !== undefined
+    && (typeof body.totalMessages !== 'number' || !Number.isInteger(body.totalMessages) || body.totalMessages < 0))
+    return 'totalMessages must be a non-negative integer';
   if (!Array.isArray(body.messages)) return 'messages must be an array';
   for (const message of body.messages) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) return 'each message must be an object';
@@ -3452,14 +3483,21 @@ function transcriptPageProblem(body, sessionId) {
     if (typeof message.text !== 'string') return 'each message needs text';
     if (message.ts !== undefined && message.ts !== null && !Number.isFinite(Number(message.ts)))
       return 'message ts must be numeric';
+    if (message.kind !== undefined
+      && (typeof message.kind !== 'string' || !/^[a-z0-9_]{1,64}$/.test(message.kind)))
+      return 'message kind must be a short lowercase identifier';
+    if (message.ordinal !== undefined && message.ordinal !== null
+      && (typeof message.ordinal !== 'number' || !Number.isInteger(message.ordinal) || message.ordinal < 0))
+      return 'message ordinal must be a non-negative integer';
   }
   return '';
 }
 // The fetch that asked for this session, if it is still inside the retention window. No request, no store.
-function authorizingTranscriptFetch(sessionId, now = Date.now()) {
+function authorizingTranscriptFetch(sessionId, now = Date.now(), fetchId = '') {
   return _commands
     .filter(command => command.type === 'transcriptfetch'
       && command.sessionId === sessionId
+      && (!fetchId || command.id === fetchId)
       && now - (Number(command.ts) || 0) <= TRANSCRIPT_TTL_MS)
     .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0))[0] || null;
 }
@@ -3470,20 +3508,31 @@ function transcriptPushToken(command) {
 }
 function transcriptPushAuthority(sessionId, token) {
   if (!COMMAND_BRIDGE_TOKEN || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return null;
-  const command = authorizingTranscriptFetch(sessionId);
-  if (!command || command.status !== 'leased' || command.leaseExpiresAt <= Date.now()
-      || !(command.principalAuth?.expiresAt > Date.now())) return null;
-  const grant = command.principalAuth;
-  if (grant.scheme !== 'mux-owner-read-v1' || grant.intent !== 'archive.read'
-      || grant.sessionId !== sessionId || typeof grant.proof !== 'string'
-      || !/^[a-f0-9]{64}$/.test(grant.proof)
-      || !crypto.timingSafeEqual(Buffer.from(grant.proof), Buffer.from(transcriptGrantProof(grant)))) return null;
-  return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(transcriptPushToken(command))) ? command : null;
+  // The token is minted per command, so resolve the exact command by token instead of picking the newest
+  // transcriptfetch for the session; a stale page upload can never ride a newer command's identity.
+  const candidates = _commands
+    .filter(command => command.type === 'transcriptfetch'
+      && command.sessionId === sessionId
+      && Date.now() - (Number(command.ts) || 0) <= TRANSCRIPT_TTL_MS)
+    .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
+  for (const command of candidates) {
+    if (command.status !== 'leased' || command.leaseExpiresAt <= Date.now()
+        || !(command.principalAuth?.expiresAt > Date.now())) continue;
+    const grant = command.principalAuth;
+    if (grant.scheme !== 'mux-owner-read-v1' || grant.intent !== 'archive.read'
+        || grant.sessionId !== sessionId || typeof grant.proof !== 'string'
+        || !/^[a-f0-9]{64}$/.test(grant.proof)
+        || !crypto.timingSafeEqual(Buffer.from(grant.proof), Buffer.from(transcriptGrantProof(grant)))) continue;
+    const expected = transcriptPushToken(command);
+    if (token.length === expected.length && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected)))
+      return command;
+  }
+  return null;
 }
 app.post('/api/transcripts/:sessionId', (req, res) => {
   if (!COMMAND_BRIDGE_TOKEN) return res.status(503).json({ error: 'transcript bridge credential is not configured' });
-  if (!transcriptPushAuthority(req.params.sessionId, req.headers[TRANSCRIPT_BRIDGE_HEADER]))
-    return res.status(403).json({ error: 'scoped transcript bridge credential required' });
+  const authorized = transcriptPushAuthority(req.params.sessionId, req.headers[TRANSCRIPT_BRIDGE_HEADER]);
+  if (!authorized) return res.status(403).json({ error: 'scoped transcript bridge credential required' });
   const sessionId = opaqueIdentity(req.params.sessionId);
   if (!sessionId) return res.status(400).json({ error: 'invalid session identity' });
   const body = req.body;
@@ -3493,12 +3542,13 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
   const problem = transcriptPageProblem(body, sessionId);
   if (problem) return res.status(400).json({ error: problem });
   const now = Date.now();
-  const authorizing = authorizingTranscriptFetch(sessionId, now);
-  if (!authorizing) return res.status(409).json({ error: 'no live transcriptfetch request for this session' });
+  if (body.fetchId !== undefined && body.fetchId !== authorized.id)
+    return res.status(409).json({ error: 'fetchId does not match the authorized transcript fetch' });
+  const authorizing = authorized;
   const others = liveTranscripts(now).filter(record => record.sessionId !== sessionId);
-  const prior = liveTranscripts(now).find(record => record.sessionId === sessionId);
+  const prior = liveTranscripts(now).find(record => record.sessionId === sessionId && record.fetchId === authorizing.id);
   // A different authorizing fetch (or a re-page) means the old capture is stale — keep only the newest.
-  const reuse = prior && prior.fetchId === authorizing.id && prior.pages === Number(body.pages);
+  const reuse = prior && prior.pages === Number(body.pages);
   const stored = { page: Number(body.page), bytes: 0, messages: normalizeTranscriptMessages(body.messages) };
   stored.bytes = Buffer.byteLength(JSON.stringify(stored), 'utf8');
   const pageList = (reuse ? prior.pageList : []).filter(page => page.page !== stored.page).concat([stored])
@@ -3506,17 +3556,48 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
   const bytes = pageList.reduce((sum, page) => sum + (Number(page.bytes) || 0), 0);
   if (bytes > TRANSCRIPT_MAX_SESSION_BYTES)
     return res.status(413).json({ error: 'transcript exceeds the per-session byte budget' });
+  const requestedBefore = Number(authorizing.before) || 0;
+  const authorizingTs = Number(authorizing.ts) || 0;
+  const headPrior = liveTranscripts(now).find(entry =>
+    entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) === 0
+    && entry.fetchId !== authorizing.id);
+  if (requestedBefore === 0 && headPrior && (Number(headPrior.commandTs) || 0) > authorizingTs)
+    return res.status(409).json({ error: 'stale head transcript upload does not supersede a newer capture' });
+  const sidePrior = liveTranscripts(now).find(entry =>
+    entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) > 0
+    && entry.fetchId !== authorizing.id);
+  if (requestedBefore > 0 && sidePrior && (Number(sidePrior.commandTs) || 0) > authorizingTs)
+    return res.status(409).json({ error: 'stale older-history upload does not supersede a newer batch' });
   const record = {
     sessionId,
     fetchId: authorizing.id,
+    requestedBefore,
+    commandTs: authorizingTs,
     pages: Number(body.pages),
     bytes,
-    updatedAt: now,
-    expiresAt: now + TRANSCRIPT_TTL_MS,
+    truncated: body.truncated === true,
+    before: typeof body.before === 'number' && Number.isFinite(body.before) ? Math.max(0, Math.trunc(body.before)) : 0,
+    prefixFingerprint: typeof body.prefixFingerprint === 'string' ? body.prefixFingerprint : '',
+    sourcePrefixFingerprint: typeof body.sourcePrefixFingerprint === 'string' ? body.sourcePrefixFingerprint : '',
+    totalMessages: Number.isFinite(Number(body.totalMessages)) ? Math.max(0, Math.trunc(Number(body.totalMessages))) : 0,
+    // A side batch inherits its head's lifetime/order so inserting it can never evict or outlive its own head.
+    updatedAt: requestedBefore > 0 && headPrior ? headPrior.updatedAt : now,
+    expiresAt: requestedBefore > 0 && headPrior ? headPrior.expiresAt : now + TRANSCRIPT_TTL_MS,
     pageList,
   };
+  // Older-history batches live in a side slot so the latest head capture (requestedBefore===0) is never
+  // overwritten; a new head fetch discards all prior captures for the session.
+  let sessionRecords;
+  if (requestedBefore > 0) {
+    const head = liveTranscripts(now).find(entry =>
+      entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) === 0
+      && entry.fetchId !== record.fetchId);
+    sessionRecords = head ? [head, record] : [record];
+  } else {
+    sessionRecords = [record];
+  }
   const candidate = enforceTranscriptRetention(
-    [...others, record]
+    [...others, ...sessionRecords]
       .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
       .slice(0, TRANSCRIPT_MAX_SESSIONS),
     now,
@@ -3540,7 +3621,11 @@ app.get('/api/transcripts/:sessionId', (req, res) => {   // owner-gated by the g
   const sessionId = opaqueIdentity(req.params.sessionId);
   if (!sessionId) return res.status(400).json({ error: 'invalid session identity' });
   const now = Date.now();
-  const record = liveTranscripts(now).find(entry => entry.sessionId === sessionId);
+  const fetchKey = req.query.fetchId === undefined ? '' : opaqueIdentity(String(req.query.fetchId));
+  if (req.query.fetchId !== undefined && !fetchKey) return res.status(400).json({ error: 'invalid fetch identity' });
+  let record;
+  if (fetchKey) record = liveTranscripts(now).find(entry => entry.sessionId === sessionId && entry.fetchId === fetchKey);
+  else record = liveTranscripts(now).find(entry => entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) === 0);
   if (!record) return res.status(404).json({ error: 'no transcript pages for this session' });
   const available = record.pageList.map(page => page.page).sort((a, b) => a - b);
   const requested = req.query.page === undefined ? available[0] : Number(req.query.page);
@@ -3550,9 +3635,16 @@ app.get('/api/transcripts/:sessionId', (req, res) => {   // owner-gated by the g
   res.json({
     schemaVersion: TRANSCRIPT_SCHEMA_VERSION,
     sessionId,
+    fetchId: record.fetchId,
+    requestedBefore: Number(record.requestedBefore) || 0,
     page: found.page,
     pages: record.pages,
     availablePages: available,
+    truncated: record.truncated === true,
+    before: Number(record.before) || 0,
+    prefixFingerprint: record.prefixFingerprint || '',
+    sourcePrefixFingerprint: record.sourcePrefixFingerprint || '',
+    totalMessages: Number(record.totalMessages) || 0,
     expiresAt: record.expiresAt,
     messages: found.messages,
   });
