@@ -3420,6 +3420,7 @@ let _transcripts = [];
     truncated: record.truncated === true,
     before: Number.isFinite(Number(record.before)) ? Math.max(0, Math.trunc(Number(record.before))) : 0,
     requestedBefore: Number.isFinite(Number(record.requestedBefore)) ? Math.max(0, Math.trunc(Number(record.requestedBefore))) : 0,
+    commandTs: Number.isFinite(Number(record.commandTs)) ? Math.max(0, Number(record.commandTs)) : 0,
     prefixFingerprint: typeof record.prefixFingerprint === 'string' ? record.prefixFingerprint : '',
     sourcePrefixFingerprint: typeof record.sourcePrefixFingerprint === 'string' ? record.sourcePrefixFingerprint : '',
     totalMessages: Number.isFinite(Number(record.totalMessages)) ? Math.max(0, Math.trunc(Number(record.totalMessages))) : 0,
@@ -3556,13 +3557,22 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
   if (bytes > TRANSCRIPT_MAX_SESSION_BYTES)
     return res.status(413).json({ error: 'transcript exceeds the per-session byte budget' });
   const requestedBefore = Number(authorizing.before) || 0;
+  const authorizingTs = Number(authorizing.ts) || 0;
   const headPrior = liveTranscripts(now).find(entry =>
     entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) === 0
     && entry.fetchId !== authorizing.id);
+  if (requestedBefore === 0 && headPrior && (Number(headPrior.commandTs) || 0) > authorizingTs)
+    return res.status(409).json({ error: 'stale head transcript upload does not supersede a newer capture' });
+  const sidePrior = liveTranscripts(now).find(entry =>
+    entry.sessionId === sessionId && (Number(entry.requestedBefore) || 0) > 0
+    && entry.fetchId !== authorizing.id);
+  if (requestedBefore > 0 && sidePrior && (Number(sidePrior.commandTs) || 0) > authorizingTs)
+    return res.status(409).json({ error: 'stale older-history upload does not supersede a newer batch' });
   const record = {
     sessionId,
     fetchId: authorizing.id,
     requestedBefore,
+    commandTs: authorizingTs,
     pages: Number(body.pages),
     bytes,
     truncated: body.truncated === true,

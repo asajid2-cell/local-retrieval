@@ -473,6 +473,38 @@ test('default GET never serves a side batch when no head capture exists', async 
   });
 });
 
+test('a delayed upload from an older head command cannot replace a newer head capture', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-outoforder';
+    const a = await enqueueFetch(h, sessionId, { intentId: 'head-a' });
+    assert.equal(a.status, 200);
+    const [leaseA] = await leaseCommands(h);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 2, [{ role: 'assistant', text: 'head A page 1', ordinal: 1 }]),
+      fetchId: a.body.id, truncated: true, before: 2, totalMessages: 4,
+    }, { [BRIDGE_HEADER]: leaseA.bridgeToken })).status, 200);
+    await sleep(5);
+    const b = await enqueueFetch(h, sessionId, { intentId: 'head-b' });
+    assert.equal(b.status, 200);
+    const leases = await leaseCommands(h);
+    const leaseB = leases.find(c => c.id === b.body.id);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'head B newer capture', ordinal: 9 }]),
+      fetchId: b.body.id, truncated: false, before: 0, totalMessages: 1,
+    }, { [BRIDGE_HEADER]: leaseB.bridgeToken })).status, 200);
+    const late = await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 2, 2, [{ role: 'user', text: 'head A late page', ordinal: 1 }]),
+      fetchId: a.body.id, truncated: true, before: 2, totalMessages: 4,
+    }, { [BRIDGE_HEADER]: leaseA.bridgeToken });
+    assert.equal(late.status, 409, 'an older head command must not roll back a newer published head');
+    assert.match(late.body.error, /stale head transcript upload/);
+    const latest = await h.json('GET', `/api/transcripts/${sessionId}`);
+    assert.equal(latest.messages[0].text, 'head B newer capture');
+    assert.equal(latest.fetchId, b.body.id);
+    assert.equal((await h.request('GET', `/api/transcripts/${sessionId}?fetchId=${encodeURIComponent(a.body.id)}`)).status, 404);
+  });
+});
+
 test('an oversized page is rejected and leaves the stored capture intact', async () => {
   await withHarness(async h => {
     const sessionId = 's-huge';

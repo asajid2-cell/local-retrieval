@@ -2027,8 +2027,8 @@ async function loadOlderTranscript(){
         else if(!(nextBefore<cursor)) rejected='The older-history batch did not progress to an earlier cursor';
         else if(returnedMsgs.length!==cursor-nextBefore)
           rejected='The older-history batch did not cover the requested cursor range';
-        else if(!returnedSourceFingerprint || (st.prefixFingerprint && returnedSourceFingerprint!==st.prefixFingerprint))
-          rejected='The archived source prefix changed — refusing to merge an incompatible older batch';
+        else if(!returnedSourceFingerprint || !st.prefixFingerprint || returnedSourceFingerprint!==st.prefixFingerprint)
+          rejected='The archived source prefix identity is missing or changed — press Refresh to fetch a fresh head transcript';
         else if(nextBefore>0 && !nextPrefixFingerprint)
           rejected='The older-history response is missing the continuing prefix identity';
         else if(curOrdCount && retOrdCount && retMax>=curMin)
