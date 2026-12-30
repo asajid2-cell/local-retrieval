@@ -74,6 +74,37 @@ async function padEvent(page, kind, touches) {
   await page.locator('#padui').dispatchEvent(kind, { touches, bubbles: true, cancelable: true });
 }
 
+// A page-side touch event carrying CHANGEDTOUCHES and, when asked, per-touch targets (including a Text node,
+// which iOS Safari can report as Touch.target). Real browsers list every newly started finger in
+// changedTouches; the plain padEvent helper above omits it on purpose to keep the fallback path covered.
+async function enableMouse(page) {
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.locator('[data-sheet="pointer"]').click();
+  await page.locator('#sheetpointergo').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('padmode'));
+  await page.waitForTimeout(250);
+}
+
+async function fireTouch(page, kind, touches, changed) {
+  return await page.evaluate(({ kind, touches, changed }) => {
+    const ui = document.getElementById('padui');
+    const chipEl = document.getElementById('padswap');
+    const ev = new Event(kind, { bubbles: true, cancelable: true });
+    const mk = t => {
+      const o = { identifier: t.id, clientX: t.x, clientY: t.y, pageX: t.x, pageY: t.y, screenX: t.x, screenY: t.y };
+      if (t.tgt === 'text') o.target = chipEl.firstChild;
+      else if (t.tgt) o.target = document.querySelector(t.tgt);
+      return o;
+    };
+    ev.touches = touches.map(mk);
+    ev.targetTouches = ev.touches;
+    ev.changedTouches = (changed || touches).map(mk);
+    const ok = ui.dispatchEvent(ev);
+    return { ok, prevented: ev.defaultPrevented };
+  }, { kind, touches, changed });
+}
+
 async function crossPoint(page) {
   return await page.evaluate(() => {
     const el = document.getElementById('padcross');
@@ -894,6 +925,226 @@ test('a finger on a chip never becomes a surface gesture; right tap works while 
     assert.equal(await page.evaluate(() => chipIds.size), 0, 'chip ids must be cleaned up on lift');
     assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('scrollmode')), true,
       'the synthetic chip touch must not exit the mode');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+
+// ---------------------------------------------------------------------------------------------------
+// 14. Mouse mode: a finger that began outside the overlay is never admitted; a new admitted finger beside
+// it is a single-pointer drag, not a two-finger wheel.
+test('Mouse mode ignores a finger that began outside the overlay (admission applies to move and end too)', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableMouse(page);
+    const p0 = await crossPoint(page);
+    // Finger 99 is already down before the overlay sees anything; only 98 starts HERE (changedTouches=[98]).
+    const start = await fireTouch(page, 'touchstart', [{ x: 100, y: 400, id: 99 }, { x: 300, y: 400, id: 98 }], [{ x: 300, y: 400, id: 98 }]);
+    assert.equal(start.prevented, true, 'the admitted surface finger is captured');
+    assert.deepEqual(await page.evaluate(() => padGest.ids), [98], 'only the admitted finger enters the pad gesture');
+    const mark = host.messages.length;
+    await fireTouch(page, 'touchmove', [{ x: 100, y: 470, id: 99 }, { x: 320, y: 400, id: 98 }]);
+    await page.waitForTimeout(60);
+    const p1 = await crossPoint(page);
+    assert.ok(p1.x > p0.x + 20, `the admitted finger drags the crosshair (${p0.x} -> ${p1.x})`);
+    const g = await page.evaluate(() => ({ two: padGest.two, three: padGest.three, ids: padGest.ids.slice() }));
+    assert.equal(g.two, false, 'the external finger must not turn the drag into a two-finger gesture');
+    assert.equal(g.three, false, 'the external finger must not turn the drag into a three-finger gesture');
+    assert.deepEqual(g.ids, [98]);
+    assert.deepEqual(inputFrames(host, mark), [], 'the external finger must never produce wheel reports');
+    // The admitted drag lifts while the external finger is still listed: no survivor, no click from the drag.
+    await fireTouch(page, 'touchend', [{ x: 100, y: 470, id: 99 }], []);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, mark), [], 'an external survivor can never click');
+    assert.equal(await page.evaluate(() => padGest.active), false);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 15. Reused identifiers start fresh lifetimes (stale half/chip captions cleared); a missed touchend leaves
+// no phantom click; a partial touchcancel keeps the surviving thumb tracked, re-anchored and click-free.
+test('reused ids reset ownership, missed touchend cannot click, partial cancel re-anchors survivors', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+
+    // A) Right finger id 7 misses its touchend; the OS reuses 7 on the LEFT half (changedTouches=[7]).
+    await fireTouch(page, 'touchstart', [{ x: 320, y: 300, id: 7 }]);
+    assert.deepEqual(await page.evaluate(() => [touchSides.get(7), surfIds.has(7), padGest.active, padGest.ids.slice()]),
+      ['right', true, true, [7]]);
+    await fireTouch(page, 'touchstart', [{ x: LEFT_X, y: 300, id: 7 }]);
+    const stA = await page.evaluate(() => ({ side: touchSides.get(7), surf: [...surfIds], pg: padGest.active, ids: padGest.ids.slice() }));
+    assert.equal(stA.side, 'left', 'a reused identifier must re-latch on its new half');
+    assert.deepEqual(stA.surf, [7], 'the reused id is admitted afresh as a surface finger');
+    assert.equal(stA.pg, false, 'the stale right gesture it used to belong to is gone');
+    assert.deepEqual(stA.ids, []);
+    await padEvent(page, 'touchend', []);
+
+    // B) Stale CHIP id 8 reused on the right half is an ordinary surface touch now.
+    await fireTouch(page, 'touchstart', [{ x: 330, y: 32, id: 8, tgt: '#padswap' }]);
+    assert.equal(await page.evaluate(() => chipIds.has(8)), true);
+    await fireTouch(page, 'touchstart', [{ x: 300, y: 300, id: 8 }]);
+    const stB = await page.evaluate(() => ({ chip: chipIds.has(8), surf: surfIds.has(8), side: touchSides.get(8), ids: padGest.ids.slice() }));
+    assert.equal(stB.chip, false, 'a reused id must be re-classified from its new target');
+    assert.equal(stB.surf, true);
+    assert.equal(stB.side, 'right');
+    assert.deepEqual(stB.ids, [8]);
+    const p0 = await crossPoint(page); const markB = host.messages.length;
+    await fireTouch(page, 'touchmove', [{ x: 316, y: 300, id: 8 }]);
+    const p1 = await crossPoint(page);
+    assert.ok(p1.x > p0.x + 20, 'the reused surface id drags the crosshair');
+    assert.deepEqual(inputFrames(host, markB), [], 'a reused chip id never ghosts a chip tap or wheel');
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(60);
+
+    // C) Right finger id 1 misses its touchend; a LEFT finger 2 then lands and lifts. That left lift must
+    // never be read as the stale right finger's release (no phantom click).
+    await fireTouch(page, 'touchstart', [{ x: 300, y: 300, id: 1 }]);
+    const markC = host.messages.length;
+    await fireTouch(page, 'touchstart', [{ x: LEFT_X, y: 300, id: 2 }]);
+    const stC = await page.evaluate(() => ({ pg: padGest.active, ids: padGest.ids.slice(), side: touchSides.get(2) }));
+    assert.equal(stC.pg, false, 'the stale pad gesture is pruned when its id is gone from e.touches');
+    assert.deepEqual(stC.ids, []);
+    assert.equal(stC.side, 'left');
+    await fireTouch(page, 'touchend', [], []);
+    await page.waitForTimeout(70);
+    assert.deepEqual(inputFrames(host, markC), [], 'the left lift after a missed right touchend must not click');
+
+    // D) Partial cancel: left 61 + right 62 down; a touchcancel carries surviving [62] and cancelled [61].
+    const pD0 = await crossPoint(page);
+    await fireTouch(page, 'touchstart', [{ x: LEFT_X, y: 300, id: 61 }, { x: 300, y: 300, id: 62 }]);
+    await page.waitForTimeout(30);
+    await fireTouch(page, 'touchcancel', [{ x: 300, y: 300, id: 62 }], [{ x: LEFT_X, y: 300, id: 61 }]);
+    const stD = await page.evaluate(() => ({
+      side: touchSides.get(62), surf: surfIds.has(62), leftSurf: surfIds.has(61),
+      pg: padGest.active, ids: padGest.ids.slice(), anchor: padGest.anchor, noClick: padGest.noClick, leftId: scrollGest.leftId,
+    }));
+    assert.equal(stD.side, 'right', 'the surviving thumb keeps its half');
+    assert.equal(stD.surf, true);
+    assert.equal(stD.leftSurf, false, 'the cancelled thumb leaves the admitted set');
+    assert.equal(stD.pg, true, 'the survivor stays tracked by the pad gesture');
+    assert.deepEqual(stD.ids, [62]);
+    assert.equal(stD.anchor, true);
+    assert.equal(stD.noClick, true, 'the resuming survivor can never click');
+    assert.equal(stD.leftId, null);
+
+    // A fresh LEFT finger landing while the right survivor is still held must not re-arm a click press.
+    await fireTouch(page, 'touchstart', [{ x: 300, y: 300, id: 62 }, { x: LEFT_X, y: 400, id: 63 }], [{ x: LEFT_X, y: 400, id: 63 }]);
+    const stD2 = await page.evaluate(() => ({ ids: padGest.ids.slice(), noClick: padGest.noClick, active: padGest.active }));
+    assert.deepEqual(stD2.ids, [62], 'the left press must not restart the right gesture');
+    assert.equal(stD2.noClick, true);
+    assert.equal(stD2.active, true);
+    // The survivor's first move only re-anchors (no jump); the next one drags the crosshair.
+    await fireTouch(page, 'touchmove', [{ x: 330, y: 300, id: 62 }, { x: LEFT_X, y: 400, id: 63 }]);
+    assert.deepEqual(await crossPoint(page), pD0, 'first move after cancel only re-anchors');
+    await fireTouch(page, 'touchmove', [{ x: 346, y: 300, id: 62 }, { x: LEFT_X, y: 400, id: 63 }]);
+    const pD2 = await crossPoint(page);
+    assert.ok(pD2.x > pD0.x + 20, 'the survivor drags again after the re-anchor');
+    // Lift left first, then right: neither release may click (multi-touch suppression survives the cancel).
+    const markD = host.messages.length;
+    await fireTouch(page, 'touchend', [{ x: 300, y: 300, id: 62 }], [{ x: LEFT_X, y: 400, id: 63 }]);
+    await fireTouch(page, 'touchend', [], [{ x: 300, y: 300, id: 62 }]);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, markD), [], 'cancelled-gesture survivors must never click');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 16. A Mouse<->Scroll swap inside the 60 ms settle window still runs the layout settle (viewport refit +
+// terminal surface heal); only the entry recentre is fenced off a swap.
+test('a swap inside the 60 ms settle window still refits the terminal', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page } = ctx;
+  try {
+    const pre = await page.evaluate(() => {
+      window.__fitSpy = 0;
+      window.__origApply = window.applyViewport;
+      window.applyViewport = function () { window.__fitSpy++; return window.__origApply.apply(this, arguments); };
+      setScrollMode(true);                 // entry schedules the 60 ms settle
+      setPointerMode('mouse');             // swap lands inside that window
+      return { scroll: scrollMode, mouse: padMode };
+    });
+    assert.equal(pre.scroll, false);
+    assert.equal(pre.mouse, true);
+    await page.waitForTimeout(180);
+    const fits = await page.evaluate(() => window.__fitSpy);
+    assert.ok(fits >= 1, `the layout settle must still run on a same-overlay swap (spy=${fits})`);
+    await page.evaluate(() => { setPointerMode(false); window.applyViewport = window.__origApply; delete window.__origApply; delete window.__fitSpy; });
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 17. Real touchscreen taps land on the swap and exit chips; a Text-node Touch.target (iOS Safari) on a
+// chip is unwrapped so it cannot steal the surface finger of a second thumb.
+test('real touchscreen taps drive the chips; a Text-node chip target cannot steal a surface finger', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page } = ctx;
+  try {
+    await enableScroll(page);
+    // 1) A REAL touchscreen tap on the swap chip synthesizes a click and flips to Mouse mode.
+    let b = await page.locator('#padswap').boundingBox();
+    await page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2);
+    await page.waitForFunction(() => {
+      const a = document.getElementById('app'); return a.classList.contains('padmode') && !a.classList.contains('scrollmode');
+    }, null, { timeout: 4000 });
+    // 2) A second real tap flips back to Scroll mode.
+    b = await page.locator('#padswap').boundingBox();
+    await page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2);
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('scrollmode'), null, { timeout: 4000 });
+    // 3) A chip finger whose Touch.target is the chip's TEXT node (iOS Safari), plus a right surface finger:
+    // the chip is still recognised (unwrapped), default is NOT prevented, and the surface finger is admitted.
+    const res = await page.evaluate(() => {
+      const ui = document.getElementById('padui');
+      const chipEl = document.getElementById('padswap');
+      const txt = chipEl.firstChild;
+      const ev = new Event('touchstart', { bubbles: true, cancelable: true });
+      ev.touches = [{ identifier: 141, clientX: 330, clientY: 32, target: txt }, { identifier: 142, clientX: 300, clientY: 300 }];
+      ev.changedTouches = ev.touches.slice();
+      ui.dispatchEvent(ev);
+      return { prevented: ev.defaultPrevented, chip: [...chipIds], sides: [...touchSides.keys()], surf: [...surfIds], ids: padGest.ids.slice() };
+    });
+    assert.equal(res.prevented, false, 'a chip finger beside a surface finger keeps its synthesized click');
+    assert.deepEqual(res.chip, [141], 'the Text-node chip target is unwrapped to its button');
+    assert.ok(!res.sides.includes(141), 'a chip finger never gets a surface half');
+    assert.ok(res.sides.includes(142), 'the surface finger is latched on the right half');
+    assert.ok(res.surf.includes(142) && !res.surf.includes(141), 'only the surface finger is admitted');
+    assert.deepEqual(res.ids, [142]);
+    await fireTouch(page, 'touchend', [], []);
+    // 4) A real tap on the exit chip closes the pad from Scroll mode.
+    b = await page.locator('#padexit').boundingBox();
+    await page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2);
+    await page.waitForFunction(() => {
+      const a = document.getElementById('app'); return !a.classList.contains('scrollmode') && !a.classList.contains('padmode');
+    }, null, { timeout: 4000 });
   } finally {
     await teardown(ctx);
   }
