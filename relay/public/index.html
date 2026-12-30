@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-30-har53-kb-inset';</script>
+<script>window.__muxBuild='2026-12-30-har53-kb-inset-r2';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -3583,7 +3583,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-30-har53-kb-inset';
+window.__muxBuild = window.__muxBuild || '2026-12-30-har53-kb-inset-r2';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -4929,6 +4929,25 @@ function doFit(){ scheduleViewportFit(0); }
 // it, so undo the scale (a zoomed page must not read as a giant keyboard and a half-height shell).
 const REANCHOR_MAX = 4;
 let _reanchorRaf = 0, _reanchorTimer = 0, _reanchorTries = 0;
+// iOS CAN SHRINK window.innerHeight BY THE PAN ITSELF. Measured on the iPhone 14 simulator (iOS 26.5):
+// with the keyboard up and Safari panned to reveal the prompt bar, innerHeight read 446 = 699 - 253 while
+// offsetTop/scrollY were 253. Measuring the keyboard as innerHeight - vv.height collapsed to 446 - 362 =
+// 84 (under the 140 threshold) whenever a resize landed while panned, flipping kb-open off mid-
+// presentation. The inset is therefore measured against the last UNPANNED, UNZOOMED layout height when
+// the viewport is panned (the baseline follows the layout viewport whenever it is at rest and is re-armed
+// by a width change), and against innerHeight otherwise. On an iOS that does not shrink innerHeight the
+// baseline equals innerHeight, so the value is unchanged.
+let _vvBaseH = window.innerHeight||0, _vvBaseW = window.innerWidth||0;
+function viewportPanned(vv){
+  return !!((vv && (vv.offsetTop||0)>0) || (window.scrollY||0)>0);
+}
+function noteViewportBase(vv){
+  if(!vv || (vv.scale||1)>1.01) return;          // a pinch is the user's; do not learn a zoomed height
+  if(viewportPanned(vv)) return;                 // panned: keep the layout height the pan is hiding
+  const h = window.innerHeight||0;
+  if(!(h>0)) return;
+  _vvBaseH = h; _vvBaseW = window.innerWidth||0;
+}
 // A valid dismissal (inset back under the threshold on a real geometry sample) ends the presentation:
 // the re-anchor budget refills and any pending retry is dropped. The next presentation starts clean.
 function refillReanchor(){
@@ -4939,18 +4958,25 @@ function refillReanchor(){
 function keyboardInset(vv){
   if(!vv || !(vv.height>0)) return 0;
   const vs=vv.scale>0 ? vv.scale : 1;
-  return Math.max(0, Math.round((window.innerHeight||0) - vv.height*vs));
+  const base=(viewportPanned(vv) && _vvBaseH>0 && _vvBaseW===(window.innerWidth||0))
+    ? Math.max(window.innerHeight||0, _vvBaseH)   // a pan that shrinks innerHeight must not read as no keyboard
+    : (window.innerHeight||0);
+  return Math.max(0, Math.round(base - vv.height*vs));
 }
 function updateKeyboardInset(){
   const vv=window.visualViewport;
   // A 0/absent geometry sample (backgrounding, rotation, a WebView handover) is not information: keep the
   // last valid keyboard state and the re-anchor budget instead of reading it as "keyboard dismissed".
   if(!vv || !(vv.height>0)) return 0;
+  noteViewportBase(vv);
   const inset=keyboardInset(vv);
   const open=inset>140;
   const root=document.documentElement;
   if(root.classList.contains('kb-open')!==open) root.classList.toggle('kb-open', open);
-  if(!open) refillReanchor();   // a valid dismissal starts a fresh per-presentation re-anchor budget
+  // A valid dismissal starts a fresh per-presentation re-anchor budget. Only an UNPANNED sample counts:
+  // while a pan persists (even if its shrunk innerHeight read as "no keyboard") refilling the budget would
+  // let a reset Safari ignores be retried forever.
+  if(!open && !viewportPanned(vv)) refillReanchor();
   return inset;
 }
 
@@ -4961,9 +4987,12 @@ function updateKeyboardInset(){
 // window.scrollTo(0,0) instead of moving the app: it changes no layout (html/body are fixed/overflow:
 // hidden, so the document has no scroll range and does not grow) and there is no visualViewport 'scroll'
 // listener, so it cannot re-enter applyViewport or storm the PTY. A pinch (zoom) is the user's and is
-// left alone. SCOPED: only the mobile Type sheet with the prompt bar focused and the keyboard up, never
-// another sheet section, never desktop. COALESCED: one pending check at a time. BOUNDED: REANCHOR_MAX
-// attempts per keyboard presentation - a reset Safari ignores is not retried forever.
+// left alone. SCOPED: only the mobile Type sheet with the prompt bar focused, never another sheet
+// section, never desktop. The pan is Safari's whether or not kb-open is currently set: on a fixed,
+// overflow-hidden page an unzoomed pan is never the user's scroll, and gating on kb-open deadlocked the
+// re-anchor when a shrunk-innerHeight sample had just turned kb-open off. COALESCED: one pending check
+// at a time. BOUNDED: REANCHOR_MAX attempts per pan episode - a reset Safari ignores is not retried
+// forever.
 function reanchorWanted(){
   const vv=window.visualViewport;
   if(!vv || !isMobile()) return false;
@@ -4972,7 +5001,7 @@ function reanchorWanted(){
   if(sheetSection!=='type') return false;                         // only the prompt bar's section
   const t=$('#sheettext');
   if(!t || document.activeElement!==t) return false;              // only the field being revealed
-  return document.documentElement.classList.contains('kb-open');  // only while the keyboard is up
+  return true;
 }
 function reanchorVisualViewport(){
   if(_reanchorRaf || _reanchorTimer) return;                      // one check in flight at a time
@@ -4981,6 +5010,9 @@ function reanchorVisualViewport(){
     if(_reanchorTries>=REANCHOR_MAX || !reanchorWanted()) return;
     _reanchorTries++;
     try{ window.scrollTo(0,0); }catch(e){}
+    // Safari answers the reset with a visualViewport 'scroll' (there is no 'resize' event), so re-read
+    // the geometry once the pan is gone: kb-open reconciles against the restored layout height here.
+    requestAnimationFrame(()=>{ try{ updateKeyboardInset(); }catch(e){} });
     // Safari can re-apply the pan a moment later while the keyboard is still settling, so look once
     // more after that; the per-presentation budget above keeps this bounded.
     if(_reanchorTries<REANCHOR_MAX) _reanchorTimer = setTimeout(()=>{ _reanchorTimer=0; reanchorVisualViewport(); }, 180);

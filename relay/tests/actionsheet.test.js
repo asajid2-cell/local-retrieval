@@ -461,6 +461,15 @@ async function setKbSpy(page, opts = {}) {
           const vv = window.visualViewport;
           if ((vv.offsetTop || 0) !== 0) {
             Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+            // iOS 26.5 also shrinks innerHeight by the pan itself (699 -> 446) and restores it when the
+            // pan goes away. A test that replays that geometry asks the stub to restore it the same way
+            // Safari does (the reset arrives as visualViewport 'scroll', with no 'resize' event).
+            const restoreInner = window.__kbSpy.restoreInner;
+            const restoreScrollY = window.__kbSpy.restoreScrollY;
+            if (restoreInner !== undefined && window.innerHeight !== restoreInner)
+              Object.defineProperty(window, 'innerHeight', { value: restoreInner, configurable: true });
+            if (restoreScrollY !== undefined && (window.scrollY || 0) !== restoreScrollY)
+              Object.defineProperty(window, 'scrollY', { value: restoreScrollY, configurable: true });
             vv.dispatchEvent(new Event('scroll'));   // the visible window is back at the top
           }
         }
@@ -469,14 +478,15 @@ async function setKbSpy(page, opts = {}) {
   }, { failReset: !!opts.failReset });
 }
 async function setViewport(page, step) {
-  await page.evaluate(({ innerHeight, height, offsetTop, scale }) => {
+  await page.evaluate(({ innerHeight, height, offsetTop, scale, scrollY }) => {
     const vv = window.visualViewport;
     Object.defineProperty(vv, 'height', { value: height, configurable: true });
     Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
     Object.defineProperty(vv, 'scale', { value: scale === undefined ? 1 : scale, configurable: true });
     Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true });
+    if (scrollY !== undefined) Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
     vv.dispatchEvent(new Event('resize'));
-  }, { innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale });
+  }, { innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale, scrollY: step.scrollY });
 }
 const kbState = page => page.evaluate(() => {
   const t = document.getElementById('sheettext');
@@ -500,13 +510,16 @@ test('a rising, panned keyboard keeps kb-open on and the Type prompt bar focused
   await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
   assert.equal((await kbState(page)).focused, true, 'the sheet opens on Type with the prompt bar focused');
 
-  // 84px loss: under the 140px keyboard threshold -> kb-open stays off and nothing is re-anchored. A broken
-  // threshold (for example inset > 0) would turn kb-open on here.
+  // 84px loss: under the 140px keyboard threshold -> kb-open stays off. The small pan is still Safari's
+  // and is re-anchored once without waiting for kb-open (the R4 simulator finding dropped that gate);
+  // the unpanned sample then refills the budget. A broken threshold (for example inset > 0) would turn
+  // kb-open on here.
   await setViewport(page, { innerHeight: 844, height: 760, offsetTop: 20 });
   await page.waitForTimeout(150);
   let st = await kbState(page);
   assert.equal(st.kbOpen, false, 'a small height loss (the URL bar) is not a keyboard');
-  assert.equal(st.scrolls.length, 0, 'nothing to re-anchor while the keyboard is not up');
+  assert.equal(st.scrolls.length, 1, 'the pan is re-anchored once even without kb-open');
+  assert.equal(st.vv.ot, 0, 'the small pan is reset to the top');
 
   // The keyboard rises in steps; at each step the visual viewport shrinks AND Safari pans it down to
   // reveal the low prompt bar (height + offsetTop never equals a plain inset).
@@ -743,4 +756,35 @@ test('switching to another section while a re-anchor retry is pending stops the 
   assert.ok(back.scrolls.length > afterSwitch, 'switching back to Type resumes the re-anchor');
   assert.ok(back.scrolls.length <= 4, `the whole presentation stays bounded to REANCHOR_MAX, got ${back.scrolls.length}`);
   assert.equal(back.kbOpen, true, 'kb-open stays on');
+});
+
+test('a pan that shrinks innerHeight (iOS 26.5 sim geometry) keeps kb-open on and still re-anchors', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  // Measured on the iPhone 14 simulator (iOS 26.5): unpanned, the keyboard geometry is innerHeight 699 /
+  // vv.height 362 / offsetTop 0; panned, Safari shrinks innerHeight by the pan itself: 446 / 362 /
+  // offsetTop 253 (446 + 253 = 699) with scrollY 253. Measuring the keyboard as the shrunken
+  // innerHeight - vv.height = 84 would fall under the 140px threshold, flip kb-open off on the very
+  // resize that reports the pan, and (while reanchorWanted gated on kb-open) deadlock the re-anchor.
+  await setViewport(page, { innerHeight: 699, height: 362, offsetTop: 0 });
+  await page.waitForTimeout(120);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'the unpanned keyboard geometry reads as kb-open (337px loss)');
+  // The reset stub restores what Safari restores with scrollTo(0,0): the pan goes away, innerHeight
+  // returns to 699 and scrollY to 0 - reported as visualViewport 'scroll', with no 'resize' event.
+  await page.evaluate(() => { window.__kbSpy.restoreInner = 699; window.__kbSpy.restoreScrollY = 0; });
+  await setViewport(page, { innerHeight: 446, height: 362, offsetTop: 253, scrollY: 253 });
+  await page.waitForTimeout(500);   // past the rAF re-anchor, its post-reset geometry read and the retry timer
+  st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'a resize arriving while panned (innerHeight 446) must not flip kb-open off');
+  assert.equal(st.focused, true, 'the prompt bar keeps focus through the shrunken-innerHeight pan');
+  assert.equal(st.scrolls.length, 1, 'reanchorVisualViewport still calls window.scrollTo(0,0) once');
+  assert.deepEqual(st.scrolls[0], [0, 0], 'the re-anchor is window.scrollTo(0,0)');
+  assert.equal(st.vv.ot, 0, 'the pan was reset');
+  assert.equal(await page.evaluate(() => window.innerHeight), 699, 'the reset restored the layout height');
+  assert.ok(st.rect.top >= 0 && st.rect.bottom <= 362 + 1,
+    `the prompt bar must sit inside the visible viewport [0, 362], got ${JSON.stringify(st.rect)}`);
 });

@@ -487,14 +487,23 @@ test('the keyboard inset is the visual viewport height loss, never the pan offse
   assert.match(inset, /innerHeight/, `${impact}: the inset must compare against the layout height`);
   assert.match(inset, /\.scale/, `${impact}: the inset must undo the pinch scale`);
   assert.doesNotMatch(inset, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  assert.match(inset, /_vvBaseH/, `${impact}: a panned viewport is measured against the unpanned layout height (iOS 26.5 shrinks innerHeight by the pan)`);
+  assert.match(inset, /viewportPanned\s*\(/, `${impact}: the pan decides the baseline, never the subtraction`);
   const upd = stripJsComments(functionSection('updateKeyboardInset', impact));
   assert.match(upd, /visualViewport/, `${impact}: the inset must read the visual viewport`);
+  assert.match(upd, /noteViewportBase\s*\(/, `${impact}: the unpanned layout height baseline must be kept up to date`);
   assert.match(upd, /keyboardInset\s*\(/, `${impact}: updateKeyboardInset must consume the shared inset formula`);
   assert.match(upd, /kb-open/, `${impact}: the inset must drive the kb-open class`);
   assert.match(upd, /return inset/, `${impact}: updateKeyboardInset must hand the inset to applyViewport (one formula)`);
   assert.doesNotMatch(upd, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
   assert.match(upd, /height\s*>\s*0/, `${impact}: a 0-height geometry sample must not read as a keyboard dismissal`);
   assert.match(upd, /refillReanchor\s*\(/, `${impact}: a valid dismissal refills the re-anchor budget`);
+  assert.match(upd, /viewportPanned\s*\(/, `${impact}: only an unpanned dismissal may refill the re-anchor budget`);
+  const panned = stripJsComments(functionSection('viewportPanned', impact));
+  assert.match(panned, /offsetTop/, `${impact}: the pan is detected from offsetTop/scrollY`);
+  const base = stripJsComments(functionSection('noteViewportBase', impact));
+  assert.match(base, /scale/, `${impact}: a zoomed viewport is never learned as the unpanned baseline`);
+  assert.match(base, /viewportPanned\s*\(/, `${impact}: a panned innerHeight is never learned as the baseline`);
   const refill = stripJsComments(functionSection('refillReanchor', impact));
   assert.match(refill, /clearTimeout/, `${impact}: a dismissal drops a pending retry timer`);
   assert.match(refill, /cancelAnimationFrame/, `${impact}: a dismissal drops a pending check frame`);
@@ -515,13 +524,14 @@ test('a panned visual viewport is re-anchored with scrollTo, not by moving the a
   assert.match(ra, /requestAnimationFrame/, `${impact}: the reset runs outside the resize handler`);
   assert.match(ra, /_reanchorRaf/, `${impact}: pending re-anchors must coalesce into one rAF`);
   assert.match(ra, /REANCHOR_MAX/, `${impact}: the re-anchor must be bounded per keyboard presentation`);
+  assert.match(ra, /updateKeyboardInset\s*\(/, `${impact}: the reset must re-read the geometry after scrollTo (it answers with a scroll, not a resize)`);
   const wanted = stripJsComments(functionSection('reanchorWanted', impact));
   assert.match(wanted, /isMobile\s*\(/, `${impact}: re-anchor is mobile-only`);
   assert.match(wanted, /\.scale/, `${impact}: a pinch (zoom) is the user's and is never re-anchored`);
   assert.match(wanted, /offsetTop/, `${impact}: only a panned viewport is re-anchored`);
   assert.match(wanted, /sheetSection\s*!==\s*'type'/, `${impact}: re-anchor is scoped to the Type sheet`);
   assert.match(wanted, /activeElement\s*!==\s*t/, `${impact}: re-anchor is scoped to the focused prompt bar`);
-  assert.match(wanted, /kb-open/, `${impact}: re-anchor only runs while the keyboard is up`);
+  assert.doesNotMatch(wanted, /kb-open/, `${impact}: the re-anchor must not wait for kb-open (the pan is Safari's either way)`);
   for (const [name, code] of [['applyViewport', apply], ['reanchorVisualViewport', ra], ['reanchorWanted', wanted]]) {
     assert.doesNotMatch(code, /marginTop|style\.top\b|transform|paddingBottom/,
       `${impact}: ${name} must not move the app with a layout offset hack`);
