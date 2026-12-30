@@ -1827,7 +1827,7 @@ function transcriptSessionLabel(name){
 }
 function transcriptEntry(sessionId){
   if(!sessionId) return null;
-  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', truncated:false, totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
+  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', truncated:false, incomplete:false, totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
 }
 function sessionOutputCount(name){
   return Number(sessionOutputSeq[String(name||current||'')]||0);
@@ -1840,8 +1840,9 @@ function transcriptMessagesFor(st){
 function setTranscriptPages(st, pages, meta){
   st.pages=Array.isArray(pages)?pages.slice():[];
   const head=st.pages.find(p=>p && p.fetchId && p.page===1) || st.pages[0] || {};
-  st.fetchId=String((head && head.fetchId) || (meta && meta.fetchId) || st.fetchId || '');
+  st.fetchId=String((head && head.fetchId) || (meta && meta.fetchId) || '');
   st.truncated=!!(meta && meta.truncated) || !!head.truncated;
+  st.incomplete=!!(meta && meta.incomplete) || (Number((meta && meta.totalPages) || 0) > st.pages.length);
   st.totalMessages=Number((meta && meta.totalMessages) || head.totalMessages || 0) || 0;
   st.view=transcriptMessagesFor(st);
 }
@@ -1857,7 +1858,7 @@ function transcriptStatusText(name){
   if(st.status==='pending') return 'Requested — waiting for your PC';
   if(st.status==='offline') return 'PC bridge offline';
   if(st.status==='error') return st.error || 'Transcript unavailable';
-  if(st.status==='ready'){ const n=st.view?st.view.length:0; return base+' · '+n+' message'+(n===1?'':'s'); }
+  if(st.status==='ready'){ const n=st.view?st.view.length:0; return base+' · '+n+' message'+(n===1?'':'s')+(st.incomplete?' · incomplete':''); }
   return base;
 }
 function scheduleTranscriptRender(){
@@ -1886,6 +1887,10 @@ async function loadTranscript(sessionId, opts){
   if(!window.MuxReader || typeof MuxReader.loadPages!=='function' || typeof MuxReader.refresh!=='function'){
     st.status='error'; st.error='Transcript reader is unavailable in this page build.'; return null;
   }
+  // Pin to the tab this load was requested from and snapshot its output clock at request time: a load
+  // that finishes after the reader switched tabs/advanced must not consume the other tab's sequence.
+  const originName=current;
+  const originSeq=sessionOutputCount(originName);
   let job=null;
   job=(async()=>{
     st.error=''; st.detail='';
@@ -1895,16 +1900,18 @@ async function loadTranscript(sessionId, opts){
         const partial=[];
         const view=await MuxReader.loadPages(sessionId, (pg)=>{
           if(!still()) return;
+          if(partial.length===1){ st.fetchId=''; st.truncated=false; st.incomplete=false; st.totalMessages=0; }
           partial.push(pg);
-          if(pg && pg.fetchId && !st.fetchId) st.fetchId=String(pg.fetchId);
+          if(pg && pg.fetchId) st.fetchId=String(pg.fetchId);
           if(pg && pg.truncated) st.truncated=true;
           if(pg && Number(pg.totalMessages)>0) st.totalMessages=Number(pg.totalMessages);
           st.pages=partial.slice(); st.view=transcriptMessagesFor(st); scheduleTranscriptRender();
         });
         if(!still()) return null;
-        if(view && Array.isArray(view.pages) && view.pages.length){
+        if(view && Array.isArray(view.pages) && view.pages.length
+          && !(Number(view.totalPages||0) > view.pages.length)){
           setTranscriptPages(st, view.pages, view);
-          st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=sessionOutputCount();
+          st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
           return {ok:true};
         }
       }
@@ -1913,7 +1920,7 @@ async function loadTranscript(sessionId, opts){
       if(!still()) return null;
       if(result && result.ok){
         setTranscriptPages(st, result.pages, result);
-        st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=sessionOutputCount();
+        st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
         return {ok:true};
       }
       if(result && result.offline){ st.status='offline'; st.detail=transcriptLoadErrorText(result); }
@@ -1982,15 +1989,17 @@ function onChatSessionChange(prev, next){
   }
   // Live mode must NOT read the xterm buffer synchronously here: connect() sets current before it has
   // cleared/reset the terminal, so threadRowsFromBuffer() would still hold the previous session's screen
-  // and merge it into the new session's history. Clear the surface and let the new session's first frame
-  // paint it.
+  // and merge it into the new session's history. Gate Live renders behind the reset latch, clear the
+  // surface, and keep the Live | Transcript switch available while the new session connects/paints.
+  threadResetPending=true;
   const host=$('#threads'); if(host) host.innerHTML='<div class="th-empty">Connecting…</div>';
-  const nav=$('#threadnav'); if(nav) nav.innerHTML='';
+  renderThreadNav(next, null);
   const tui=$('#tuiControls'); if(tui){ tui.innerHTML=''; tui.classList.remove('on'); tui.setAttribute('aria-hidden','true'); }
   hideSlashTray();
 }
 
 let threadNavSig='';
+let threadResetPending=false;
 // THE CHAT BAR. It carries the Live | Transcript mode switch, and in Live mode the session's LEAF chips
 // (family members of the session on screen, parsed from the gateway's own carousel). Tab switching is the
 // Tabs menu's job - the top tab strip on desktop, the Sessions view on a phone - and is deliberately NOT
@@ -2254,6 +2263,7 @@ function renderThreads(force){
   const host=$('#threads'); if(!host) return;
   if(!chatSurfaceActive()) return;
   if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; transcriptRenderSig=''; return; }
+  if(chatMode==='live' && threadResetPending) return;
   if(chatMode==='transcript'){
     renderThreadNav(current, null);
     renderTuiControls({});
@@ -2327,11 +2337,12 @@ function renderThreads(force){
   }
   // When the history exceeds the DOM window and the reader is scrolled up, pin the rendered window to its
   // current first id so below-only appends never evict the message they are reading.
-  if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey]){
+  const liveAtBottom=host.scrollHeight-host.scrollTop-host.clientHeight<80;
+  if(liveAtBottom && threadWindowFirst[accKey]) delete threadWindowFirst[accKey];
+  if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey] && !liveAtBottom){
     const prior=threadNodes[accKey]||[];
-    const atBottom=host.scrollHeight-host.scrollTop-host.clientHeight<80;
     const firstId=prior.length && prior[0] && prior[0].dataset ? prior[0].dataset.id : '';
-    if(!atBottom && firstId && msgs.some(m=>String(m.id)===firstId)) threadWindowFirst[accKey]=firstId;
+    if(firstId && msgs.some(m=>String(m.id)===firstId)) threadWindowFirst[accKey]=firstId;
   }
   const win=liveWindowList(msgs, accKey);
   const list=win.list;
@@ -2492,6 +2503,10 @@ function renderTranscriptThreads(force){
     if(status==='refreshing' || status==='loading'){
       const n=document.createElement('div'); n.className='th-statusnote';
       n.textContent = status==='refreshing' ? 'Asking your PC for the latest transcript…' : 'Loading transcript…';
+      host.appendChild(n);
+    } else if(st && st.incomplete){
+      const n=document.createElement('div'); n.className='th-statusnote';
+      n.textContent='This transcript capture is incomplete — not every page has arrived from your PC yet. Press Refresh to request the full transcript.';
       host.appendChild(n);
     } else if(st && st.truncated){
       const n=document.createElement('div'); n.className='th-statusnote';
@@ -6063,6 +6078,7 @@ function connect(name, isRetry){
   afterTerminalParserDrain(generation, ()=>{
     if (!isRetry) term.reset();
     resetTerminalSurface();
+    if(prevName !== name) threadResetPending = false;
     mouseGuard.reset(prevName === name);   // same session keeps the modes its app already armed; a
                                            // different session starts clean (see reset() for why)
     if(prevName !== name){

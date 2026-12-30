@@ -217,6 +217,7 @@
     return {
       pages, sessionId: head.sessionId, totalPages: head.pages, expiresAt: head.expiresAt,
       fetchId: head.fetchId || '', truncated: !!head.truncated,
+      incomplete: Number(head.pages || 0) > pages.length,
       totalMessages: Number.isFinite(Number(head.totalMessages)) ? Number(head.totalMessages) : 0,
     };
   }

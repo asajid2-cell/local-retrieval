@@ -331,8 +331,13 @@ test('switching sessions in Live mode never folds the previous session screen in
 
     await page.evaluate(() => connect('beta'));
     await page.waitForTimeout(500);
-    text = await page.evaluate(() => document.querySelector('#threads').innerText);
+    const navState = await page.evaluate(() => ({
+      text: document.querySelector('#threads').innerText,
+      modes: [...document.querySelectorAll('#threadnav .tchip.mode')].map(b => b.textContent.trim()),
+    }));
+    text = navState.text;
     assert.doesNotMatch(text, /ALPHA UNIQUE ANSWER/, 'old session screen must be cleared before new output arrives');
+    assert.deepEqual(navState.modes, ['Live', 'Transcript'], 'Live | Transcript switch stays available while connecting');
     await sendBottom(host, page, 'beta', [
       '❯ BETA QUESTION', '⏺ BETA UNIQUE ANSWER', '', '─'.repeat(60), '❯ ', '─'.repeat(60),
     ]);
@@ -374,5 +379,41 @@ test('an explicit Refresh supersedes an in-flight passive transcript load', asyn
     text = await page.evaluate(() => document.querySelector('#threads').innerText);
     assert.match(text, /fresh after explicit refresh/);
     assert.doesNotMatch(text, /stale cached transcript/, 'the superseded load must not overwrite the fresh capture');
+  });
+});
+
+test('an incomplete passive transcript capture asks the PC for the full capture instead of presenting a partial slice', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => {
+      window.__refreshCalls = 0;
+      MuxReader.loadPages = async () => ({
+        pages: [{
+          schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'partial-fetch', page: 1, pages: 3,
+          messages: [{ role: 'assistant', text: 'partial slice only', ordinal: 1, ts: 1000 }],
+        }],
+        sessionId: 'chat-alpha-1', fetchId: 'partial-fetch', totalPages: 3,
+      });
+      MuxReader.refresh = async () => {
+        window.__refreshCalls++;
+        return {
+          ok: true, verified: true, pages: [{
+            schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'full-fetch', page: 1, pages: 1,
+            messages: [{ role: 'assistant', text: 'complete transcript after refresh', ordinal: 2, ts: 2000 }],
+          }], sessionId: 'chat-alpha-1', fetchId: 'full-fetch', totalPages: 1,
+        };
+      };
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(800);
+    const state = await page.evaluate(() => ({
+      calls: window.__refreshCalls,
+      text: document.querySelector('#threads').innerText,
+    }));
+    assert.equal(state.calls, 1, 'partial passive pages fall through to a PC refresh request');
+    assert.match(state.text, /complete transcript after refresh/);
   });
 });
