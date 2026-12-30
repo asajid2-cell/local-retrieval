@@ -352,16 +352,16 @@ test('older-history pagination loads the next batch and merges it into one clean
       }));
       MuxReader.loadPages = async sid => ({
         pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-newest', page: 1, pages: 1,
-          truncated: true, before: 5, totalMessages: 10, messages: newest }],
-        sessionId: sid, fetchId: 'fetch-newest', totalPages: 1, truncated: true, before: 5, totalMessages: 10,
+          truncated: true, before: 5, prefixFingerprint: 'fp-cursor-5', sourcePrefixFingerprint: 'fp-source-10', totalMessages: 10, messages: newest }],
+        sessionId: sid, fetchId: 'fetch-newest', totalPages: 1, truncated: true, before: 5, prefixFingerprint: 'fp-cursor-5', sourcePrefixFingerprint: 'fp-source-10', totalMessages: 10,
       });
       MuxReader.refresh = async (sid, opts) => {
         window.__olderCalls.push(opts);
         return {
           ok: true, verified: true,
           pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, page: 1, pages: 1,
-            truncated: false, before: 0, totalMessages: 10, messages: older }],
-          sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, totalPages: 1, truncated: false, before: 0, totalMessages: 10,
+            truncated: false, before: 0, prefixFingerprint: 'fp-cursor-0', sourcePrefixFingerprint: 'fp-cursor-5', totalMessages: 10, messages: older }],
+          sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, totalPages: 1, truncated: false, before: 0, prefixFingerprint: 'fp-cursor-0', sourcePrefixFingerprint: 'fp-cursor-5', totalMessages: 10,
         };
       };
     });
@@ -411,16 +411,16 @@ test('an incomplete older-history batch is rejected without advancing the cursor
       }));
       MuxReader.loadPages = async sid => ({
         pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-newest', page: 1, pages: 1,
-          truncated: true, before: 5, totalMessages: 10, messages: newest }],
-        sessionId: sid, fetchId: 'fetch-newest', totalPages: 1, truncated: true, before: 5, totalMessages: 10,
+          truncated: true, before: 5, prefixFingerprint: 'fp-cursor-5', sourcePrefixFingerprint: 'fp-source-10', totalMessages: 10, messages: newest }],
+        sessionId: sid, fetchId: 'fetch-newest', totalPages: 1, truncated: true, before: 5, prefixFingerprint: 'fp-cursor-5', sourcePrefixFingerprint: 'fp-source-10', totalMessages: 10,
       });
       MuxReader.refresh = async (sid) => {
         window.__olderCalls++;
         return {
           ok: true, verified: true,
           pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, page: 1, pages: 3,
-            truncated: false, before: 0, totalMessages: 10, messages: older }],
-          sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, totalPages: 3, truncated: false, before: 0, totalMessages: 10,
+            truncated: false, before: 0, prefixFingerprint: 'fp-cursor-3', sourcePrefixFingerprint: 'fp-cursor-5', totalMessages: 10, messages: older }],
+          sessionId: sid, fetchId: 'fetch-older', requestedBefore: 5, totalPages: 3, truncated: false, before: 0, prefixFingerprint: 'fp-cursor-3', sourcePrefixFingerprint: 'fp-cursor-5', totalMessages: 10,
         };
       };
     });
@@ -575,6 +575,41 @@ test('an explicit Refresh supersedes an in-flight passive transcript load', asyn
     text = await page.evaluate(() => document.querySelector('#threads').innerText);
     assert.match(text, /fresh after explicit refresh/);
     assert.doesNotMatch(text, /stale cached transcript/, 'the superseded load must not overwrite the fresh capture');
+  });
+});
+
+test('an expired/superseded Refresh keeps the displayed transcript intact', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => {
+      MuxReader.loadPages = async sid => ({
+        pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-keep', page: 1, pages: 1,
+          messages: [
+            { role: 'user', text: 'keep this displayed message', ordinal: 1, ts: 1000 },
+            { role: 'assistant', text: 'and this answer too', ordinal: 2, ts: 2000 },
+          ] }],
+        sessionId: sid, fetchId: 'fetch-keep', totalPages: 1,
+      });
+      MuxReader.refresh = async () => ({
+        ok: false, expired: true, error: 'This transcript capture was superseded or expired — press Refresh again.',
+      });
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(() => document.querySelectorAll('#threads .th-body').length), 2);
+    await page.evaluate(() => document.querySelector('#threadnav .tchip.refresh').click());
+    await page.waitForTimeout(600);
+    const state = await page.evaluate(() => ({
+      bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+      errorText: (document.querySelector('#threads .th-alt') || {}).textContent || '',
+      empty: (document.querySelector('#threads .th-empty') || {}).textContent || '',
+    }));
+    assert.deepEqual(state.bodies, ['keep this displayed message', 'and this answer too']);
+    assert.match(state.errorText, /superseded or expired/);
+    assert.doesNotMatch(state.empty, /No messages/);
   });
 });
 

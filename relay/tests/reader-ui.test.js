@@ -251,6 +251,15 @@ test('TRUST: a bridge-acked failure surfaces as failure, with its detail', async
   assert.match(result.detail, /session log not found/);
 });
 
+test('refresh treats an expired/superseded exact-fetch capture as failure, not empty success', async () => {
+  const { reader } = harness({ noPages: true });
+  const result = await reader.refresh('s1', { timeoutMs: 30000, intervalMs: 1000 });
+  assert.equal(result.ok, false, 'missing exact-fetch pages cannot be reported as success');
+  assert.equal(result.expired, true);
+  assert.equal(result.verified, undefined);
+  assert.match(result.error, /superseded or expired/);
+});
+
 test('refresh does not enqueue anything while the PC bridge is offline', async () => {
   const { reader, calls } = harness({ bridgeLive: false });
   const result = await reader.refresh('s1', { timeoutMs: 30000, intervalMs: 1000 });

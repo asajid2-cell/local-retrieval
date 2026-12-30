@@ -221,6 +221,8 @@
       fetchId: head.fetchId || '', truncated: !!head.truncated,
       incomplete: Number(head.pages || 0) > pages.length,
       before: Number(head.before) || 0,
+      prefixFingerprint: String(head.prefixFingerprint || ''),
+      sourcePrefixFingerprint: String(head.sourcePrefixFingerprint || ''),
       requestedBefore: Number(head.requestedBefore) || 0,
       totalMessages: Number.isFinite(Number(head.totalMessages)) ? Number(head.totalMessages) : 0,
     };
@@ -315,6 +317,8 @@
     if (settled.status !== 'done') return { ok: false, requested: true, failed: true, detail: String(settled.detail || '') };
 
     const loaded = await loadPages(sessionId, undefined, { fetchId: queued && queued.id });
+    if (loaded && loaded.expired)
+      return { ok: false, expired: true, error: 'This transcript capture was superseded or expired — press Refresh again.' };
     return { ok: true, verified: true, detail: String(settled.detail || ''), ...loaded };
   }
   READER.refresh = refresh;

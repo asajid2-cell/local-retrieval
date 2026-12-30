@@ -416,6 +416,15 @@ public sealed class TranscriptFetchTests
         var olderRoot = Parse(older[0].Json);
         Assert.AreEqual(0, olderRoot.GetProperty("before").GetInt32(), "second pagination batch reaches the end");
         Assert.IsFalse(olderRoot.GetProperty("truncated").GetBoolean());
+        Assert.AreEqual(clippedRoot.GetProperty("prefixFingerprint").GetString(),
+            olderRoot.GetProperty("sourcePrefixFingerprint").GetString(),
+            "older batch proves it saw the same source prefix the previous cursor recorded");
+        var shortened = TranscriptFetchProjection.BuildPages(Sid, FetchId, many.Take(1).ToList(), redact: false, before: cursor);
+        var shortenedRoot = Parse(shortened[0].Json);
+        Assert.AreEqual(1, shortenedRoot.GetProperty("messages").GetArrayLength());
+        Assert.AreNotEqual(clippedRoot.GetProperty("prefixFingerprint").GetString(),
+            shortenedRoot.GetProperty("sourcePrefixFingerprint").GetString(),
+            "a shortened source prefix produces a different identity");
         var seen = new HashSet<string>();
         foreach (var page in clipped.Concat(older))
         {

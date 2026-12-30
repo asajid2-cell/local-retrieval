@@ -418,9 +418,15 @@ test('older-history pagination batches stay in a side slot and never overwrite t
     const head = await enqueueFetch(h, sessionId);
     assert.equal(head.status, 200);
     const [headLease] = await leaseCommands(h);
+    const wrongFetch = await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'cross-contaminated page' }]),
+      fetchId: 'another-command',
+    }, { [BRIDGE_HEADER]: headLease.bridgeToken });
+    assert.equal(wrongFetch.status, 409, 'page fetchId must match the command behind its bridge token');
+    assert.match(wrongFetch.body.error, /fetchId does not match/);
     assert.equal((await pushPage(h, sessionId, {
       ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'newest head message', ordinal: 9 }]),
-      truncated: true, before: 5, totalMessages: 10,
+      fetchId: head.body.id, truncated: true, before: 5, totalMessages: 10,
     }, { [BRIDGE_HEADER]: headLease.bridgeToken })).status, 200);
 
     const older = await enqueueFetch(h, sessionId, { before: 5, intentId: 'older-batch-1' });
@@ -428,9 +434,13 @@ test('older-history pagination batches stay in a side slot and never overwrite t
     const leases = await leaseCommands(h);
     const olderLease = leases.find(c => c.id === older.body.id);
     assert.equal(olderLease.before, 5);
+    // A newer head command is pending while the older command's in-flight page lands: the token +
+    // fetchId still bind the upload to the older command and its side slot, never the newer head.
+    const nextHead = await enqueueFetch(h, sessionId, { intentId: 'next-head-command' });
+    assert.equal(nextHead.status, 200);
     assert.equal((await pushPage(h, sessionId, {
       ...pageBody(sessionId, 1, 1, [{ role: 'user', text: 'oldest side message', ordinal: 1 }]),
-      truncated: false, before: 0, totalMessages: 10,
+      fetchId: older.body.id, truncated: false, before: 0, totalMessages: 10,
     }, { [BRIDGE_HEADER]: olderLease.bridgeToken })).status, 200);
 
     const latest = await h.json('GET', `/api/transcripts/${sessionId}`);
@@ -443,6 +453,23 @@ test('older-history pagination batches stay in a side slot and never overwrite t
     assert.equal(side.before, 0);
     assert.equal(side.truncated, false);
     assert.equal(side.requestedBefore, 5);
+  });
+});
+
+test('default GET never serves a side batch when no head capture exists', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-sideonly';
+    const older = await enqueueFetch(h, sessionId, { before: 5, intentId: 'side-only' });
+    assert.equal(older.status, 200);
+    const [lease] = await leaseCommands(h);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'user', text: 'side only', ordinal: 1 }]),
+      fetchId: older.body.id, truncated: false, before: 0,
+    }, { [BRIDGE_HEADER]: lease.bridgeToken })).status, 200);
+    assert.equal((await h.request('GET', `/api/transcripts/${sessionId}`)).status, 404,
+      'a side batch must never masquerade as the latest head capture');
+    const side = await h.json('GET', `/api/transcripts/${sessionId}?fetchId=${encodeURIComponent(older.body.id)}`);
+    assert.equal(side.messages[0].text, 'side only');
   });
 });
 

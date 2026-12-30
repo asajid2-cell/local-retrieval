@@ -1840,7 +1840,7 @@ function transcriptSessionLabel(name){
 }
 function transcriptEntry(sessionId){
   if(!sessionId) return null;
-  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', truncated:false, incomplete:false, olderBefore:0, olderLoading:false, olderError:'', totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
+  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', prefixFingerprint:'', truncated:false, incomplete:false, olderBefore:0, olderLoading:false, olderError:'', totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
 }
 function sessionOutputCount(name){
   return Number(sessionOutputSeq[String(name||current||'')]||0);
@@ -1858,6 +1858,7 @@ function setTranscriptPages(st, pages, meta){
   st.incomplete=!!(meta && meta.incomplete)
     || (Number((meta && meta.totalPages) || (head && head.pages) || 0) > st.pages.length);
   st.olderBefore=Number((meta && meta.before) || (head && head.before) || 0) || 0;
+  st.prefixFingerprint=String((meta && meta.prefixFingerprint) || (head && head.prefixFingerprint) || '');
   st.olderLoading=false; st.olderError='';
   st.totalMessages=Number((meta && meta.totalMessages) || head.totalMessages || 0) || 0;
   st.view=transcriptMessagesFor(st);
@@ -1926,7 +1927,7 @@ async function loadTranscript(sessionId, opts){
         });
         if(!still()) return null;
         if(view && Array.isArray(view.pages) && view.pages.length){
-          if(!(Number(view.totalPages||0) > view.pages.length)){
+          if(Number(view.requestedBefore||0)===0 && !(Number(view.totalPages||0) > view.pages.length)){
             setTranscriptPages(st, view.pages, view);
             st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
             return {ok:true};
@@ -1996,12 +1997,10 @@ async function loadOlderTranscript(){
   const cursor=Number(st.olderBefore)||0;
   let job=null;
   job=(async()=>{
-    await Promise.resolve();
     st.olderLoading=true; st.olderError=''; scheduleTranscriptRender();
     const seq=++st.seq; const still=()=>st.seq===seq;
-    st.status='refreshing'; scheduleTranscriptRender();
     try{
-      const result=await MuxReader.refresh(sessionId, {before:cursor, timeoutMs:60000, intervalMs:1200});
+      const result=await Promise.resolve().then(()=>MuxReader.refresh(sessionId, {before:cursor, timeoutMs:60000, intervalMs:1200}));
       if(!still()) return {ok:false};
       if(result && result.ok && Array.isArray(result.pages) && result.pages.length){
         const headPage=result.pages.find(p=>p && p.page===1) || result.pages[0] || {};
@@ -2011,20 +2010,28 @@ async function loadOlderTranscript(){
           || (Number(result.totalPages || headPage.pages || 0) > result.pages.length));
         const returnedFetch=String(result.fetchId || headPage.fetchId || '');
         const returnedRequested=Number(result.requestedBefore !== undefined ? result.requestedBefore : headPage.requestedBefore) || 0;
+        const returnedSourceFingerprint=String(result.sourcePrefixFingerprint || headPage.sourcePrefixFingerprint || '');
+        const nextPrefixFingerprint=String(result.prefixFingerprint || headPage.prefixFingerprint || '');
         // Identity + completeness fencing before touching existing pages/cursor: a response for another
-        // cursor/batch, a missing fetch identity, an incomplete batch, or a cursor that does not move
-        // strictly older must be rejected without merging or normalizing IDs.
+        // cursor/batch, a missing fetch identity, an incomplete batch, a shortened source prefix, or a
+        // cursor that does not move strictly older must be rejected without merging or normalizing IDs.
         const returnedMsgs=[];
         result.pages.forEach(p=>{ if(p && Array.isArray(p.messages)) p.messages.forEach(m=>returnedMsgs.push(m)); });
-        const currentOrds=st.view.map(m=>m && m.ordinal).filter(n=>Number.isFinite(n));
-        const retOrds=returnedMsgs.map(m=>m && m.ordinal).filter(n=>Number.isFinite(n));
+        let curMin=Infinity, retMax=-Infinity, curOrdCount=0, retOrdCount=0;
+        for(const m of st.view){ if(m && Number.isFinite(m.ordinal)){ curOrdCount++; if(m.ordinal<curMin) curMin=m.ordinal; } }
+        for(const m of returnedMsgs){ if(m && Number.isFinite(m.ordinal)){ retOrdCount++; if(m.ordinal>retMax) retMax=m.ordinal; } }
         let rejected='';
         if(!returnedFetch) rejected='Older-history response has no fetch identity';
         else if(returnedRequested!==cursor) rejected='Older-history response did not match the requested cursor';
         else if(nextIncomplete) rejected='The older-history batch is incomplete — try Load older history again';
         else if(!(nextBefore<cursor)) rejected='The older-history batch did not progress to an earlier cursor';
-        else if(currentOrds.length && retOrds.length
-          && Math.max.apply(null,retOrds)>=Math.min.apply(null,currentOrds))
+        else if(returnedMsgs.length!==cursor-nextBefore)
+          rejected='The older-history batch did not cover the requested cursor range';
+        else if(!returnedSourceFingerprint || (st.prefixFingerprint && returnedSourceFingerprint!==st.prefixFingerprint))
+          rejected='The archived source prefix changed — refusing to merge an incompatible older batch';
+        else if(nextBefore>0 && !nextPrefixFingerprint)
+          rejected='The older-history response is missing the continuing prefix identity';
+        else if(curOrdCount && retOrdCount && retMax>=curMin)
           rejected='The older-history batch overlaps newer messages — refusing to merge';
         if(rejected){
           st.status='ready'; st.olderError=rejected;
@@ -2047,6 +2054,7 @@ async function loadOlderTranscript(){
         }
         st.olderBefore=nextBefore;
         st.truncated=nextTruncated;
+        st.prefixFingerprint=nextPrefixFingerprint;
         // Older-history fetches never change the live tail, so leave st.liveSeq untouched.
         st.status='ready'; st.updatedAt=Date.now();
         return {ok:true};

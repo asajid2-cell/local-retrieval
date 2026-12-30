@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -107,6 +108,7 @@ public static class TranscriptFetchProjection
         // last page we fill is the oldest and it is the one that gets dropped at the cap. With an older
         // cursor, start at the end of the requested prefix instead of the end of the whole chat.
         var limit = before.HasValue ? Math.Max(0, Math.Min(before.Value, clean.Count)) : clean.Count;
+        var sourcePrefixFingerprint = PrefixFingerprint(clean, limit);
         var slices = new List<List<WireMessage>>();
         var index = limit - 1;
         while (index >= 0 && slices.Count < MaxPages)
@@ -132,6 +134,7 @@ public static class TranscriptFetchProjection
         // cursor (count of older messages still available) for the next older-history pagination request.
         var nextBefore = index + 1;
         var truncated = nextBefore > 0;
+        var prefixFingerprint = PrefixFingerprint(clean, nextBefore);
         var totalMessages = clean.Count;
         var pages = new List<TranscriptPage>(slices.Count);
         for (var i = 0; i < slices.Count; i++)
@@ -145,6 +148,8 @@ public static class TranscriptFetchProjection
                 pages = slices.Count,
                 truncated,
                 before = nextBefore,
+                prefixFingerprint,
+                sourcePrefixFingerprint,
                 totalMessages,
                 messages = slices[i],
             });
@@ -186,6 +191,29 @@ public static class TranscriptFetchProjection
     private static int MessageBytes(WireMessage m)
         => Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(m));
 
+    // A stable digest of the unreturned older prefix: it binds each cursor to the exact source prefix the
+    // previous batch saw, so a shortened or rewritten archive is rejected rather than skipped silently.
+    private static string PrefixFingerprint(List<WireMessage> clean, int count)
+    {
+        var n = Math.Max(0, Math.Min(count, clean.Count));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Feed(string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value ?? "");
+            hash.AppendData(BitConverter.GetBytes(bytes.Length));
+            hash.AppendData(bytes);
+        }
+        Feed("prefix:" + n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        for (var i = 0; i < n; i++)
+        {
+            var m = clean[i];
+            Feed(m.Role); Feed(m.Text);
+            Feed(m.Ts.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Feed(m.Kind ?? ""); Feed(m.Ordinal?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "");
+        }
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    }
+
     private static int EnvelopeOverhead(string sessionId, string fetchId)
         => Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new
         {
@@ -196,6 +224,8 @@ public static class TranscriptFetchProjection
             pages = MaxPages,
             truncated = true,
             before = int.MaxValue,
+            prefixFingerprint = new string('f', 64),
+            sourcePrefixFingerprint = new string('f', 64),
             totalMessages = int.MaxValue,
             messages = Array.Empty<WireMessage>(),
         })) + 16;   // slack for the growing digits/brackets
