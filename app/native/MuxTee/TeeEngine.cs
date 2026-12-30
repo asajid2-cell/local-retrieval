@@ -525,7 +525,7 @@ internal sealed class TeeEngine : IDisposable
                     // The ack means "these bytes reached the child", which is the only claim muxd's
                     // write_confirmed can honestly make. Answering at enqueue time would let a remote
                     // sender believe a keystroke landed when the child had already gone away.
-                    _input.NotifyWritten(item.Rid, ok);
+                    _input.NotifyWritten(item.Rid, ok, item.ReceiptToken);
                 }
             }
         }

@@ -143,7 +143,7 @@ internal static class Program
             // While unwatched the link drops frames, so muxd's ring stopped at the last watched moment.
             // Push a fresh snapshot the instant a viewer attaches, so the attach's `sb` reads our history
             // and not a stale one (spec section 6.5).
-            link.WatchChanged += () => link.ReplaceHistory(engine.Ring.Snapshot());
+            link.WatchChanged += generation => link.ReplaceHistory(engine.Ring.Snapshot(), generation);
         }
         engine.Start();
         Log.Write($"tee: {spec.Image} cols={cols} rows={rows} bundledConpty={pc.UsedBundledDll} " +

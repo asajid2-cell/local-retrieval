@@ -6,16 +6,19 @@ namespace MuxTee;
 
 // One item waiting for T3. `Rid` is set only for a REMOTE frame: the sender asked for an
 // `inputResult` and muxd is waiting on it (OwnerSession.write_confirmed), so the answer is owed once the
-// bytes have actually reached the child, not when they were queued.
+// bytes have actually reached the child, not when they were queued. `ReceiptToken` is the link's unique
+// per-input correlation token: wire rids can repeat across connections, so the ack is keyed on the token.
 internal readonly struct InputItem
 {
     public readonly byte[] Data;
     public readonly string? Rid;
+    public readonly long ReceiptToken;
 
-    public InputItem(byte[] data, string? rid)
+    public InputItem(byte[] data, string? rid, long receiptToken = 0)
     {
         Data = data;
         Rid = rid;
+        ReceiptToken = receiptToken;
     }
 }
 
@@ -28,36 +31,41 @@ internal sealed class InputQueue
     private readonly Action<string> _log;
 
     // Raised by T3 after a remote item was written (ok) or the write threw (not ok). The net link turns
-    // this into the wire ack; nothing here knows about websockets.
-    public event Action<string, bool>? Written;
+    // this into the wire ack; nothing here knows about websockets. `receiptToken` is the link's own
+    // correlation token (wire rid can be reused across connections); 0 means no receipt was owed.
+    public event Action<string, long, bool>? Written;
 
     public InputQueue(Action<string> log) => _log = log;
 
-    public void Enqueue(byte[] chunk) => Enqueue(chunk, null);
+    public bool Enqueue(byte[] chunk) => Enqueue(chunk, null, 0);
 
     // `rid` is the sender's receipt id. A local keystroke passes null and owes nobody an answer.
-    public void Enqueue(byte[] chunk, string? rid)
+    public bool Enqueue(byte[] chunk, string? rid) => Enqueue(chunk, rid, 0);
+
+    public bool Enqueue(byte[] chunk, string? rid, long receiptToken)
     {
-        if (chunk is null || chunk.Length == 0) return;
+        if (chunk is null || chunk.Length == 0) return false;
         try
         {
             // Unbounded: a full queue would mean the child has stopped reading its input, and blocking
             // here would freeze local typing. The alternative (dropping) would corrupt sequences.
-            _queue.Add(new InputItem(chunk, rid));
+            _queue.Add(new InputItem(chunk, rid, receiptToken));
+            return true;
         }
         catch (InvalidOperationException)
         {
             // CompleteAdding already ran - we are shutting down; drop it.
+            return false;
         }
     }
 
     // Blocks until one item is available or the queue is completed and drained.
     public bool TryTake(out InputItem item) => _queue.TryTake(out item, Timeout.Infinite);
 
-    internal void NotifyWritten(string? rid, bool ok)
+    internal void NotifyWritten(string? rid, bool ok, long receiptToken = 0)
     {
         if (rid is null) return;
-        try { Written?.Invoke(rid, ok); } catch (Exception ex) { _log("input ack hook: " + ex.Message); }
+        try { Written?.Invoke(rid, receiptToken, ok); } catch (Exception ex) { _log("input ack hook: " + ex.Message); }
     }
 
     public void Complete() => _queue.CompleteAdding();
