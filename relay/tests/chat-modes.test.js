@@ -197,12 +197,14 @@ test('phone Transcript mode streams parked pages, shows compactions, stays fetch
     assert.equal(view.compaction, true, 'the compaction boundary renders as a divider');
     assert.equal(view.summary, true, 'the compaction summary renders as a collapsible card');
     assert.equal(view.summaryOpen, false);
-    assert.equal(view.placeholder, 'Message the live session…');
+    assert.equal(view.placeholder, 'Switch to Live to send');
     assert.equal(view.loadCalls, 1, 'auto-fetch happens once on entry');
     assert.equal(view.refreshCalls, 0, 'parked pages are read without asking the PC again');
     assert.equal(view.refreshButton, true);
 
-    // The composer remains live in Transcript mode: it still sends to the live session.
+    // Transcript archives do not expose a send target: the composer is disabled and direct submission
+    // is refused until the reader explicitly switches to Live.
+    assert.equal(await page.evaluate(() => document.querySelector('#threadinput').disabled), true);
     const mark = host.messages.length;
     await page.evaluate(async () => {
       const ta = document.querySelector('#threadinput');
@@ -211,13 +213,20 @@ test('phone Transcript mode streams parked pages, shows compactions, stays fetch
       await sendThreadMessage();
     });
     await page.waitForTimeout(300);
-    assert.equal(inputSince(host, mark), 'hello from transcript\r', 'typing/sending still reaches the session in Transcript mode');
-
-    // Bouncing Live -> Transcript must not trigger another fetch.
+    assert.equal(inputSince(host, mark), '', 'Transcript mode must not send into the live leaf');
     await page.evaluate(() => {
       [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Live').click();
     });
     await page.waitForTimeout(200);
+    await page.evaluate(async () => {
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'hello from live';
+      ta.dispatchEvent(new Event('input'));
+      await sendThreadMessage();
+    });
+    await page.waitForTimeout(300);
+    assert.equal(inputSince(host, mark), 'hello from live\r', 'Live mode sends to the visible live leaf');
+    // Bouncing Live -> Transcript must not trigger another fetch.
     await page.evaluate(() => {
       [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
     });
@@ -306,10 +315,140 @@ test('Transcript mode windows long history and Load earlier keeps the reader at 
       };
     }, before.id);
     assert.equal(after.firstId, 'o0', 'older messages are prepended');
-    assert.equal(after.rendered, 250);
+    assert.equal(after.rendered, 200, 'the window stays bounded after loading earlier history');
     assert.ok(after.scrollTop > before.scrollTop, 'scrollTop moves down with the prepended history');
     assert.ok(after.offset !== null && Math.abs(after.offset - before.offset) <= 2,
       `anchor stayed at the same viewport offset: before=${before.offset} after=${after.offset}`);
+    const later=await page.evaluate(()=>({
+      later:(document.querySelector('#threads .th-later')||{}).textContent||'',
+      latest:(document.querySelector('#threads .th-latest')||{}).textContent||'',
+    }));
+    assert.equal(later.later, 'Load newer (50 more)');
+    assert.equal(later.latest, 'Jump to latest (50 newer)');
+    await page.evaluate(() => document.querySelector('#threads .th-later').click());
+    await page.waitForTimeout(400);
+    const back=await page.evaluate(()=>({
+      rendered:document.querySelectorAll('#threads .th-msg').length,
+      firstId:document.querySelector('#threads .th-msg').dataset.id,
+      later:!!document.querySelector('#threads .th-later'),
+      earlier:(document.querySelector('#threads .th-earlier')||{}).textContent||'',
+    }));
+    assert.equal(back.rendered, 200, 'later paging also stays bounded');
+    assert.equal(back.firstId, 'o50', 'later paging moves the overlapping window toward the tail');
+    assert.equal(back.later, false);
+    assert.equal(back.earlier, 'Load earlier (50 more)');
+  });
+});
+
+test('older-history pagination loads the next batch and merges it into one clean transcript', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => {
+      window.__olderCalls = [];
+      const newest = Array.from({ length: 5 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', text: `newest turn ${i + 5}`, ordinal: i + 5, ts: 1000 + i,
+      }));
+      const older = Array.from({ length: 5 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', text: `oldest turn ${i}`, ordinal: i, ts: 100 + i,
+      }));
+      MuxReader.loadPages = async sid => ({
+        pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-newest', page: 1, pages: 1,
+          truncated: true, before: 5, totalMessages: 10, messages: newest }],
+        sessionId: sid, fetchId: 'fetch-newest', totalPages: 1, truncated: true, before: 5, totalMessages: 10,
+      });
+      MuxReader.refresh = async (sid, opts) => {
+        window.__olderCalls.push(opts);
+        return {
+          ok: true, verified: true,
+          pages: [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-older', page: 1, pages: 1,
+            truncated: false, before: 0, totalMessages: 10, messages: older }],
+          sessionId: sid, fetchId: 'fetch-older', totalPages: 1, truncated: false, before: 0, totalMessages: 10,
+        };
+      };
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(500);
+    const first = await page.evaluate(() => ({
+      older: (document.querySelector('#threads .tchip.older') || {}).textContent || '',
+      bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+    }));
+    assert.equal(first.older, 'Load older history');
+    assert.equal(first.bodies.length, 5);
+    await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
+    await page.waitForTimeout(700);
+    const after = await page.evaluate(() => ({
+      calls: window.__olderCalls,
+      bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+      olderBtn: !!document.querySelector('#threads .tchip.older'),
+    }));
+    assert.equal(after.calls.length, 1);
+    assert.equal(after.calls[0].before, 5, 'the older fetch passes the cursor from the capture');
+    assert.equal(after.bodies.length, 10, 'older pages merge with the newest pages');
+    assert.match(after.bodies[0], /oldest turn 0/);
+    assert.match(after.bodies[after.bodies.length - 1], /newest turn 9/);
+    assert.equal(after.olderBtn, false, 'the control disappears once the oldest history is loaded');
+  });
+});
+
+test('Live mode keeps a bounded window while streaming and pages forward with overlap', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      const msgs = Array.from({ length: 260 }, (_, i) => ({
+        id: 'm' + i, role: i % 2 ? 'assistant' : 'user',
+        text: 'live message ' + i + ' with enough body text to make a scrollable bubble',
+      }));
+      threadAccum['alpha#'] = { msgs };
+      renderThreads(true);
+    });
+    await page.waitForTimeout(300);
+    const initial = await page.evaluate(() => ({
+      rendered: document.querySelectorAll('#threads .th-msg').length,
+      firstId: document.querySelector('#threads .th-msg').dataset.id,
+      earlier: (document.querySelector('#threads .th-earlier') || {}).textContent || '',
+    }));
+    assert.equal(initial.rendered, 200, 'Live DOM window is bounded at 200 messages');
+    assert.equal(initial.firstId, 'm60');
+    assert.equal(initial.earlier, 'Load earlier (60 more)');
+
+    await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      host.scrollTop = 0;
+      renderThreads(true);
+      const st = threadAccum['alpha#'];
+      for (let i = 260; i < 270; i++) {
+        st.msgs.push({ id: 'm' + i, role: 'assistant', text: 'live message ' + i + ' after append' });
+      }
+      renderThreads(true);
+    });
+    await page.waitForTimeout(300);
+    const pinned = await page.evaluate(() => ({
+      rendered: document.querySelectorAll('#threads .th-msg').length,
+      firstId: document.querySelector('#threads .th-msg').dataset.id,
+      pin: threadWindowFirst['alpha#'] || '',
+      later: (document.querySelector('#threads .th-later') || {}).textContent || '',
+      latest: (document.querySelector('#threads .th-latest') || {}).textContent || '',
+    }));
+    assert.equal(pinned.pin, 'm60', 'scrolled-up window stays pinned to its head');
+    assert.equal(pinned.rendered, 200, 'appends stay outside the bounded window');
+    assert.equal(pinned.firstId, 'm60');
+    assert.equal(pinned.later, 'Load newer (10 more)');
+    assert.equal(pinned.latest, 'Jump to latest (10 newer)');
+
+    await page.evaluate(() => document.querySelector('#threads .th-later').click());
+    await page.waitForTimeout(300);
+    const advanced = await page.evaluate(() => ({
+      rendered: document.querySelectorAll('#threads .th-msg').length,
+      firstId: document.querySelector('#threads .th-msg').dataset.id,
+      later: !!document.querySelector('#threads .th-later'),
+    }));
+    assert.equal(advanced.rendered, 200);
+    assert.equal(advanced.firstId, 'm70', 'overlapping Load newer advances to the tail window');
+    assert.equal(advanced.later, false);
   });
 });
 

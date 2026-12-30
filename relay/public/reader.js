@@ -218,6 +218,7 @@
       pages, sessionId: head.sessionId, totalPages: head.pages, expiresAt: head.expiresAt,
       fetchId: head.fetchId || '', truncated: !!head.truncated,
       incomplete: Number(head.pages || 0) > pages.length,
+      before: Number(head.before) || 0,
       totalMessages: Number.isFinite(Number(head.totalMessages)) ? Number(head.totalMessages) : 0,
     };
   }
@@ -291,8 +292,10 @@
     if (!principalAuth) return { ok: false, error: 'Transcript authorization unavailable; no fetch was requested.' };
     let response;
     try {
+      const command = { type: 'transcriptfetch', sessionId: String(sessionId), principalAuth };
+      if (Number.isInteger(opts.before) && opts.before > 0) command.before = opts.before;
       response = await thePost()(apiBase() + '/api/app-commands',
-        { type: 'transcriptfetch', sessionId: String(sessionId), principalAuth },
+        command,
         'transcript-read');
     } catch (error) {
       return { ok: false, error: String((error && error.message) || error) };

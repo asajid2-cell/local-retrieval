@@ -215,11 +215,16 @@ test('transcriptfetch enqueues read-only, needs sessionId + a principal envelope
     assert.equal(ok.body.status, 'pending');
     const failing = await enqueueFetch(h, 's-beta');
     assert.equal(failing.status, 200);
+    const older = await enqueueFetch(h, 's-gamma', { before: 12 });
+    assert.equal(older.status, 200);
 
     const leased = await leaseCommands(h);
     const alpha = leased.find(c => c.id === ok.body.id);
     const beta = leased.find(c => c.id === failing.body.id);
-    assert.ok(alpha && beta, 'both transcriptfetch commands lease');
+    const gamma = leased.find(c => c.id === older.body.id);
+    assert.ok(alpha && beta && gamma, 'all transcriptfetch commands lease');
+    assert.equal(gamma.before, 12, 'the older-history cursor rides the lease to the PC bridge');
+    await ackLeased(h, gamma, { ok: false });
     assert.equal(alpha.type, 'transcriptfetch');
     assert.equal(alpha.replayPolicy, 'read-only');
     assert.equal(alpha.sessionId, 's-alpha');
@@ -357,6 +362,8 @@ test('a page for a session nobody requested is refused, and bad shapes are rejec
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 'first' }]), /ordinal must be a non-negative integer/],
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: -1 }]), /ordinal must be a non-negative integer/],
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 1.5 }]), /ordinal must be a non-negative integer/],
+      [{ ...pageBody(sessionId, 1, 1, []), before: -1 }, /before must be a non-negative integer/],
+      [{ ...pageBody(sessionId, 1, 1, []), before: '5' }, /before must be a non-negative integer/],
     ];
     for (const [body, pattern] of bad) {
       const res = await pushPage(h, sessionId, body);
@@ -379,11 +386,13 @@ test('transcript pages carry additive role/kind/ordinal/truncated metadata throu
         { role: 'assistant', text: 'after', ordinal: 9 },
       ]),
       truncated: true,
+      before: 7,
       totalMessages: 12,
     });
     assert.equal(pushed.status, 200, pushed.text);
     const got = await h.json('GET', `/api/transcripts/${sessionId}`);
     assert.equal(got.truncated, true);
+    assert.equal(got.before, 7);
     assert.equal(got.totalMessages, 12);
     assert.deepEqual(got.messages, [
       { role: 'user', text: 'before', ordinal: 0, kind: 'user' },
@@ -397,6 +406,7 @@ test('transcript pages carry additive role/kind/ordinal/truncated metadata throu
     assert.equal((await pushPage(h, legacyId, pageBody(legacyId, 1, 1, [{ role: 'assistant', text: 'old bridge' }]))).status, 200);
     const legacy = await h.json('GET', `/api/transcripts/${legacyId}`);
     assert.equal(legacy.truncated, false);
+    assert.equal(legacy.before, 0);
     assert.equal(legacy.totalMessages, 0);
     assert.deepEqual(legacy.messages, [{ role: 'assistant', text: 'old bridge' }]);
   });

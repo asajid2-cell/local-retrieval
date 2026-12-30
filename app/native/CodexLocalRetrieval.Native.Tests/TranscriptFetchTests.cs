@@ -410,6 +410,19 @@ public sealed class TranscriptFetchTests
         var clippedRoot = Parse(clipped[0].Json);
         Assert.IsTrue(clippedRoot.GetProperty("truncated").GetBoolean(), "dropping oldest pages must be declared");
         Assert.AreEqual(many.Count, clippedRoot.GetProperty("totalMessages").GetInt32());
+        var cursor = clippedRoot.GetProperty("before").GetInt32();
+        Assert.IsTrue(cursor > 0, "an older-history cursor must be returned for the dropped prefix");
+        var older = TranscriptFetchProjection.BuildPages(Sid, FetchId, many, redact: false, before: cursor);
+        var olderRoot = Parse(older[0].Json);
+        Assert.AreEqual(0, olderRoot.GetProperty("before").GetInt32(), "second pagination batch reaches the end");
+        Assert.IsFalse(olderRoot.GetProperty("truncated").GetBoolean());
+        var seen = new HashSet<string>();
+        foreach (var page in clipped.Concat(older))
+        {
+            foreach (var m in Parse(page.Json).GetProperty("messages").EnumerateArray())
+                seen.Add(m.GetProperty("text").GetString()!.Substring(0, 12));
+        }
+        Assert.AreEqual(many.Count, seen.Count, "pagination walks every message with no duplicates");
     }
 
     [TestMethod]

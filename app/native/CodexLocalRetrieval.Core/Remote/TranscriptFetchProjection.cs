@@ -79,12 +79,15 @@ public static class TranscriptFetchProjection
 
     public sealed record TranscriptPage(int Page, int Pages, int MessageCount, string Json);
 
-    // Pack newest-first into <=MaxPageBytes pages, at most MaxPages of them.
+    // Pack newest-first into <=MaxPageBytes pages, at most MaxPages of them. `before` is the older-history
+    // cursor: when set, only the prefix messages[0..before) is eligible, so a subsequent fetch can page back
+    // through everything older than the first batch. `before` in the JSON output is the next cursor (0 = end).
     public static IReadOnlyList<TranscriptPage> BuildPages(
         string sessionId,
         string fetchId,
         IReadOnlyList<ArchiveMessage>? messages,
-        bool redact)
+        bool redact,
+        int? before = null)
     {
         var clean = new List<WireMessage>();
         foreach (var m in messages ?? (IReadOnlyList<ArchiveMessage>)Array.Empty<ArchiveMessage>())
@@ -101,9 +104,11 @@ public static class TranscriptFetchProjection
         }
 
         // Walk oldest->newest is wrong for a newest-first page 1: fill from the END backwards, so the
-        // last page we fill is the oldest and it is the one that gets dropped at the cap.
+        // last page we fill is the oldest and it is the one that gets dropped at the cap. With an older
+        // cursor, start at the end of the requested prefix instead of the end of the whole chat.
+        var limit = before.HasValue ? Math.Max(0, Math.Min(before.Value, clean.Count)) : clean.Count;
         var slices = new List<List<WireMessage>>();
-        var index = clean.Count - 1;
+        var index = limit - 1;
         while (index >= 0 && slices.Count < MaxPages)
         {
             var slice = new List<WireMessage>();
@@ -123,9 +128,10 @@ public static class TranscriptFetchProjection
 
         // An authoritative empty capture so an older parked transcript is replaced.
         if (slices.Count == 0) slices.Add(new List<WireMessage>());
-        // Completeness metadata: `truncated` is true when the oldest messages were dropped against the page
-        // cap, so a reader can say plainly that this capture is only the newest slice of history.
-        var truncated = index >= 0;
+        // Completeness metadata: `truncated` means older messages remain beyond this batch; `before` is the
+        // cursor (count of older messages still available) for the next older-history pagination request.
+        var nextBefore = index + 1;
+        var truncated = nextBefore > 0;
         var totalMessages = clean.Count;
         var pages = new List<TranscriptPage>(slices.Count);
         for (var i = 0; i < slices.Count; i++)
@@ -138,6 +144,7 @@ public static class TranscriptFetchProjection
                 page = i + 1,
                 pages = slices.Count,
                 truncated,
+                before = nextBefore,
                 totalMessages,
                 messages = slices[i],
             });
@@ -188,6 +195,7 @@ public static class TranscriptFetchProjection
             page = MaxPages,
             pages = MaxPages,
             truncated = true,
+            before = int.MaxValue,
             totalMessages = int.MaxValue,
             messages = Array.Empty<WireMessage>(),
         })) + 16;   // slack for the growing digits/brackets

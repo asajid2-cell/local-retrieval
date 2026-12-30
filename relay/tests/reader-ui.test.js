@@ -327,15 +327,16 @@ test('a fetch generation rollover during load fails instead of mixing pages', as
   await assert.rejects(reader.loadPages('s1'), /transcript changed while loading/);
 });
 
-test('loadPages reports a capture with missing pages as incomplete', async () => {
+test('loadPages reports a capture with missing pages as incomplete and carries the older cursor', async () => {
   const reader = loadReader();
   reader.base = '';
-  const head = { ...PAGE_TWO, pages: 3, availablePages: [1] };
+  const head = { ...PAGE_TWO, pages: 3, availablePages: [1], before: 41 };
   reader.fetch = async () => ({ ok: true, json: async () => head });
   const view = await reader.loadPages('s1');
   assert.equal(view.pages.length, 1);
   assert.equal(view.totalPages, 3);
   assert.equal(view.incomplete, true);
+  assert.equal(view.before, 41);
 });
 
 // ==== 4. the page itself, and its entry points ======================================================

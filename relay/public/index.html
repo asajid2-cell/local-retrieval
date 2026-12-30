@@ -630,11 +630,12 @@
   #threadnav .tstat { flex:1 1 auto; min-width:0; font-size:12px; color:var(--muted);
     overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #threadnav .tchip.refresh { border-style:solid; }
-  #threads .th-earlier {
+  #threads .th-earlier, #threads .th-later, #threads .th-latest {
     align-self:center; margin:0 0 var(--sp3); min-height:34px; padding:0 var(--sp3);
     border:1px solid var(--line); border-radius:999px; background:var(--panel-2);
     color:var(--muted); font:600 12px/1 inherit; cursor:pointer;
   }
+  #threads .th-latest { border-color:var(--rose); color:var(--rose); }
   #threads .th-compaction {
     display:flex; align-items:center; gap:var(--sp2); margin:var(--sp2) 0 var(--sp3);
     color:var(--faint); font-size:11px; letter-spacing:.04em; text-transform:uppercase;
@@ -1623,6 +1624,7 @@ const THREADS_KEEP_CHARS = 1000000;    // and a byte budget, matching the relay 
 const THREAD_WINDOW = 200;             // messages rendered in the DOM at once; older history loads on demand
 let threadAccum = {};                  // session name -> { msgs: [...], seen: Map(key -> index) }
 let threadWindowFirst = {};            // accKey -> id of the first rendered message (undefined = latest window)
+let transcriptWindowStart = {};        // transcript windowKey -> first rendered message index
 function threadsKey(m){
   const t=String(m.text||'');
   const nl=t.indexOf(String.fromCharCode(10));
@@ -1791,7 +1793,9 @@ function tapThreadLeaf(leaf, idx, leaves){
   // in the bar that was drawn, instead of always clicking the first match.
   const occurrence=(Array.isArray(leaves)?leaves.slice(0, idx):[]).filter(l=>l.label===leaf.label).length;
   const same=now.filter(l=>l.label===leaf.label);
-  const lf=same.length ? (same[Math.min(occurrence, same.length-1)] || same[0]) : null;
+  if(same.length>1){ flash('That leaf label is ambiguous on the live screen — open the terminal to pick it'); return; }
+  if(occurrence>=same.length){ flash('That leaf is no longer on the live screen'); return; }
+  const lf=same[0] || null;
   if(!lf){ flash('That leaf is no longer on the live screen'); return; }
   if(lf.active) return;
   clickPtyCell(lf.row, lf.col, lf.label, true);
@@ -1827,7 +1831,7 @@ function transcriptSessionLabel(name){
 }
 function transcriptEntry(sessionId){
   if(!sessionId) return null;
-  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', truncated:false, incomplete:false, totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
+  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', truncated:false, incomplete:false, olderBefore:0, olderLoading:false, olderError:'', totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
 }
 function sessionOutputCount(name){
   return Number(sessionOutputSeq[String(name||current||'')]||0);
@@ -1842,7 +1846,10 @@ function setTranscriptPages(st, pages, meta){
   const head=st.pages.find(p=>p && p.fetchId && p.page===1) || st.pages[0] || {};
   st.fetchId=String((head && head.fetchId) || (meta && meta.fetchId) || '');
   st.truncated=!!(meta && meta.truncated) || !!head.truncated;
-  st.incomplete=!!(meta && meta.incomplete) || (Number((meta && meta.totalPages) || 0) > st.pages.length);
+  st.incomplete=!!(meta && meta.incomplete)
+    || (Number((meta && meta.totalPages) || (head && head.pages) || 0) > st.pages.length);
+  st.olderBefore=Number((meta && meta.before) || (head && head.before) || 0) || 0;
+  st.olderLoading=false; st.olderError='';
   st.totalMessages=Number((meta && meta.totalMessages) || head.totalMessages || 0) || 0;
   st.view=transcriptMessagesFor(st);
 }
@@ -1900,7 +1907,7 @@ async function loadTranscript(sessionId, opts){
         const partial=[];
         const view=await MuxReader.loadPages(sessionId, (pg)=>{
           if(!still()) return;
-          if(partial.length===1){ st.fetchId=''; st.truncated=false; st.incomplete=false; st.totalMessages=0; }
+          if(partial.length===0){ st.fetchId=''; st.truncated=false; st.incomplete=false; st.totalMessages=0; }
           partial.push(pg);
           if(pg && pg.fetchId) st.fetchId=String(pg.fetchId);
           if(pg && pg.truncated) st.truncated=true;
@@ -1908,11 +1915,16 @@ async function loadTranscript(sessionId, opts){
           st.pages=partial.slice(); st.view=transcriptMessagesFor(st); scheduleTranscriptRender();
         });
         if(!still()) return null;
-        if(view && Array.isArray(view.pages) && view.pages.length
-          && !(Number(view.totalPages||0) > view.pages.length)){
+        if(view && Array.isArray(view.pages) && view.pages.length){
+          if(!(Number(view.totalPages||0) > view.pages.length)){
+            setTranscriptPages(st, view.pages, view);
+            st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
+            return {ok:true};
+          }
+          // Keep the partial slice flagged while the PC refresh fallback runs; if that fails/offline the
+          // reader still shows an explicit incomplete-capture banner instead of presenting it as complete.
           setTranscriptPages(st, view.pages, view);
-          st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
-          return {ok:true};
+          st.incomplete=true;
         }
       }
       st.status='refreshing'; scheduleTranscriptRender();
@@ -1961,10 +1973,67 @@ function refreshTranscript(){
   if(st) st.autoTried=true;
   loadTranscript(sessionId, {force:true});
 }
+async function loadOlderTranscript(){
+  const sessionId=transcriptSessionIdFor(current);
+  if(!sessionId) return;
+  const st=transcriptEntry(sessionId);
+  if(!st || st.olderLoading || !(st.olderBefore>0)) return;
+  if(!window.MuxReader || typeof MuxReader.refresh!=='function'){
+    st.olderError='Transcript reader is unavailable in this page build.'; scheduleTranscriptRender(); return;
+  }
+  const cursor=Number(st.olderBefore)||0;
+  st.olderLoading=true; st.olderError=''; scheduleTranscriptRender();
+  const seq=++st.seq; const still=()=>st.seq===seq;
+  const originName=current; const originSeq=sessionOutputCount(originName);
+  st.status='refreshing'; scheduleTranscriptRender();
+  try{
+    const result=await MuxReader.refresh(sessionId, {before:cursor, timeoutMs:60000, intervalMs:1200});
+    if(!still()) return;
+    if(result && result.ok && Array.isArray(result.pages) && result.pages.length){
+      const offset=st.pages.reduce((m,p)=>Math.max(m, Number(p && p.page)||1), 0);
+      const fetchId=st.fetchId || String(result.fetchId||'');
+      const older=result.pages.map(p=>Object.assign({}, p, {
+        page: offset + (Number(p && p.page)||1), pages: 0, fetchId,
+      }));
+      const oldWindowKey='tr#'+sessionId+'#'+(st.fetchId||'');
+      const oldViewLen=st.view.length;
+      const merged=st.pages.concat(older);
+      setTranscriptPages(st, merged, Object.assign({}, result, {
+        fetchId, totalPages:0, before:Number(result.before)||0,
+        truncated:!!(result.truncated || Number(result.before)>0),
+      }));
+      if(Object.prototype.hasOwnProperty.call(transcriptWindowStart,oldWindowKey)
+        && transcriptWindowStart[oldWindowKey]!=null && st.view.length>oldViewLen){
+        transcriptWindowStart[oldWindowKey]+=(st.view.length-oldViewLen);
+      }
+      st.olderBefore=Number(result.before)||0;
+      st.truncated=!!result.truncated || st.olderBefore>0;
+      st.liveSeq=originSeq;
+      st.status='ready'; st.updatedAt=Date.now();
+    } else {
+      st.status='ready';
+      st.olderError=transcriptLoadErrorText(result) || ((result && result.error) || 'Could not fetch older history');
+    }
+  }catch(e){
+    if(still()){ st.status='ready'; st.olderError='Could not fetch older history: '+((e && e.message) || e); }
+  }finally{
+    if(still()){
+      st.olderLoading=false;
+      if(transcriptSessionIdFor(current)===sessionId){
+        threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender();
+      }
+    }
+  }
+}
 function updateComposerForMode(){
   const ta=$('#threadinput'); if(!ta) return;
-  ta.placeholder = chatMode==='transcript' ? 'Message the live session…' : 'Message this session…';
-  ta.setAttribute('aria-label', chatMode==='transcript' ? 'Message the live session' : 'Message this session');
+  const live=chatMode==='live';
+  ta.disabled=!live;
+  ta.placeholder = live ? 'Message this session…' : 'Switch to Live to send';
+  ta.setAttribute('aria-label', live ? 'Message this session' : 'Switch to Live to send');
+  const send=$('#sendthread'); if(send) send.disabled=!live;
+  const attach=$('#threadattach'); if(attach) attach.disabled=!live;
+  if(!live) hideSlashTray();
 }
 function setChatMode(mode){
   const next=mode==='transcript'?'transcript':'live';
@@ -1979,7 +2048,7 @@ function setChatMode(mode){
 }
 function onChatSessionChange(prev, next){
   if(prev===next) return;
-  threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={};
+  threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
   transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig='';
   if(!chatSurfaceActive()) return;
   if(chatMode==='transcript'){
@@ -2213,28 +2282,42 @@ function threadMsgSig(m){
   const text=String(m.text||'');
   return [m.id||'', m.role||'', m.kind||'', m.showWho===false?'c':'w', m.context?'x':''].join('|')+'|'+text.length+'|'+threadSigHash(text);
 }
+const THREAD_OVERLAP = 20;
+let forceBottomRender=false;
 function liveWindowList(msgs, accKey){
-  if(msgs.length<=THREAD_WINDOW && !threadWindowFirst[accKey]) return { list:msgs, start:0 };
-  let start=0;
+  const len=msgs.length;
+  let start=0, end=len;
   const first=threadWindowFirst[accKey];
-  if(first){
-    const i=msgs.findIndex(m=>String(m.id)===String(first));
-    start=i<0?Math.max(0,msgs.length-THREAD_WINDOW):i;
-  } else start=Math.max(0,msgs.length-THREAD_WINDOW);
-  return { list:msgs.slice(start), start };
+  if(len>THREAD_WINDOW || first){
+    if(first){
+      const i=msgs.findIndex(m=>String(m.id)===String(first));
+      start=i<0?Math.max(0,len-THREAD_WINDOW):i;
+    } else start=Math.max(0,len-THREAD_WINDOW);
+    end=Math.min(len,start+THREAD_WINDOW);
+  }
+  return { list:msgs.slice(start,end), start, end };
 }
 // Element-anchored scroll: keep the first visible message at the same viewport offset across a patch or a
-// prepend; never write scrollTop while the reader is parked at the bottom of an append-only update.
-function captureAnchor(host){
+// prepend; never write scrollTop while the reader is parked at the bottom of an append-only update. When
+// the anchored node leaves the bounded window (retention trim or paging), use the nearest surviving node.
+function captureAnchor(host, keepIds){
   const stick=host.scrollHeight-host.scrollTop-host.clientHeight<80;
   if(stick) return { stick:true };
   const top=host.getBoundingClientRect().top;
   const nodes=[...host.querySelectorAll('[data-id]')];
-  for(const n of nodes){
-    const r=n.getBoundingClientRect();
-    if(r.bottom>top+1) return { stick:false, id:n.dataset.id||'', top:r.top-top };
+  let chosen=nodes.find(n=>n.getBoundingClientRect().bottom>top+1);
+  if(!chosen) return { stick:false, id:'', top:0 };
+  if(keepIds && !keepIds.has(String(chosen.dataset.id||''))){
+    let best=null, bestDist=Infinity;
+    for(const n of nodes){
+      if(!keepIds.has(String(n.dataset.id||''))) continue;
+      const dist=Math.abs(n.getBoundingClientRect().top-top);
+      if(dist<bestDist){ bestDist=dist; best=n; }
+    }
+    if(!best) return { stick:false, id:'', top:0 };
+    chosen=best;
   }
-  return { stick:false, id:'', top:0 };
+  return { stick:false, id:chosen.dataset.id||'', top:chosen.getBoundingClientRect().top-top };
 }
 function restoreAnchor(host, anchor){
   if(!anchor) return;
@@ -2258,6 +2341,13 @@ function insertEarlierButton(host, count, onLoad){
   btn.textContent='Load earlier ('+count+' more)';
   btn.setAttribute('aria-label','Load '+count+' earlier messages');
   btn.onclick=onLoad;
+}
+function clearBottomWindowButtons(host){
+  host.querySelectorAll('.th-later, .th-latest').forEach(b=>b.remove());
+}
+function addBottomWindowButton(host, cls, text, onClick){
+  const b=document.createElement('button'); b.type='button'; b.className=cls; b.textContent=text;
+  b.onclick=onClick; host.appendChild(b);
 }
 function renderThreads(force){
   const host=$('#threads'); if(!host) return;
@@ -2335,10 +2425,19 @@ function renderThreads(force){
     }
     return;
   }
-  // When the history exceeds the DOM window and the reader is scrolled up, pin the rendered window to its
-  // current first id so below-only appends never evict the message they are reading.
-  const liveAtBottom=host.scrollHeight-host.scrollTop-host.clientHeight<80;
-  if(liveAtBottom && threadWindowFirst[accKey]) delete threadWindowFirst[accKey];
+  // When the bounded window's pinned head was trimmed by retention, re-pin to the nearest surviving old
+  // node instead of jumping to the latest window.
+  if(threadWindowFirst[accKey] && !msgs.some(m=>String(m.id)===String(threadWindowFirst[accKey]))){
+    const priorIds=(threadNodes[accKey]||[]).map(n=>n.dataset.id);
+    const survivor=priorIds.find(id=>msgs.some(m=>String(m.id)===String(id)));
+    if(survivor) threadWindowFirst[accKey]=survivor; else delete threadWindowFirst[accKey];
+  }
+  const liveAtBottom=forceBottomRender || host.scrollHeight-host.scrollTop-host.clientHeight<80;
+  // Returning to the tail while the window already reaches the tail re-engages the unpinned live window.
+  if(liveAtBottom && threadWindowFirst[accKey]){
+    const pi=msgs.findIndex(m=>String(m.id)===String(threadWindowFirst[accKey]));
+    if(pi<0 || Math.min(msgs.length,pi+THREAD_WINDOW)>=msgs.length) delete threadWindowFirst[accKey];
+  }
   if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey] && !liveAtBottom){
     const prior=threadNodes[accKey]||[];
     const firstId=prior.length && prior[0] && prior[0].dataset ? prior[0].dataset.id : '';
@@ -2346,10 +2445,11 @@ function renderThreads(force){
   }
   const win=liveWindowList(msgs, accKey);
   const list=win.list;
-  const sig=accKey+'|'+win.start+'|'+list.map(m=>threadMsgSig(m)).join('\u0001');
+  const sig=accKey+'|'+win.start+'-'+win.end+'|'+msgs.length+'|'+(threadWindowFirst[accKey]?'p':'')+'|'+list.map(m=>threadMsgSig(m)).join('\u0001');
   if(!force && sig===threadsLastSig) return;      // nothing changed: do not rebuild the list under a finger
   threadsLastSig=sig;
-  const anchor=captureAnchor(host);
+  const keepIds=new Set(list.map(m=>String(m.id||'')));
+  const anchor=captureAnchor(host, keepIds);
   // THE LIST IS PATCHED, NOT REBUILT. The keep-prefix compares the message signature too, so a reply whose
   // text grew in place (same id) IS redrawn; and an open thought block keeps its open state across the
   // replacement. Only the changed tail is rebuilt.
@@ -2357,7 +2457,7 @@ function renderThreads(force){
   // A bottom-anchored window that slides forward drops only its evicted head nodes; the surviving suffix
   // is still the same DOM so the patch stays incremental.
   if(list.length && cached.length){
-    const listIds=new Set(list.map(m=>String(m.id||'')));
+    const listIds=keepIds;
     while(cached.length && !listIds.has(cached[0].dataset.id)){
       const gone=cached.shift(); try{ gone.remove(); }catch(e){}
     }
@@ -2376,11 +2476,10 @@ function renderThreads(force){
   cached.length=keep;
   // The empty-state node, if one is on screen, is not a .th-msg.
   const emptyEl=host.querySelector('.th-empty'); if(emptyEl) emptyEl.remove();
+  clearBottomWindowButtons(host);
   insertEarlierButton(host, win.start, ()=>{
-    const first=list[0];
-    const idx=msgs.findIndex(m=>String(m.id)===String(first&&first.id));
-    const ni=Math.max(0,(idx<0?win.start:idx)-THREAD_WINDOW);
-    const target=msgs[Math.min(ni, msgs.length-1)];
+    const newStart=Math.max(0,win.start-(THREAD_WINDOW-THREAD_OVERLAP));
+    const target=msgs[Math.min(newStart, msgs.length-1)];
     if(target){ threadWindowFirst[accKey]=String(target.id); renderThreads(true); }
   });
   for(let i=keep;i<list.length;i++){
@@ -2395,7 +2494,22 @@ function renderThreads(force){
     cached.push(node);
   }
   threadNodes[accKey]=cached;
+  if(win.end<msgs.length){
+    const more=msgs.length-win.end;
+    const maxStart=Math.max(0,msgs.length-THREAD_WINDOW);
+    const nextStart=Math.min(win.start+(THREAD_WINDOW-THREAD_OVERLAP),maxStart);
+    addBottomWindowButton(host,'th-later','Load newer ('+more+' more)',()=>{
+      if(nextStart>=maxStart){ delete threadWindowFirst[accKey]; forceBottomRender=true; }
+      else threadWindowFirst[accKey]=String(msgs[nextStart].id);
+      renderThreads(true);
+    });
+    addBottomWindowButton(host,'th-latest','Jump to latest ('+more+' newer)',()=>{
+      delete threadWindowFirst[accKey]; forceBottomRender=true;
+      renderThreads(true);
+    });
+  }
   restoreAnchor(host, anchor);
+  if(forceBottomRender){ host.scrollTop=host.scrollHeight; forceBottomRender=false; }
 }
 
 // ---- Transcript mode render (HAR-56) -------------------------------------------------------------
@@ -2460,26 +2574,29 @@ function renderTranscriptThreads(force){
   const status=st?st.status:'idle';
   const view=st && Array.isArray(st.view) ? st.view : [];
   const windowKey='tr#'+sessionId+'#'+((st&&st.fetchId)||'');
-  let list=view, start=0;
-  if(view.length>THREAD_WINDOW || threadWindowFirst[windowKey]){
-    const first=threadWindowFirst[windowKey];
-    if(first){
-      const i=view.findIndex(m=>String(m.id)===String(first));
-      start=i<0?Math.max(0,view.length-THREAD_WINDOW):i;
-    } else start=Math.max(0,view.length-THREAD_WINDOW);
-    list=view.slice(start);
+  const maxStart=Math.max(0,view.length-THREAD_WINDOW);
+  let start=0, end=view.length;
+  if(view.length>THREAD_WINDOW || Object.prototype.hasOwnProperty.call(transcriptWindowStart,windowKey)){
+    if(Object.prototype.hasOwnProperty.call(transcriptWindowStart,windowKey)){
+      start=Math.max(0,Math.min(transcriptWindowStart[windowKey],maxStart));
+      end=Math.min(view.length,start+THREAD_WINDOW);
+    } else { start=maxStart; end=view.length; }
   }
+  const list=view.slice(start,end);
   const updated=status==='ready' && !!st && sessionOutputCount()>(st.liveSeq||0);
-  const sig='tr|'+sessionId+'|'+((st&&st.fetchId)||'')+'|'+start+'|'+status+'|'+(updated?'u':'')+'|'+(st&&st.truncated?'t':'')+'|'
+  const sig='tr|'+sessionId+'|'+((st&&st.fetchId)||'')+'|'+start+'-'+end+'|'+view.length+'|'+(Object.prototype.hasOwnProperty.call(transcriptWindowStart,windowKey)?'p':'')+'|'+status+'|'+(updated?'u':'')+'|'+(st&&st.truncated?'t':'')+'|'+(st&&st.incomplete?'i':'')+'|'+((st&&st.olderBefore)||0)+'|'+((st&&st.olderLoading)?'l':'')+'|'
     +list.map(m=>String(m.id||'')+':'+String(m.kind||'')+':'+String(m.text||'').length+':'+threadSigHash(String(m.text||''))).join('\u0001');
   if(!force && sig===transcriptRenderSig) return;
   transcriptRenderSig=sig;
+  // Only reuse open/anchor state from this exact transcript window; switching sessions replaces the DOM.
+  const sameView=transcriptNodesKey===windowKey;
   const oldOpen={};
-  host.querySelectorAll('[data-id]').forEach(n=>{
+  if(sameView) host.querySelectorAll('[data-id]').forEach(n=>{
     const ds=nodeDetails(n);
     if(ds.length) oldOpen[String(n.dataset.id||'')]=ds.map(d=>d.open);
   });
-  const anchor=host.querySelector('[data-id]') ? captureAnchor(host) : null;
+  const keepIds=new Set(list.map(m=>String(m.id||'')));
+  const anchor=(sameView && host.querySelector('[data-id]')) ? captureAnchor(host, keepIds) : null;
   host.innerHTML='';
   transcriptNodesKey=windowKey;
   const restoreOpen=(node)=>{
@@ -2508,17 +2625,28 @@ function renderTranscriptThreads(force){
       const n=document.createElement('div'); n.className='th-statusnote';
       n.textContent='This transcript capture is incomplete — not every page has arrived from your PC yet. Press Refresh to request the full transcript.';
       host.appendChild(n);
+    } else if(st && st.olderBefore>0){
+      const n=document.createElement('div'); n.className='th-statusnote';
+      const span=document.createElement('span');
+      span.textContent = st.olderError
+        ? 'Older history is available, but the last request failed: '+st.olderError
+        : 'Older history is available from your PC — the capture currently starts at the newest pages shown here.';
+      n.appendChild(span);
+      const ob=document.createElement('button'); ob.type='button'; ob.className='tchip older';
+      ob.textContent=st.olderLoading?'Loading older history…':'Load older history';
+      ob.disabled=!!st.olderLoading;
+      ob.onclick=()=>loadOlderTranscript();
+      n.appendChild(ob);
+      host.appendChild(n);
     } else if(st && st.truncated){
       const n=document.createElement('div'); n.className='th-statusnote';
       n.textContent='This capture contains the newest pages from your PC; older history beyond the transfer cap is not included.';
       host.appendChild(n);
     }
     insertEarlierButton(host, start, ()=>{
-      const first=list[0];
-      const idx=view.findIndex(m=>String(m.id)===String(first&&first.id));
-      const ni=Math.max(0,(idx<0?start:idx)-THREAD_WINDOW);
-      const target=view[Math.min(ni, view.length-1)];
-      if(target){ threadWindowFirst[windowKey]=String(target.id); renderTranscriptThreads(true); }
+      const newStart=Math.max(0,start-(THREAD_WINDOW-THREAD_OVERLAP));
+      transcriptWindowStart[windowKey]=newStart;
+      renderTranscriptThreads(true);
     });
     let prevSpeaker='';
     for(let i=0;i<list.length;i++){
@@ -2541,12 +2669,25 @@ function renderTranscriptThreads(force){
       if(speaker!=='other') prevSpeaker=speaker;
     }
   }
+  if(view.length && end<view.length){
+    const more=view.length-end;
+    const nextStart=Math.min(start+(THREAD_WINDOW-THREAD_OVERLAP),maxStart);
+    addBottomWindowButton(host,'th-later','Load newer ('+more+' more)',()=>{
+      transcriptWindowStart[windowKey]=nextStart;
+      renderTranscriptThreads(true);
+    });
+    addBottomWindowButton(host,'th-latest','Jump to latest ('+more+' newer)',()=>{
+      transcriptWindowStart[windowKey]=maxStart; forceBottomRender=true;
+      renderTranscriptThreads(true);
+    });
+  }
   if(updated && status==='ready'){
     const b=document.createElement('button'); b.type='button'; b.className='th-updated';
     b.textContent='Session updated — Refresh'; b.onclick=()=>refreshTranscript();
     host.appendChild(b);
   }
   if(anchor) restoreAnchor(host, anchor); else host.scrollTop=host.scrollHeight;
+  if(forceBottomRender){ host.scrollTop=host.scrollHeight; forceBottomRender=false; }
 }
 function threadSafeToRender(){
   try{ return chatSurfaceActive(); }catch(e){ return false; }
@@ -2570,6 +2711,7 @@ function scheduleThreadsRender(){
 // text plus one CR, which is exactly what pressing Enter in the terminal does.
 async function sendThreadMessage(){
   const ta=$('#threadinput'); if(!ta) return;
+  if(chatMode==='transcript'){ flash('Switch to Live to send into this session'); return; }
   const text=ta.value; if(!text.trim()) return;
   if(!current){ flash('No session open'); return; }
   // The one case we can settle without touching the terminal: no socket and no queue means no path at all.
@@ -6057,6 +6199,7 @@ function connect(name, isRetry){
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
   current = name; LS.set('mux_last', name); markRead(name); syncUrl(name, prevName);
+  if(prevName!==name) threadResetPending=true;
   if(prevName!==name && typeof onChatSessionChange==='function') onChatSessionChange(prevName||'', name);
   $('#empty').style.display='none';
   clearTermWriteQueue();
@@ -6076,9 +6219,10 @@ function connect(name, isRetry){
   // Drain any already-submitted xterm parser work before resetting for the new tab. A stale callback from
   // the previous session can no longer repaint or restore its viewport after this attachment begins.
   afterTerminalParserDrain(generation, ()=>{
-    if (!isRetry) term.reset();
+    const hadResetPending = threadResetPending;
+    if (!isRetry || hadResetPending) term.reset();
     resetTerminalSurface();
-    if(prevName !== name) threadResetPending = false;
+    threadResetPending = false;
     mouseGuard.reset(prevName === name);   // same session keeps the modes its app already armed; a
                                            // different session starts clean (see reset() for why)
     if(prevName !== name){

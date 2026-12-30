@@ -2854,6 +2854,7 @@ function commandOutcomeDetail(type, status, onPc = false, uncertain = false, pcD
     } : {}),
     takeover: !!c.takeover,
     principalAuth: principalAuthEnvelope(c.principalAuth),
+    ...(type === 'transcriptfetch' && Number.isInteger(c.before) && c.before > 0 ? { before: c.before } : {}),
     ts: Number(c.ts) || 0,
     status,
     detail: commandOutcomeDetail(
@@ -2948,6 +2949,7 @@ function enqueueAppCommand(b) {
                   deckId: startChatFields.deckId,
                 } : {}),
                 principalAuth: principalAuthEnvelope(b.principalAuth),
+                ...(type === 'transcriptfetch' && Number.isInteger(b.before) && b.before > 0 ? { before: b.before } : {}),
                 ts: Date.now(), status: 'pending', detail: '', uncertain: false,
                 doneAt: 0, leaseOwner: '', leaseToken: '', leaseExpiresAt: 0, attempt: 0 };
   if (COMMAND_REQUIRES_PRINCIPAL_AUTH.has(type) && !cmd.principalAuth) {
@@ -3026,6 +3028,9 @@ app.post('/api/app-commands', (req, res) => {     // web (owner) enqueues
   if (b.type === 'kill' && !b.sessionId && !b.pid) return res.status(400).json({ error: 'sessionId or pid required' });
   if (b.type === 'transcript' && !b.sessionId) return res.status(400).json({ error: 'sessionId required' });
   if (b.type === 'transcriptfetch' && !b.sessionId) return res.status(400).json({ error: 'sessionId required' });
+  if (b.type === 'transcriptfetch' && Object.prototype.hasOwnProperty.call(b, 'before')
+    && (typeof b.before !== 'number' || !Number.isInteger(b.before) || b.before < 0))
+    return res.status(400).json({ error: 'before must be a non-negative integer' });
   if (b.type === 'transcriptfetch' && !validTranscriptGrant(b.principalAuth, b.sessionId, req))
     return res.status(403).json({ error: 'valid owner transcript grant required' });
   if (b.type === 'fetchfile' && !b.uploadId) return res.status(400).json({ error: 'uploadId required' });
@@ -3413,6 +3418,7 @@ let _transcripts = [];
     updatedAt: Number(record.updatedAt) || 0,
     expiresAt: Number(record.expiresAt) || 0,
     truncated: record.truncated === true,
+    before: Number.isFinite(Number(record.before)) ? Math.max(0, Math.trunc(Number(record.before))) : 0,
     totalMessages: Number.isFinite(Number(record.totalMessages)) ? Math.max(0, Math.trunc(Number(record.totalMessages))) : 0,
     pageList: (Array.isArray(record.pageList) ? record.pageList : [])
       .filter(page => page && typeof page === 'object' && Number.isInteger(Number(page.page)))
@@ -3453,6 +3459,9 @@ function transcriptPageProblem(body, sessionId) {
     return 'pages must be an integer in 1..' + TRANSCRIPT_MAX_PAGES;
   if (!Number.isInteger(page) || page < 1 || page > pages) return 'page must be an integer in 1..pages';
   if (body.truncated !== undefined && typeof body.truncated !== 'boolean') return 'truncated must be a boolean';
+  if (body.before !== undefined
+    && (typeof body.before !== 'number' || !Number.isInteger(body.before) || body.before < 0))
+    return 'before must be a non-negative integer';
   if (body.totalMessages !== undefined
     && (typeof body.totalMessages !== 'number' || !Number.isInteger(body.totalMessages) || body.totalMessages < 0))
     return 'totalMessages must be a non-negative integer';
@@ -3529,6 +3538,7 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
     pages: Number(body.pages),
     bytes,
     truncated: body.truncated === true,
+    before: typeof body.before === 'number' && Number.isFinite(body.before) ? Math.max(0, Math.trunc(body.before)) : 0,
     totalMessages: Number.isFinite(Number(body.totalMessages)) ? Math.max(0, Math.trunc(Number(body.totalMessages))) : 0,
     updatedAt: now,
     expiresAt: now + TRANSCRIPT_TTL_MS,
@@ -3574,6 +3584,7 @@ app.get('/api/transcripts/:sessionId', (req, res) => {   // owner-gated by the g
     pages: record.pages,
     availablePages: available,
     truncated: record.truncated === true,
+    before: Number(record.before) || 0,
     totalMessages: Number(record.totalMessages) || 0,
     expiresAt: record.expiresAt,
     messages: found.messages,
