@@ -1,0 +1,555 @@
+'use strict';
+// SCROLL MODE (HAR-55). A second pointer policy on the SAME phone pad overlay: the LEFT half of the screen
+// is a dedicated scroll wheel (drag there to scroll the active surface quickly with continuous, velocity-
+// accelerated wheel semantics), while the RIGHT half stays the existing mouse pad (drag to aim the
+// crosshair, tap to click, two fingers to wheel, three fingers to scroll this device). Mouse mode itself is
+// untouched (trackpad.test.js pins it). Every assertion here is against the BYTES THE HOST RECEIVES or the
+// viewport that actually moved: a gesture that looks right on screen but sends nothing (or the wrong cell)
+// is the defect.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { RelayHarness, freePort, launchBrowser, waitFor, HOST_CAPS } = require('./harness');
+
+const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
+const TEST_TIMEOUT_MS = 15000;
+const SESSION = 'scroll';
+
+const ARMED = '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h';   // a TUI taking the mouse
+const DISARM = '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l';
+const ALT = '\x1b[?1049h';
+
+let browser = null, browserError = null;
+test.before(async () => {
+  try { browser = await launchBrowser(); } catch (e) { browserError = e; }
+});
+test.after(async () => { if (browser) await browser.close(); });
+
+function touch(x, y, id = 1) {
+  return { identifier: id, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y };
+}
+
+async function boot(t, opts) {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return null; }
+  const harness = new RelayHarness();
+  harness.fixedPort = await freePort();
+  harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
+  await harness.start();
+  const host = await harness.connectHost(opts.sessions, opts.caps ? { caps: opts.caps } : {});
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'en-US',
+  });
+  context.setDefaultTimeout(TEST_TIMEOUT_MS);
+  const page = await context.newPage();
+  await page.goto(`http://127.0.0.1:${harness.fixedPort}/?s=${opts.session}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(s => window._sessions && window._sessions.some(x => x.name === s), opts.session);
+  await page.evaluate(s => connect(s), opts.session);
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === opts.session), 'scrollback request');
+  host.sendScrollback(opts.session, (opts.scrollback || 'boot') + '\n');
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(opts.session) && text.includes('live') ? text : null;
+  }, 'live terminal status');
+  await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
+  await page.waitForTimeout(300);
+  return { harness, host, context, page };
+}
+
+async function teardown(ctx) {
+  if (!ctx) return;
+  try { await ctx.context.close(); } catch (e) {}
+  try { ctx.host.close(); } catch (e) {}
+  try { await ctx.harness.stop(); } catch (e) {}
+}
+
+async function enableScroll(page) {
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.locator('[data-sheet="pointer"]').click();
+  await page.locator('#sheetscrollgo').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('scrollmode'));
+  await page.waitForTimeout(250);   // the chrome leaves and the pane re-fits
+}
+
+async function padEvent(page, kind, touches) {
+  await page.locator('#padui').dispatchEvent(kind, { touches, bubbles: true, cancelable: true });
+}
+
+async function crossPoint(page) {
+  return await page.evaluate(() => {
+    const el = document.getElementById('padcross');
+    return { x: parseFloat(el.style.left), y: parseFloat(el.style.top) };
+  });
+}
+
+async function crossCell(page, point) {
+  return await page.evaluate(p => {
+    const c = bufferCellAt(p.x, p.y);
+    return c ? { col: c[0], row: c[1], vy: term.buffer.active.viewportY } : null;
+  }, point);
+}
+
+function inputFrames(host, mark) {
+  return host.messages.slice(mark)
+    .filter(m => m && m.t === 'i')
+    .map(m => Buffer.from(String(m.d || ''), 'base64').toString('latin1'));
+}
+
+// Every SGR wheel report in a byte string, in order.
+function wheelReports(str) {
+  const out = [];
+  const re = /\x1b\[<(\d+);(\d+);(\d+)M/g;
+  let m;
+  while ((m = re.exec(str))) out.push({ button: Number(m[1]), col: Number(m[2]), row: Number(m[3]) });
+  return out;
+}
+
+async function tapAt(page, x, y) {
+  await padEvent(page, 'touchstart', [touch(x, y)]);
+  await padEvent(page, 'touchend', []);
+}
+
+// Drag on the LEFT half (x well inside the scroll wheel) from y0 to y0+dy in `steps` moves.
+async function leftDrag(page, x, y0, dy, steps = 4, gapMs = 0) {
+  const pts = [];
+  for (let i = 0; i <= steps; i++) pts.push(y0 + Math.round((dy * i) / steps));
+  await padEvent(page, 'touchstart', [touch(x, pts[0], 7)]);
+  for (let i = 1; i < pts.length; i++) {
+    if (gapMs) await page.waitForTimeout(gapMs);
+    await padEvent(page, 'touchmove', [touch(x, pts[i], 7)]);
+  }
+  await padEvent(page, 'touchend', []);
+}
+
+const LEFT_X = 70;    // 390px viewport -> divider at 195px
+const RIGHT_X = 300;
+
+// ---------------------------------------------------------------------------------------------------
+// 1. Entry, exit, mutual exclusion with Mouse mode, and every drop trigger.
+test('scroll mode enters from the Pointer section, hides chrome, and every exit + drop works', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [
+      { name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true },
+      { name: 'other', alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true },
+    ],
+  });
+  if (!ctx) return;
+  const { page } = ctx;
+  const state = () => page.evaluate(() => ({
+    appScroll: document.getElementById('app').classList.contains('scrollmode'),
+    appPad: document.getElementById('app').classList.contains('padmode'),
+    termScroll: document.getElementById('term').classList.contains('scrollmode'),
+    termPad: document.getElementById('term').classList.contains('padmode'),
+    uiHidden: document.getElementById('padui').hidden,
+    uiScroll: document.getElementById('padui').classList.contains('scrollui'),
+    splitShown: getComputedStyle(document.getElementById('padsplit')).display !== 'none',
+    hint: document.getElementById('padhint').textContent,
+    swap: document.getElementById('padswap').textContent,
+    exitLabel: document.getElementById('padexit').getAttribute('aria-label'),
+    chrome: ['.brand', '.top-actions', '#tabwrap', '#status', '#keybar', '#quickkeys', '#mobileNav']
+      .map(s => { const el = document.querySelector(s); return el ? getComputedStyle(el).display : 'missing'; }),
+  }));
+  try {
+    const before = await state();
+    assert.deepEqual([before.appScroll, before.appPad, before.termScroll, before.termPad], [false, false, false, false]);
+
+    await enableScroll(page);
+    const during = await state();
+    assert.equal(during.appScroll, true, '#app must carry scrollmode');
+    assert.equal(during.termScroll, true, '#term must carry scrollmode');
+    assert.equal(during.appPad, false, 'scroll mode is not mouse mode');
+    assert.equal(during.uiHidden, false, 'the shared pad surface must be visible');
+    assert.equal(during.uiScroll, true, '#padui must carry scrollui');
+    assert.equal(during.splitShown, true, 'the left/right split guide must show');
+    assert.match(during.hint, /left: scroll/, 'the hint must teach the split');
+    assert.equal(during.swap, 'mouse', 'the swap chip offers the other mode');
+    assert.equal(during.exitLabel, 'Exit scroll mode');
+    for (const d of during.chrome) if (d !== 'missing') assert.equal(d, 'none', 'scroll mode must hide all chrome');
+
+    // Exit 1: the chip.
+    await page.click('#padexit');
+    const after = await state();
+    assert.deepEqual([after.appScroll, after.appPad, after.termScroll, after.termPad], [false, false, false, false]);
+    assert.equal(after.uiHidden, true, 'the overlay must close');
+    assert.equal(after.splitShown, false, 'the split guide must not linger');
+    assert.equal(after.uiScroll, false, 'scrollui must be cleared on exit');
+
+    // Exit 2: hardware Escape.
+    await enableScroll(page);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('scrollmode'));
+
+    // Exit 3: a view switch.
+    await enableScroll(page);
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('scrollmode'));
+    await page.evaluate(() => setMobileView('terminal'));
+
+    // Exit 4: a session switch.
+    await enableScroll(page);
+    await page.evaluate(() => connect('other'));
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('scrollmode'));
+    await page.evaluate(s => connect(s), SESSION);
+    await page.waitForFunction(s => current === s, SESSION);
+
+    // Exit 5: keyboard chip -> Pointer section (one popup ever), and the sheet closes scroll mode.
+    await enableScroll(page);
+    await page.locator('#padkb').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').dataset.section), 'pointer');
+    assert.equal((await state()).appScroll, false, 'the sheet must take the screen back from scroll mode');
+
+    // Mutual exclusion + direct switch chip: mouse pad -> scroll -> mouse, never both.
+    await page.locator('#sheetpointergo').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('padmode'));
+    let s = await state();
+    assert.deepEqual([s.appPad, s.appScroll], [true, false], 'mouse mode is unchanged');
+    assert.equal(s.splitShown, false, 'mouse mode must not draw the scroll split');
+    await page.locator('#padswap').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('scrollmode'));
+    s = await state();
+    assert.deepEqual([s.appPad, s.appScroll], [false, true], 'swap chip flips mouse -> scroll');
+    assert.equal(s.swap, 'mouse');
+    await page.locator('#padswap').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('padmode'));
+    s = await state();
+    assert.deepEqual([s.appPad, s.appScroll], [true, false], 'swap chip flips scroll -> mouse');
+    await page.click('#padexit');
+
+    // Exit 6: a reload never restores either mode.
+    await enableScroll(page);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => !!document.getElementById('sheetbtn'));
+    const rl = await state();
+    assert.equal(rl.appScroll, false, 'a reload must not restore scroll mode');
+    assert.equal(rl.uiHidden, true, 'a reload must leave the overlay hidden');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 2. Armed app: a LEFT-half drag is a continuous, accelerated wheel at the crosshair cell.
+test('an armed left drag sends accelerated wheel reports at the crosshair cell, both directions', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+
+    const point = await crossPoint(page);
+    const cell = await crossCell(page, point);
+    assert.ok(cell, 'the crosshair must sit over a terminal cell');
+
+    // Slow drag: 150px in 10 moves, 60ms apart -> ~1.6x gain, ~2 notches.
+    let mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 300, 150, 10, 60);
+    await page.waitForTimeout(100);
+    const slowFrames = inputFrames(host, mark);
+    const slowWheels = slowFrames.flatMap(wheelReports).filter(w => w.button === 64);
+    assert.ok(slowWheels.length >= 1, `a slow drag must still scroll (frames=${JSON.stringify(slowFrames)})`);
+    assert.ok(slowFrames.length >= 1, 'slow drag must produce input frames');
+
+    // Fast flick: same 150px in 3 moves back-to-back -> velocity gain ~3.5-4.5x -> many more notches.
+    mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 300, 150, 3, 0);
+    await page.waitForTimeout(100);
+    const fastFrames = inputFrames(host, mark);
+    const fastWheels = fastFrames.flatMap(wheelReports).filter(w => w.button === 64);
+    assert.ok(fastWheels.length > slowWheels.length,
+      `the fast flick must emit MORE notches than the slow drag (slow=${slowWheels.length}, fast=${fastWheels.length})`);
+    assert.ok(fastWheels.length >= 3, `a fast 150px flick must scroll quickly (got ${fastWheels.length} notches)`);
+    assert.ok(fastFrames.length >= 2, `notches must stream across the drag, not jump once (frames=${fastFrames.length})`);
+    // Every report names the crosshair cell: wheel goes to the app at the pointer, exactly like two-finger.
+    for (const w of [...slowWheels, ...fastWheels]) {
+      assert.equal(w.col, cell.col + 1, 'wheel column must be the crosshair column');
+      assert.equal(w.row, cell.row - cell.vy + 1, 'wheel row must be the crosshair viewport row');
+    }
+    // No click bytes in a left-pane wheel drag.
+    const joined = [...slowFrames, ...fastFrames].join('');
+    assert.ok(!/\x1b\[<0;/.test(joined), 'a left scroll gesture must never emit a click report');
+
+    // Dragging UP sends button 65 (scroll down), the mirror of finger-down = read-up.
+    mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 500, -150, 3, 0);
+    await page.waitForTimeout(100);
+    const upFrames = inputFrames(host, mark);
+    const upWheels = upFrames.flatMap(wheelReports);
+    assert.ok(upWheels.length >= 2, `an upward drag must scroll down (frames=${JSON.stringify(upFrames)})`);
+    assert.ok(upWheels.every(w => w.button === 65), `an upward drag is wheel-down (65), got ${JSON.stringify(upWheels)}`);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 3. Unarmed bare shell: the left pane scrolls THIS device's scrollback, fast, and writes zero bytes.
+test('an unarmed bare shell scrolls local scrollback from the left pane with zero PTY frames', async t => {
+  const lines = Array.from({ length: 240 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, lines.join('\r\n') + '\r\n');
+    await page.waitForFunction(() => term.buffer.active.baseY > 50, null, { timeout: 4000 });
+    await page.evaluate(() => { term.scrollToBottom(); });
+    await page.waitForTimeout(200);
+    await enableScroll(page);
+    const vy0 = await page.evaluate(() => term.buffer.active.viewportY);
+    const x0 = await crossPoint(page);
+
+    // Left tap is inert: no click, no pointer move, no bytes.
+    let mark = host.messages.length;
+    await tapAt(page, LEFT_X, 400);
+    await page.waitForTimeout(150);
+    assert.deepEqual(inputFrames(host, mark), [], 'a tap in the scroll pane must send nothing');
+    assert.deepEqual(await crossPoint(page), x0, 'a tap in the scroll pane must not move the crosshair');
+
+    // Left drag scrolls local scrollback (many lines per notch, like the desktop wheel) with no PTY writes.
+    mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 500, 120, 3, 0);
+    await page.waitForFunction(v0 => term.buffer.active.viewportY < v0, vy0, { timeout: 4000 }).catch(async () => {
+      const d = await page.evaluate(() => ({ vy: term.buffer.active.viewportY, base: term.buffer.active.baseY }));
+      throw new Error('left-pane scroll did not move the local viewport: ' + JSON.stringify({ vy0, ...d }));
+    });
+    const vy1 = await page.evaluate(() => term.buffer.active.viewportY);
+    assert.ok(vy0 - vy1 >= 3, `a short flick must move several lines, not one (moved ${vy0 - vy1})`);
+    assert.deepEqual(inputFrames(host, mark), [], 'an unarmed scroll must forward nothing into a shell');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 4. Region latching: a left-origin drag that crosses the divider stays a scroll and never becomes a
+// click or pointer drag; a right-origin drag stays pointer control.
+test('the half a touch starts in is latched for the whole gesture', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+    const point0 = await crossPoint(page);
+    const cell = await crossCell(page, point0);
+
+    // Left-origin: start left, slide far across the divider, release. Only wheel bytes; no click; pointer parked.
+    let mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 11)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X + 40, 360, 11)]);
+    await padEvent(page, 'touchmove', [touch(RIGHT_X, 420, 11)]);
+    await padEvent(page, 'touchmove', [touch(350, 480, 11)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(150);
+    const frames = inputFrames(host, mark);
+    const wheels = frames.flatMap(wheelReports);
+    assert.ok(wheels.length >= 1, `a left-origin drag must scroll even after crossing (frames=${JSON.stringify(frames)})`);
+    assert.ok(wheels.every(w => w.button === 64), 'it stays an upward scroll');
+    assert.ok(!frames.join('').includes('\x1b[<0;'), 'a left-origin gesture must never click, even across the divider');
+    assert.deepEqual(await crossPoint(page), point0, 'a left-origin gesture must never move the pointer');
+
+    // Right-origin: start right, slide across into the left half, release. Pointer moves; zero wheel bytes.
+    mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(RIGHT_X, 400, 12)]);
+    await padEvent(page, 'touchmove', [touch(RIGHT_X - 60, 400, 12)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 400, 12)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(150);
+    assert.deepEqual(inputFrames(host, mark), [], 'a right-origin drag must not emit scroll reports or clicks');
+    const p1 = await crossPoint(page);
+    assert.ok(p1.x < point0.x - 30, `the right-origin drag must move the crosshair left (was ${point0.x}, now ${p1.x})`);
+    assert.equal(cell.col, (await crossCell(page, point0))?.col, 'sanity: crosshair cell mapping intact');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 5. The RIGHT half is the mouse: drag aims, tap clicks, two fingers wheel at the crosshair, and a left
+// thumb can scroll at the same time as the right thumb aims/clicks (Steam Deck style).
+test('the right half keeps mouse behavior and works independently beside a scrolling left thumb', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+    const p0 = await crossPoint(page);
+    assert.ok(p0.x > 195, `the crosshair starts right of the divider (x=${p0.x})`);
+
+    // Right drag moves the crosshair and sends nothing.
+    let mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(RIGHT_X, 400, 21)]);
+    await padEvent(page, 'touchmove', [touch(RIGHT_X - 24, 400, 21)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(200);
+    assert.deepEqual(inputFrames(host, mark), [], 'a right-half drag is pointer movement only');
+    const p1 = await crossPoint(page);
+    assert.ok(p1.x < p0.x - 30, `the right drag must move the crosshair (was ${p0.x}, now ${p1.x})`);
+    assert.ok(p1.x > 195, `the right drag parks the crosshair in the pointer half (x=${p1.x})`);
+
+    // Right tap clicks the pointed cell through the shipped click seam.
+    const cell = await crossCell(page, p1);
+    mark = host.messages.length;
+    await tapAt(page, p1.x, p1.y);
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'right-half tap report');
+    assert.equal(frames.length, 1, `a right tap must be one frame, got ${JSON.stringify(frames)}`);
+    const m = /^\x1b\[<0;(\d+);(\d+)M\x1b\[<0;\1;\2m$/.exec(frames[0]);
+    assert.ok(m, `right tap is not an SGR press+release pair: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(m[1]), cell.col + 1, 'right tap column');
+    assert.equal(Number(m[2]), cell.row - cell.vy + 1, 'right tap row');
+
+    // Two thumbs at once: left finger drags (wheel) while right finger taps (click).
+    mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 31), touch(p1.x, p1.y, 32)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 430, 31), touch(p1.x, p1.y, 32)]);
+    await page.waitForTimeout(30);
+    await padEvent(page, 'touchend', [touch(LEFT_X, 430, 31)]);   // right finger lifts while left is still down
+    await page.waitForTimeout(120);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(100);
+    const both = inputFrames(host, mark);
+    const joined = both.join('');
+    const bothWheels = both.flatMap(wheelReports).filter(w => w.button === 64);
+    assert.ok(bothWheels.length >= 1, `the left thumb must scroll while the right finger taps (frames=${JSON.stringify(both)})`);
+    assert.match(joined, /\x1b\[<0;(\d+);(\d+)M\x1b\[<0;\1;\2m/,
+      `the right finger must still click (frames=${JSON.stringify(both)})`);
+    assert.equal(bothWheels[0].col, cell.col + 1, 'wheel still targets the crosshair cell');
+    assert.deepEqual(await crossPoint(page), p1, 'neither finger moved the pointer');
+
+    // Two-finger wheel on the RIGHT half is the existing mouse-pad wheel.
+    mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(RIGHT_X, 300, 41), touch(RIGHT_X, 360, 42)]);
+    await padEvent(page, 'touchmove', [touch(RIGHT_X, 420, 41), touch(RIGHT_X, 480, 42)]);
+    await padEvent(page, 'touchend', []);
+    const rf = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'right two-finger wheel report');
+    const rw = wheelReports(rf.join(''));
+    assert.equal(rw.length, 1, `two-finger wheel emits one report per notch, got ${JSON.stringify(rf)}`);
+    assert.equal(rw[0].button, 64);
+    assert.equal(rw[0].col, cell.col + 1, 'right wheel targets the crosshair');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 6. Unarmed alternate buffer (a pager): left pane sends the page-key fallback, never mouse reports.
+test('an unarmed alternate-screen pager gets page keys from the left pane, not mouse reports', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT);            // alternate screen, mouse NOT armed
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+    let mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 300, 200, 3, 0);
+    await page.waitForTimeout(150);
+    const down = inputFrames(host, mark).join('');
+    assert.ok(down.includes('\x1b[5~'), `a downward left drag on a bare pager must PageUp, got ${JSON.stringify(down)}`);
+    assert.ok(!/\x1b\[</.test(down), 'an unarmed pager must never receive a mouse report');
+
+    await page.waitForTimeout(150);            // scrollAlternate rate-limits at 90ms
+    mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 500, -200, 3, 0);
+    await page.waitForTimeout(150);
+    const up = inputFrames(host, mark).join('');
+    assert.ok(up.includes('\x1b[6~'), `an upward left drag must PageDown, got ${JSON.stringify(up)}`);
+    assert.ok(!/\x1b\[</.test(up), 'no mouse report on an unarmed pager');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 7. Mid-drag disarm and the leak latch: a route change stops PTY writes immediately; local scrollback stays.
+test('a mid-drag DECRST stops wheel reports; a latched leak blocks all writes from the scroll pane', async t => {
+  const lines = Array.from({ length: 240 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ARMED);
+    host.sendOutput(SESSION, lines.join('\r\n') + '\r\n');
+    await page.waitForFunction(() => term.buffer.active.baseY > 50, null, { timeout: 4000 });
+    await page.evaluate(() => { term.scrollToBottom(); });
+    await page.waitForTimeout(200);
+    await enableScroll(page);
+
+    // Armed: the first part of the drag reports wheel bytes.
+    let mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 51)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 420, 51)]);
+    await page.waitForTimeout(30);
+    const first = inputFrames(host, mark).flatMap(wheelReports);
+    assert.ok(first.length >= 1, 'an armed left drag must report before the disarm');
+
+    // The app turns its mouse off mid-drag: the rest of THIS drag must write nothing into the app.
+    host.sendOutput(SESSION, DISARM);
+    await page.waitForTimeout(60);
+    mark = host.messages.length;
+    const vyBefore = await page.evaluate(() => term.buffer.active.viewportY);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 540, 51)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 660, 51)]);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(120);
+    assert.deepEqual(inputFrames(host, mark), [],
+      'after a mid-drag DECRST the scroll pane must fall back to local scrollback with zero PTY frames');
+    const vyAfter = await page.evaluate(() => term.buffer.active.viewportY);
+    assert.ok(vyAfter < vyBefore, 'the unarmed fallback must still scroll this device locally');
+
+    // Now re-arm and trip the leak latch with a right-side click that the pager echoes back.
+    host.sendOutput(SESSION, ARMED);
+    await page.waitForTimeout(150);
+    const pt = await crossPoint(page);
+    mark = host.messages.length;
+    await tapAt(page, pt.x, pt.y);
+    const clickFrames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'armed right tap for the leak test');
+    host.sendOutput(SESSION, clickFrames[0]);     // the echo: nothing consumed it
+    await page.waitForFunction(() => window.__muxMouseGuard.leakBlocked() === true, null, { timeout: 4000 });
+    assert.match(await page.locator('#padchip').innerText(), /paused/, 'the chip must name the paused pointer input');
+
+    // Once the latch is set, the left pane must not write a single byte into the app, even armed again.
+    await page.evaluate(() => { term.scrollToBottom(); });
+    const vy2 = await page.evaluate(() => term.buffer.active.viewportY);
+    mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 600, 200, 3, 0);
+    await page.waitForTimeout(150);
+    assert.deepEqual(inputFrames(host, mark), [], 'a latched leak must stop every scroll-pane write');
+    const vy3 = await page.evaluate(() => term.buffer.active.viewportY);
+    assert.ok(vy3 < vy2, 'the latched scroll pane still scrolls this device locally instead of going dead');
+  } finally {
+    await teardown(ctx);
+  }
+});
