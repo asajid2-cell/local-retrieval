@@ -459,13 +459,13 @@ async function setKbSpy(page, opts = {}) {
         window.__kbSpy.scrolls.push(a);
         if (!window.__kbSpy.failReset && a[0] === 0 && a[1] === 0) {
           const vv = window.visualViewport;
-          if ((vv.offsetTop || 0) !== 0) {
-            Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+          const restoreInner = window.__kbSpy.restoreInner;
+          const restoreScrollY = window.__kbSpy.restoreScrollY;
+          if ((vv.offsetTop || 0) !== 0 || (restoreScrollY !== undefined && (window.scrollY || 0) !== restoreScrollY)) {
+            if ((vv.offsetTop || 0) !== 0) Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
             // iOS 26.5 also shrinks innerHeight by the pan itself (699 -> 446) and restores it when the
             // pan goes away. A test that replays that geometry asks the stub to restore it the same way
             // Safari does (the reset arrives as visualViewport 'scroll', with no 'resize' event).
-            const restoreInner = window.__kbSpy.restoreInner;
-            const restoreScrollY = window.__kbSpy.restoreScrollY;
             if (restoreInner !== undefined && window.innerHeight !== restoreInner)
               Object.defineProperty(window, 'innerHeight', { value: restoreInner, configurable: true });
             if (restoreScrollY !== undefined && (window.scrollY || 0) !== restoreScrollY)
@@ -776,7 +776,21 @@ test('a pan that shrinks innerHeight (iOS 26.5 sim geometry) keeps kb-open on an
   // The reset stub restores what Safari restores with scrollTo(0,0): the pan goes away, innerHeight
   // returns to 699 and scrollY to 0 - reported as visualViewport 'scroll', with no 'resize' event.
   await page.evaluate(() => { window.__kbSpy.restoreInner = 699; window.__kbSpy.restoreScrollY = 0; });
-  await setViewport(page, { innerHeight: 446, height: 362, offsetTop: 253, scrollY: 253 });
+  // Apply the panned geometry and read kb-open SYNCHRONOUSLY in the same task as the resize dispatch:
+  // this is the class the panned resize itself produces, before any rAF/reset can run. (A test that only
+  // checked kb-open after the reset would also pass if the class had flapped off on the panned resize.)
+  const panned = await page.evaluate(({ innerHeight, height, offsetTop, scrollY }) => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: height, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: 1, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true });
+    Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    return { kbOpen: document.documentElement.classList.contains('kb-open'), ot: Math.round(vv.offsetTop || 0) };
+  }, { innerHeight: 446, height: 362, offsetTop: 253, scrollY: 253 });
+  assert.equal(panned.kbOpen, true, 'the panned resize itself keeps kb-open on, before any reset can run');
+  assert.equal(panned.ot, 253, 'the pan is still in place when the resize has been handled');
   await page.waitForTimeout(500);   // past the rAF re-anchor, its post-reset geometry read and the retry timer
   st = await kbState(page);
   assert.equal(st.kbOpen, true, 'a resize arriving while panned (innerHeight 446) must not flip kb-open off');
@@ -787,4 +801,13 @@ test('a pan that shrinks innerHeight (iOS 26.5 sim geometry) keeps kb-open on an
   assert.equal(await page.evaluate(() => window.innerHeight), 699, 'the reset restored the layout height');
   assert.ok(st.rect.top >= 0 && st.rect.bottom <= 362 + 1,
     `the prompt bar must sit inside the visible viewport [0, 362], got ${JSON.stringify(st.rect)}`);
+  // The same pan predicate drives the inset and the re-anchor: a scrollY-only pan (offsetTop 0) is
+  // re-anchored too.
+  const beforeScrolls = st.scrolls.length;
+  await setViewport(page, { innerHeight: 699, height: 362, offsetTop: 0, scrollY: 253 });
+  await page.waitForTimeout(400);
+  const syPan = await kbState(page);
+  assert.equal(syPan.scrolls.length, beforeScrolls + 1, 'a scrollY-only pan is re-anchored too');
+  assert.equal(await page.evaluate(() => window.scrollY), 0, 'the scrollY-only pan is reset');
+  assert.equal(syPan.kbOpen, true, 'kb-open stays on through the scrollY-only pan');
 });

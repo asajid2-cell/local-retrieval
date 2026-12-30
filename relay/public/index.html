@@ -4997,7 +4997,7 @@ function reanchorWanted(){
   const vv=window.visualViewport;
   if(!vv || !isMobile()) return false;
   if((vv.scale||1)>1.01) return false;                            // a pinch is the user's
-  if(!((vv.offsetTop||0)>0)) return false;                        // not panned
+  if(!viewportPanned(vv)) return false;                           // not panned (same offsetTop/scrollY test as the inset)
   if(sheetSection!=='type') return false;                         // only the prompt bar's section
   const t=$('#sheettext');
   if(!t || document.activeElement!==t) return false;              // only the field being revealed
@@ -5014,8 +5014,13 @@ function reanchorVisualViewport(){
     // the geometry once the pan is gone: kb-open reconciles against the restored layout height here.
     requestAnimationFrame(()=>{ try{ updateKeyboardInset(); }catch(e){} });
     // Safari can re-apply the pan a moment later while the keyboard is still settling, so look once
-    // more after that; the per-presentation budget above keeps this bounded.
-    if(_reanchorTries<REANCHOR_MAX) _reanchorTimer = setTimeout(()=>{ _reanchorTimer=0; reanchorVisualViewport(); }, 180);
+    // more after that; the per-presentation budget above keeps this bounded. The settle callback also
+    // re-reads the geometry: Safari's vv-scroll lands ~33 ms after scrollTo, later than the rAF above.
+    if(_reanchorTries<REANCHOR_MAX) _reanchorTimer = setTimeout(()=>{
+      _reanchorTimer=0;
+      try{ updateKeyboardInset(); }catch(e){}
+      reanchorVisualViewport();
+    }, 180);
   });
 }
 function applyViewport(){

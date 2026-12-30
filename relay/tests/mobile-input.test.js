@@ -528,7 +528,7 @@ test('a panned visual viewport is re-anchored with scrollTo, not by moving the a
   const wanted = stripJsComments(functionSection('reanchorWanted', impact));
   assert.match(wanted, /isMobile\s*\(/, `${impact}: re-anchor is mobile-only`);
   assert.match(wanted, /\.scale/, `${impact}: a pinch (zoom) is the user's and is never re-anchored`);
-  assert.match(wanted, /offsetTop/, `${impact}: only a panned viewport is re-anchored`);
+  assert.match(wanted, /viewportPanned\s*\(/, `${impact}: only a panned viewport is re-anchored (same offsetTop/scrollY test as the inset)`);
   assert.match(wanted, /sheetSection\s*!==\s*'type'/, `${impact}: re-anchor is scoped to the Type sheet`);
   assert.match(wanted, /activeElement\s*!==\s*t/, `${impact}: re-anchor is scoped to the focused prompt bar`);
   assert.doesNotMatch(wanted, /kb-open/, `${impact}: the re-anchor must not wait for kb-open (the pan is Safari's either way)`);
