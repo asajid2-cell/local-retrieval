@@ -88,14 +88,23 @@ internal sealed class MuxLink : IDisposable
     private readonly object _gate = new();
     private ClientWebSocket? _ws;
     private int _generation;
-    private bool _closed;
+    private volatile bool _closed;
+    // Bumped on every lifecycle edge that invalidates a producer's admission (detach, publish, watch
+    // flip, unwatch). Producers capture it at admission and re-check it at insertion, so a slow copy
+    // that started against socket A cannot land its frame on socket B.
+    private int _admissionEpoch;
+    // Origin generation for remote-input receipts, keyed by rid, so a delayed inputResult cannot be
+    // delivered to a replacement link that never sent that input.
+    private readonly ConcurrentDictionary<string, int> _inputGenerations = new();
     private Task? _send, _recv;
 
-    // Test seams (internal for MuxTee.Tests): the current socket, its generation, and a hook that runs
-    // right after the hello and before publication so a test can race Dispose against publication.
+    // Test seams (internal for MuxTee.Tests): the current socket, its generation, a hook that runs
+    // right after the hello and before publication so a test can race Dispose against publication, and
+    // a hook after Enqueue's copy so a test can pause a producer across a reconnect.
     internal ClientWebSocket? CurrentSocket { get { lock (_gate) return _ws; } }
     internal int CurrentGeneration { get { lock (_gate) return _generation; } }
     internal Action? BeforePublish;
+    internal Action? BeforeEnqueueInsert;
     private volatile bool _registered;
     // spec section 6.5: muxd tells us when a relay viewer is actually watching this tab. Until then -
     // and again once the last viewer leaves - we skip the frame copy entirely, because bytes nobody is
@@ -117,7 +126,9 @@ internal sealed class MuxLink : IDisposable
     // Fires on the rising edge of watched (spec section 6.5). While unwatched we skip sending, so muxd's
     // ring froze at the last watched moment; a fresh ring snapshot on this edge makes muxd's history equal
     // ours the instant a viewer attaches, which is what the attach's `sb` request then reads back.
-    public event Action? WatchChanged;
+    // The argument is the socket generation the edge belongs to: a snapshot written from it is dropped
+    // if the link was replaced or unwatched before the write lands.
+    public event Action<int>? WatchChanged;
 
     public MuxLink(string name, string ownerKey, int cols, int rows, string uri, InputQueue input, Action<string> log, int childPid = 0)
     {
@@ -166,17 +177,16 @@ internal sealed class MuxLink : IDisposable
     public void SendTitle(string title)
     {
         if (string.IsNullOrWhiteSpace(title)) return;
-        var frame = "{\"t\":\"title\",\"title\":" + JsonSerializer.Serialize(title) + "}";
-        _outText.Enqueue(frame);
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        SendText("{\"t\":\"title\",\"title\":" + JsonSerializer.Serialize(title) + "}");
     }
 
     private void OnRemoteInputWritten(string rid, bool ok)
     {
         var frame = "{\"t\":\"inputResult\",\"rid\":" + JsonSerializer.Serialize(rid) +
                     ",\"ok\":" + (ok ? "true" : "false") + "}";
-        _outText.Enqueue(frame);
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        // Answer only on the link generation whose input produced this receipt.
+        int generation = _inputGenerations.TryRemove(rid, out var origin) ? origin : -1;
+        SendText(frame, generation);
     }
 
     public static string DefaultUri()
@@ -194,10 +204,7 @@ internal sealed class MuxLink : IDisposable
         _cols = cols;
         _rows = rows;
         // Off-link the next hello carries it, and the queue is purged on connect anyway.
-        var ws = _ws;
-        if (ws is null || ws.State != WebSocketState.Open) return;
-        _outText.Enqueue("{\"t\":\"size\",\"cols\":" + cols + ",\"rows\":" + rows + "}");
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        SendText("{\"t\":\"size\",\"cols\":" + cols + ",\"rows\":" + rows + "}");
     }
 
     // Grid ownership (GRID-OWNERSHIP-CONTRACT.md). The engine owns the pty, so the link asks it to apply
@@ -242,23 +249,26 @@ internal sealed class MuxLink : IDisposable
             if (RestorePane is not null)
             {
                 try { result = RestorePane(epoch); }
-                catch (Exception ex) { _log("mux link restore failed: " + ex.Message); }
+                catch (Exception ex) { LogLine("mux link restore failed: " + ex.Message); }
             }
         }
         else if (cols > 0 && rows > 0 && ApplyResize is not null)
         {
             try { result = ApplyResize(cols, rows, epoch); }
-            catch (Exception ex) { _log("mux link resize failed: " + ex.Message); }
+            catch (Exception ex) { LogLine("mux link resize failed: " + ex.Message); }
         }
         var ack = SizeAckFrame(epoch, result.Ok, result.Cols, result.Rows, result.PaneCols, result.PaneRows);
-        bool current;
+        bool queued;
         lock (_gate)
         {
-            current = IsCurrentLocked(ws, generation);
-            if (current) _outText.Enqueue(ack);
+            queued = IsCurrentLocked(ws, generation)
+                ? TryEnqueueTextLocked(ack, generation)
+                // The socket was replaced while the pty resize ran: the ack belongs to the dead link, but
+                // the replacement must still learn the geometry that actually landed.
+                : result.Ok && result.Cols > 0 && result.Rows > 0 &&
+                  TryEnqueueTextLocked(SizeFrame(result.Cols, result.Rows));
         }
-        if (!current) return;
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        if (queued) try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
     // The wire shapes are the contract; split out so a unit test can pin them without a socket.
@@ -280,35 +290,34 @@ internal sealed class MuxLink : IDisposable
         if (cols <= 0 || rows <= 0) return;
         _cols = cols;
         _rows = rows;
-        var ws = _ws;
-        if (ws is null || ws.State != WebSocketState.Open) return;
-        _outText.Enqueue(SizeFrame(cols, rows));
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        SendText(SizeFrame(cols, rows));
     }
 
     // A local key or mouse event was seen. Text, so it cannot be dropped behind the binary ingest queue.
     public void SendActivity()
     {
-        var ws = _ws;
-        if (ws is null || ws.State != WebSocketState.Open) return;
-        _outText.Enqueue(ActivityFrame());
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        SendText(ActivityFrame());
     }
 
-    // A protocol reply that carries no pty bytes (today: the watch ack). Text, and queued ahead of the
-    // binary ingest backlog, so a reply about the feed is never stuck behind the feed itself. A
-    // non-negative generation fences the reply to the socket whose frame produced it.
+    // A text frame that is only useful to the link that is current when the check runs. Frame build is
+    // outside the lock; the check and the queue insertion are one critical section, and the wake is
+    // released outside it. A non-negative generation fences the reply to the socket whose frame
+    // produced it, so a stale-socket ack can never land in a replacement link's queue.
     private void SendText(string frame, int generation = -1)
     {
-        ClientWebSocket? ws;
-        lock (_gate)
-        {
-            if (generation >= 0 && generation != _generation) return;
-            ws = _ws;
-        }
-        if (ws is null || ws.State != WebSocketState.Open) return;
+        bool queued;
+        lock (_gate) { queued = TryEnqueueTextLocked(frame, generation); }
+        if (queued) try { _outWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    // Caller holds _gate.
+    private bool TryEnqueueTextLocked(string frame, int generation = -1)
+    {
+        if (generation >= 0 && generation != _generation) return false;
+        var ws = _ws;
+        if (ws is null || ws.State != WebSocketState.Open) return false;
         _outText.Enqueue(frame);
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        return true;
     }
 
     public void Start()
@@ -317,35 +326,73 @@ internal sealed class MuxLink : IDisposable
         _recv = Task.Run(RecvLoop);
     }
 
-    // Called from T1. Enqueue only - never blocks, never throws into the output path.
+    // Called from T1. Enqueue only - never blocks, never throws into the output path. The cheap watched
+    // gate stays lock-free; admission is captured under the lock and re-validated at insertion so a
+    // copy that raced a detach/watch change cannot deposit a stale frame into the next link.
     public void Enqueue(byte[] chunk)
     {
         if (!_watched) return;   // spec section 6.5: nobody is looking; do not even copy
         if (chunk.Length == 0) return;
+        int epoch;
+        lock (_gate)
+        {
+            if (!_watched) return;
+            epoch = _admissionEpoch;
+        }
         var frame = new byte[chunk.Length + 1];
         frame[0] = KindIngest;
         Buffer.BlockCopy(chunk, 0, frame, 1, chunk.Length);
-        _out.Enqueue(frame);
-        var total = Interlocked.Add(ref _outBytes, frame.Length);
-        // Drop the OLDEST frames until we are back under the cap. The tail of the stream is the screen.
-        while (total > _outCap && _out.TryDequeue(out var dropped))
-            total = Interlocked.Add(ref _outBytes, -dropped.Length);
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        // Test seam: pauses a producer after admission/copy and before insertion.
+        BeforeEnqueueInsert?.Invoke();
+        bool queued = false;
+        lock (_gate)
+        {
+            if (_watched && _admissionEpoch == epoch)
+            {
+                _out.Enqueue(frame);
+                var total = Interlocked.Add(ref _outBytes, frame.Length);
+                // Drop the OLDEST frames until we are back under the cap. The tail of the stream is the screen.
+                while (total > _outCap && _out.TryDequeue(out var dropped))
+                    total = Interlocked.Add(ref _outBytes, -dropped.Length);
+                queued = true;
+            }
+        }
+        if (queued) try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
     // Replace the ring wholesale (spec section 6.1, kind 0x03). Used when the local screen and the ring
     // have diverged - e.g. after a resize the ring never saw. Queued in order, so it lands after whatever
-    // T1 already put ahead of it.
+    // T1 already put ahead of it. A non-negative generation binds the write to the watch edge that
+    // produced it (must still be current AND still watched); a default call targets the current link.
     // NOTE (B3): unlike Enqueue, this does NOT apply the 1 MiB cap - a resync snapshot is one frame that
     // has to land whole. B3 revisits whether a pathological ring size needs its own ceiling here.
-    public void ReplaceHistory(byte[] snapshot)
+    public void ReplaceHistory(byte[] snapshot, int generation = -1)
     {
+        int epoch;
+        lock (_gate)
+        {
+            if (generation >= 0 ? !(_generation == generation && _watched) : _ws is null)
+                return;
+            epoch = _admissionEpoch;
+        }
         var frame = new byte[snapshot.Length + 1];
         frame[0] = KindResync;
         Buffer.BlockCopy(snapshot, 0, frame, 1, snapshot.Length);
-        _out.Enqueue(frame);
-        Interlocked.Add(ref _outBytes, frame.Length);
-        try { _outWake.Release(); } catch (SemaphoreFullException) { }
+        bool queued = false;
+        lock (_gate)
+        {
+            bool stillValid = _admissionEpoch == epoch &&
+                (generation >= 0
+                    ? _generation == generation && _watched
+                    : _ws is not null && _ws.State == WebSocketState.Open);
+            if (stillValid)
+            {
+                _out.Enqueue(frame);
+                Interlocked.Add(ref _outBytes, frame.Length);
+                queued = true;
+            }
+        }
+        if (queued) try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
     // A failing log sink must never take a link loop down with it.
@@ -379,9 +426,10 @@ internal sealed class MuxLink : IDisposable
         Volatile.Write(ref _ws, null);
         _registered = false;
         _watched = false;
+        _admissionEpoch++;
         if (current is not null) _generation++;
         // Frames queued for the link we just lost are stale screen: never replay a torn stream on the
-        // replacement socket's hell/registration.
+        // replacement socket's registration.
         while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
         while (_outText.TryDequeue(out _)) { }
         return current;
@@ -442,7 +490,7 @@ internal sealed class MuxLink : IDisposable
                     await SendWithTimeout(ws, frame, WebSocketMessageType.Binary, ct);
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _closed) { break; }
             catch (Exception ex)
             {
                 // Anything else - a handshake deadline timeout, a send timeout, a socket abort - is a
@@ -514,15 +562,21 @@ internal sealed class MuxLink : IDisposable
         // Publication is atomic with shutdown and with the flag reset: either a live link is published
         // and visible in one step, or the link is closed and the socket is disposed instead.
         bool reject;
+        int publishedGeneration = 0;
         lock (_gate)
         {
             reject = _closed || ct.IsCancellationRequested;
             if (!reject)
             {
+                // Drain again at publication under the same lock so a producer admitted before the
+                // epoch bump cannot leave a stale frame for the new link to send.
+                while (_out.TryDequeue(out var staleInner)) Interlocked.Add(ref _outBytes, -staleInner.Length);
+                while (_outText.TryDequeue(out _)) { }
                 _registered = true;
                 _watched = false;
+                _admissionEpoch++;
                 Volatile.Write(ref _ws, ws);
-                _generation++;
+                publishedGeneration = ++_generation;
             }
         }
         if (reject)
@@ -594,7 +648,7 @@ internal sealed class MuxLink : IDisposable
                 }
                 HandleText(ms.ToArray(), ws, generation);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _closed) { break; }
             catch (Exception ex)
             {
                 LogLine("mux link recv loop: " + ex.Message);
@@ -629,6 +683,7 @@ internal sealed class MuxLink : IDisposable
                             lock (_gate)
                             {
                                 if (!IsCurrentLocked(ws, generation)) return;
+                                if (rid is not null) _inputGenerations[rid] = generation;
                                 _input.Enqueue(data, rid);
                             }
                         }
@@ -649,12 +704,12 @@ internal sealed class MuxLink : IDisposable
                     {
                         if (!IsCurrentLocked(ws, generation)) return;
                         fire = !_watched;
-                        if (fire) _watched = true;
+                        if (fire) { _watched = true; _admissionEpoch++; }
                     }
                     if (fire)
                     {
                         bool sent = false;
-                        try { WatchChanged?.Invoke(); sent = true; } catch (Exception ex) { LogLine("watch hook: " + ex.Message); }
+                        try { WatchChanged?.Invoke(generation); sent = true; } catch (Exception ex) { LogLine("watch hook: " + ex.Message); }
                         SendText("{\"t\":\"watchAck\",\"snapshot\":" + (sent ? "true" : "false") + "}", generation);
                     }
                     else
@@ -669,13 +724,14 @@ internal sealed class MuxLink : IDisposable
                     {
                         if (!IsCurrentLocked(ws, generation)) return;
                         _watched = false;
+                        _admissionEpoch++;
                         while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
                     }
                     break;
                 case "redraw":
                     // muxd saw the screen and its ring disagree; the caller re-sends history.
                     lock (_gate) { if (!IsCurrentLocked(ws, generation)) return; }
-                    try { WatchChanged?.Invoke(); } catch (Exception ex) { LogLine("redraw hook: " + ex.Message); }
+                    try { WatchChanged?.Invoke(generation); } catch (Exception ex) { LogLine("redraw hook: " + ex.Message); }
                     break;
                 case "resize":
                     // The device that owns the grid changed size (or reclaimed it). Only muxd issues
@@ -702,11 +758,7 @@ internal sealed class MuxLink : IDisposable
         lock (_gate)
         {
             _closed = true;
-            ws = _ws;
-            Volatile.Write(ref _ws, null);
-            _registered = false;
-            _watched = false;
-            if (ws is not null) _generation++;
+            ws = DetachLocked(expected: null);
         }
         try { _cts.Cancel(); } catch { }
         try { ws?.Dispose(); } catch { }

@@ -263,6 +263,12 @@ public class MuxLinkReconnectTests
         lock (logs) return logs.Exists(l => l.Contains(fragment, StringComparison.Ordinal));
     }
 
+    private static async Task<bool> MessageArrivesWithinAsync(ScriptedServer server, TimeSpan timeout)
+    {
+        try { await server.NextHelloAsync(timeout); return true; }
+        catch (TimeoutException) { return false; }
+    }
+
     [TestMethod]
     public async Task StalledUpgrade_TimesOutAndTheNextAttemptRegisters()
     {
@@ -365,7 +371,7 @@ public class MuxLinkReconnectTests
         {
             if (Interlocked.Increment(ref registrations) >= 2) second.TrySetResult(true);
         };
-        link.WatchChanged += () => watched.TrySetResult(true);
+        link.WatchChanged += _ => watched.TrySetResult(true);
         link.Start();
 
         await server.NextHelloAsync(TimeSpan.FromSeconds(3));
@@ -383,6 +389,9 @@ public class MuxLinkReconnectTests
         StringAssert.Contains(hello2, "\"t\":\"owner\"");
         Assert.IsTrue(HasLog(logs, "send timed out"),
             "reconnect must be driven by the send deadline: " + Dump(logs));
+        // The gapped backlog from the timed-out socket must be dropped, not flushed on the replacement.
+        Assert.IsFalse(await MessageArrivesWithinAsync(server, TimeSpan.FromMilliseconds(400)),
+            "stale binary backlog from the lost socket reached the replacement");
     }
 
     // An idle, unwatched tab has no outbound frames; only keepalive notices a frozen peer that
@@ -471,5 +480,89 @@ public class MuxLinkReconnectTests
 
         link.HandleText(watch, fresh, freshGen);
         Assert.IsTrue(link.Watched, "a watch frame on the current socket still opens the gate");
+    }
+
+    // A producer that passed the watched gate and paused during its copy must not deposit its frame
+    // into the replacement link after a reconnect.
+    [TestMethod]
+    public async Task ProducerPausedAcrossReconnect_DoesNotDepositItsFrameOnTheReplacement()
+    {
+        using var server = new ScriptedServer(Behavior.Hold, Behavior.Hold);
+        var logs = new List<string>();
+        using var link = NewLink(server, logs);
+        var first = WaitRegisteredAsync(link, TimeSpan.FromSeconds(3));
+        link.Start();
+        await AwaitOrFail(first, logs, "link never registered");
+        await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        var old = link.CurrentSocket!;
+        int oldGen = link.CurrentGeneration;
+
+        // Open the watch gate on the old socket so Enqueue admits a frame (and answer its watchAck).
+        link.HandleText(Encoding.UTF8.GetBytes("{\"t\":\"watch\"}"), old, oldGen);
+        Assert.IsTrue(link.Watched);
+        string ack = await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        StringAssert.Contains(ack, "watchAck");
+
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        link.BeforeEnqueueInsert = () => { entered.Set(); release.Wait(3000); };
+        var chunk = new byte[1024];
+        chunk[0] = (byte)'x';
+        var producer = Task.Run(() => link.Enqueue(chunk));
+        Assert.IsTrue(entered.Wait(2000), "producer never reached the insertion barrier");
+
+        // Replace the socket while the producer is paused after admission.
+        link.DropLink(old);
+        var again = WaitRegisteredAsync(link, TimeSpan.FromSeconds(4));
+        await AwaitOrFail(again, logs, "link never re-registered after a drop");
+        await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        link.BeforeEnqueueInsert = null;
+
+        release.Set();
+        await producer.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsFalse(await MessageArrivesWithinAsync(server, TimeSpan.FromMilliseconds(400)),
+            "a frame admitted on the old socket must not land on the replacement");
+    }
+
+    // A watch callback that finishes after the socket was replaced must not write its ring snapshot
+    // or its watchAck onto the replacement link.
+    [TestMethod]
+    public async Task DelayedWatchCallback_FromOldGeneration_DoesNotWriteToTheReplacement()
+    {
+        using var server = new ScriptedServer(Behavior.Hold, Behavior.Hold);
+        var logs = new List<string>();
+        using var link = NewLink(server, logs);
+        var first = WaitRegisteredAsync(link, TimeSpan.FromSeconds(3));
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        int callbackGen = -1;
+        link.WatchChanged += generation =>
+        {
+            callbackGen = generation;
+            entered.Set();
+            release.Wait(3000);
+            link.ReplaceHistory(new byte[] { 0x1b, (byte)'x' }, generation);
+        };
+        link.Start();
+        await AwaitOrFail(first, logs, "link never registered");
+        await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+        var old = link.CurrentSocket!;
+        int oldGen = link.CurrentGeneration;
+
+        var watcher = Task.Run(() =>
+            link.HandleText(Encoding.UTF8.GetBytes("{\"t\":\"watch\"}"), old, oldGen));
+        Assert.IsTrue(entered.Wait(2000), "watch callback never entered");
+        Assert.AreEqual(oldGen, callbackGen);
+
+        // Replace the socket while the callback is still holding its ring snapshot.
+        link.DropLink(old);
+        var again = WaitRegisteredAsync(link, TimeSpan.FromSeconds(4));
+        await AwaitOrFail(again, logs, "link never re-registered after a drop");
+        await server.NextHelloAsync(TimeSpan.FromSeconds(2));
+
+        release.Set();
+        await watcher.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsFalse(await MessageArrivesWithinAsync(server, TimeSpan.FromMilliseconds(400)),
+            "stale callback output reached the replacement socket");
     }
 }
