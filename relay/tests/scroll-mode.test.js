@@ -553,3 +553,348 @@ test('a mid-drag DECRST stops wheel reports; a latched leak blocks all writes fr
     await teardown(ctx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------------
+// 8. Right-half transitions: a left-thumb lift never corrupts the right gesture; 2->1 right lift resumes
+// as a drag without a click; 3->2 re-baselines the centroid and accumulator (no jump).
+test('left-thumb lift never alters the right gesture; right 2->1 and 3->2 releases re-baseline', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+    const p0 = await crossPoint(page);
+    const cell = await crossCell(page, p0);
+
+    // A) Left thumb lands, right finger taps, LEFT lifts first: only the right release clicks, once.
+    let mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 61), touch(p0.x, p0.y, 62)]);
+    await page.waitForTimeout(30);
+    await padEvent(page, 'touchend', [touch(p0.x, p0.y, 62)]);   // left lifted, right still down
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, mark), [], 'the left thumb lifting must not wheel or click');
+    await padEvent(page, 'touchend', []);                        // right lifts
+    const tapFrames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'tap after the left thumb lifted first');
+    assert.equal(tapFrames.length, 1, `a right tap must still be one frame, got ${JSON.stringify(tapFrames)}`);
+    const m = /^\x1b\[<0;(\d+);(\d+)M\x1b\[<0;\1;\2m$/.exec(tapFrames[0]);
+    assert.ok(m, `not an SGR press+release pair: ${JSON.stringify(tapFrames[0])}`);
+    assert.equal(Number(m[1]), cell.col + 1, 'tap column');
+    assert.equal(Number(m[2]), cell.row - cell.vy + 1, 'tap row');
+
+    // B) Right two-finger gesture, one finger lifts (2->1): the survivor drags (never wheels, never clicks).
+    await padEvent(page, 'touchstart', [touch(300, 300, 71), touch(300, 360, 72)]);
+    await padEvent(page, 'touchmove', [touch(300, 360, 71), touch(300, 420, 72)]);
+    await page.waitForTimeout(60);
+    await padEvent(page, 'touchend', [touch(300, 360, 71)]);     // finger 72 lifted; 71 remains
+    mark = host.messages.length;
+    const pBefore = await crossPoint(page);
+    await padEvent(page, 'touchmove', [touch(316, 360, 71)]);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, mark), [], 'after 2->1 the remaining right finger drags; it must not wheel');
+    const pAfter = await crossPoint(page);
+    assert.ok(pAfter.x > pBefore.x + 20, `the remaining right finger must move the crosshair (${pBefore.x} -> ${pAfter.x})`);
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, mark), [], 'releasing after a multi-touch transition must never click');
+
+    // C) Right 3->2 release: the centroid/accumulator are re-baselined, so the lifted finger's old position
+    // cannot cause a jump.
+    await padEvent(page, 'touchstart', [touch(300, 300, 81), touch(300, 340, 82), touch(300, 700, 83)]);
+    await padEvent(page, 'touchmove', [touch(300, 330, 81), touch(300, 370, 82), touch(300, 730, 83)]);
+    await padEvent(page, 'touchend', [touch(300, 330, 81), touch(300, 370, 82)]);   // 83 lifted, two remain
+    const g = await page.evaluate(() => ({
+      ids: padGest.ids.slice(), two: padGest.two, three: padGest.three, accY: padGest.accY,
+      lastY: padGest.lastY, noClick: padGest.noClick,
+    }));
+    assert.deepEqual(g.ids.slice().sort(), [81, 82], 'the lifted right id must leave the tracked set');
+    assert.equal(g.two, true, 'two fingers remain -> two-finger mode');
+    assert.equal(g.three, false, 'three-finger mode must clear when dropping to two');
+    assert.equal(g.accY, 0, 'the accumulator must reset on a membership change');
+    assert.equal(g.lastY, 350, 'the baseline must be the remaining fingers\' centroid (330+370)/2');
+    assert.equal(g.noClick, true, 'click stays suppressed after multi-touch');
+    await padEvent(page, 'touchend', []);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 9. Resize re-anchors both halves without a jump; backgrounding drops stale touch identity; touchcancel
+// resets cleanly; the primary left thumb can hand off to a second left thumb.
+test('resize re-anchors, visibility clears stale sides, touchcancel resets, left primary hands off', async t => {
+  const lines = Array.from({ length: 240 }, (_, i) => `SCROLL line ${String(i + 1).padStart(3, '0')}`);
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: false, shellOnly: true, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, lines.join('\r\n') + '\r\n');
+    await page.waitForFunction(() => term.buffer.active.baseY > 50, null, { timeout: 4000 });
+    await page.evaluate(() => { term.scrollToBottom(); });
+    await page.waitForTimeout(200);
+    await enableScroll(page);
+
+    // A) Resize mid right-drag: the first move after resize re-anchors (no jump), the next one drags again.
+    const p0 = await crossPoint(page);
+    await padEvent(page, 'touchstart', [touch(300, 400, 91)]);
+    await padEvent(page, 'touchmove', [touch(320, 400, 91)]);
+    const p1 = await crossPoint(page);
+    assert.ok(p1.x > p0.x, 'the right drag moved before the resize');
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+    await padEvent(page, 'touchmove', [touch(360, 400, 91)]);
+    const p2 = await crossPoint(page);
+    assert.equal(p2.x, p1.x, 'the first move after a resize only re-anchors (no jump, no movement)');
+    await padEvent(page, 'touchmove', [touch(376, 400, 91)]);
+    const p3 = await crossPoint(page);
+    assert.ok(p3.x > p2.x, 'the drag resumes after the re-anchor (not left dead until a new touchstart)');
+    const markEnd = host.messages.length;
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, markEnd), [], 're-anchored releases never click');
+
+    // B) Resize mid LEFT drag: first move after resize re-anchors (no scroll), the next one scrolls.
+    const vy1 = await page.evaluate(() => term.buffer.active.viewportY);
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 92)]);
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 620, 92)]);
+    const vy2 = await page.evaluate(() => term.buffer.active.viewportY);
+    assert.equal(vy2, vy1, 'the first left move after a resize re-anchors without scrolling');
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 760, 92)]);
+    await page.waitForFunction(v => term.buffer.active.viewportY < v, vy1, { timeout: 2000 });
+    await padEvent(page, 'touchend', []);
+
+    // C) Backgrounding drops stale touch identity: a reused identifier cannot stay on its old half.
+    await padEvent(page, 'touchstart', [touch(320, 400, 95)]);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const afterHidden = await page.evaluate(() => ({ sides: [...touchSides.keys()], mode: scrollMode }));
+    await page.evaluate(() => { delete document.hidden; });
+    assert.deepEqual(afterHidden.sides, [], 'backgrounding must clear the side map');
+    assert.equal(afterHidden.mode, true, 'the mode stays on after backgrounding');
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 95)]);   // reused id on the LEFT half
+    const relatched = await page.evaluate(() => touchSides.get(95));
+    assert.equal(relatched, 'left', 'a reused identifier must be latched afresh on its new half');
+    await padEvent(page, 'touchend', []);
+
+    // D) touchcancel resets pending wheel debt and gesture state.
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 96)]);
+    await page.waitForTimeout(120);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 340, 96)]);    // slow 40px -> sub-notch debt
+    await padEvent(page, 'touchcancel', []);
+    const vy3 = await page.evaluate(() => term.buffer.active.viewportY);
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 97)]);
+    await page.waitForTimeout(120);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 340, 97)]);    // fresh drag deepens a CLEAN debt
+    assert.equal(await page.evaluate(() => term.buffer.active.viewportY), vy3,
+      'a cancelled drag must not leave debt that completes a notch on the next drag');
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 400, 97)]);
+    await page.waitForFunction(v => term.buffer.active.viewportY < v, vy3, { timeout: 2000 });
+    await padEvent(page, 'touchend', []);
+
+    // E) Primary left thumb lifts while a second left thumb remains: it hands off without a jump.
+    const vy4 = await page.evaluate(() => term.buffer.active.viewportY);
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 101), touch(120, 400, 102)]);
+    await padEvent(page, 'touchend', [touch(120, 400, 102)]);       // primary 101 lifted; 102 remains
+    await page.waitForTimeout(120);
+    await padEvent(page, 'touchmove', [touch(120, 480, 102)]);
+    await page.waitForFunction(v => term.buffer.active.viewportY < v, vy4, { timeout: 2000 });
+    await padEvent(page, 'touchend', []);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 10. Direction reversal restarts at baseline gain; a mid-drag disarm+rearm with a sub-notch remainder
+// discards the old debt before integrating the next delta.
+test('reversal resets velocity before gain; disarm+rearm discards sub-notch route debt', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+
+    // A) Fast down drag emits; the FIRST upward move (reversal) must use baseline gain (1.5x), not the stale
+    // 4.5x velocity, so 40px produces 60px of debt (no notch) instead of a spike.
+    let mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 111)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 380, 111)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 460, 111)]);
+    await page.waitForTimeout(60);
+    const down = inputFrames(host, mark).flatMap(wheelReports);
+    assert.ok(down.length >= 2, `the fast down drag must emit notches (got ${down.length})`);
+    mark = host.messages.length;
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 420, 111)]);
+    await page.waitForTimeout(80);
+    assert.deepEqual(inputFrames(host, mark), [], 'the first reversal move must not spend stale velocity or debt');
+    await padEvent(page, 'touchend', []);
+
+    // B) Route debt: slow 40px moves make ~60px of debt each. Disarm then rearm mid-drag -> the debt earned
+    // while armed is discarded, so the first post-rearm move emits nothing and only the second completes a notch.
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 112)]);
+    await page.waitForTimeout(160);
+    mark = host.messages.length;
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 340, 112)]);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, mark), [], 'a slow 40px move alone must not complete a notch');
+    await page.waitForTimeout(120);
+    host.sendOutput(SESSION, DISARM);
+    await page.waitForTimeout(150);
+    host.sendOutput(SESSION, ARMED);
+    await page.waitForTimeout(150);
+    mark = host.messages.length;
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 380, 112)]);
+    await page.waitForTimeout(80);
+    assert.deepEqual(inputFrames(host, mark),
+      [], 'after disarm+rearm the old sub-notch debt must be discarded (no notch on the next 40px)');
+    await page.waitForTimeout(120);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 420, 112)]);
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'notch after rearm');
+    const wheels = frames.flatMap(wheelReports);
+    assert.ok(wheels.length >= 1 && wheels.every(w => w.button === 64), `expected wheel-up after rearm, got ${JSON.stringify(frames)}`);
+    await padEvent(page, 'touchend', []);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 11. Armed alternate buffer: an internal wheel refusal never falls through to page keys; a latched leak
+// suppresses every PTY write on the alternate buffer too.
+test('armed alt buffer never gets page keys on a refused wheel; leaked alt buffer gets zero PTY frames', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: true }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+
+    // Stub sendOwnerWheel to decline (e.g. no cell under the crosshair): an armed app must get neither a
+    // report nor page keys.
+    let mark = host.messages.length;
+    await page.evaluate(() => { window.__origSOW = sendOwnerWheel; sendOwnerWheel = () => false; });
+    await leftDrag(page, LEFT_X, 300, 240, 3, 0);
+    await page.waitForTimeout(120);
+    await page.evaluate(() => { sendOwnerWheel = window.__origSOW; delete window.__origSOW; });
+    assert.deepEqual(inputFrames(host, mark), [],
+      'an armed app whose wheel report was refused must not receive scrollAlternate page keys');
+
+    // Trip the leak latch on the alt buffer: an armed right tap echoed back blocks pointer input; the left
+    // pane then writes nothing at all (no SGR, no page keys).
+    const pt = await crossPoint(page);
+    mark = host.messages.length;
+    await tapAt(page, pt.x, pt.y);
+    const clickFrames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'armed right tap for the alt leak test');
+    host.sendOutput(SESSION, clickFrames[0]);
+    await page.waitForFunction(() => window.__muxMouseGuard.leakBlocked() === true, null, { timeout: 4000 });
+    assert.equal(await page.evaluate(() => term.buffer.active.type), 'alternate', 'the leak test must run on the alternate buffer');
+    mark = host.messages.length;
+    await leftDrag(page, LEFT_X, 300, 240, 3, 0);
+    await page.waitForTimeout(150);
+    assert.deepEqual(inputFrames(host, mark), [],
+      'a leak-latched alternate buffer must receive zero scroll-pane PTY writes (no page keys either)');
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 12. A single huge move is capped at 8 notches and leaves no banked backlog for the next event.
+test('one huge left move is capped at 8 notches per event and banks no backlog', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+    const mark = host.messages.length;
+    await padEvent(page, 'touchstart', [touch(LEFT_X, 300, 121)]);
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 2300, 121)]);      // dy=2000, gain capped at 4.5x
+    await page.waitForTimeout(120);
+    const first = inputFrames(host, mark);
+    assert.equal(first.length, 1, `one move must emit one frame, got ${JSON.stringify(first)}`);
+    assert.equal(wheelReports(first[0]).length, 8, 'a single event is capped at 8 notches');
+    await padEvent(page, 'touchmove', [touch(LEFT_X, 2305, 121)]);      // tiny same-direction move: must not drain a backlog
+    await page.waitForTimeout(120);
+    assert.equal(inputFrames(host, mark).length, 1, 'no backlog may remain to emit on the next event');
+    await padEvent(page, 'touchend', []);
+  } finally {
+    await teardown(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// 13. Chip touches are owned per finger: a finger on a control chip never becomes a surface gesture, a
+// right tap still works while that chip finger is held, and the chip pair never scrolls.
+test('a finger on a chip never becomes a surface gesture; right tap works while the chip finger is held', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+    const p0 = await crossPoint(page);
+    const cell = await crossCell(page, p0);
+    const mark = host.messages.length;
+
+    // Finger 131 lands on the swap chip (its own target), then finger 132 lands on the right half and taps.
+    await page.locator('#padswap').dispatchEvent('touchstart', { touches: [touch(330, 32, 131)], bubbles: true, cancelable: true });
+    await padEvent(page, 'touchstart', [touch(330, 32, 131), touch(p0.x, p0.y, 132)]);
+    await padEvent(page, 'touchend', [touch(330, 32, 131)]);     // right finger lifts, chip finger still down
+    await page.waitForTimeout(80);
+    await padEvent(page, 'touchend', []);                        // chip finger lifts
+    await page.waitForTimeout(80);
+
+    const frames = await waitFor(() => {
+      const f = inputFrames(host, mark);
+      return f.length ? f : null;
+    }, 'right tap while a chip finger is held');
+    assert.equal(frames.length, 1, `the right tap must be one frame, got ${JSON.stringify(frames)}`);
+    const m = /^\x1b\[<0;(\d+);(\d+)M\x1b\[<0;\1;\2m$/.exec(frames[0]);
+    assert.ok(m, `not an SGR press+release pair: ${JSON.stringify(frames[0])}`);
+    assert.equal(Number(m[1]), cell.col + 1, 'tap column');
+    assert.equal(Number(m[2]), cell.row - cell.vy + 1, 'tap row');
+    assert.deepEqual(await crossPoint(page), p0, 'the chip finger must never move the pointer');
+    assert.equal(await page.evaluate(() => [...touchSides.keys()].length), 0, 'the chip finger must never enter the side map');
+    assert.equal(await page.evaluate(() => chipIds.size), 0, 'chip ids must be cleaned up on lift');
+    assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('scrollmode')), true,
+      'the synthetic chip touch must not exit the mode');
+  } finally {
+    await teardown(ctx);
+  }
+});
