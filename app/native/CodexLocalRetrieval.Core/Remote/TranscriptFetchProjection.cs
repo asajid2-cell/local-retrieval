@@ -92,8 +92,12 @@ public static class TranscriptFetchProjection
             var text = m?.Text ?? "";
             if (string.IsNullOrWhiteSpace(text)) continue;
             if (redact) text = SecretRedactor.Scrub(text);
-            clean.Add(new WireMessage(NormalizeRole(m!.Role), text,
-                DateTimeOffset.TryParse(m.Timestamp, out var timestamp) ? timestamp.ToUnixTimeMilliseconds() : 0));
+            var kind = (m!.Kind ?? "").Trim().ToLowerInvariant();
+            var wireKind = string.IsNullOrEmpty(kind) || kind == "user" || kind == "assistant" ? null : kind;
+            long? ordinal = m.Ordinal >= 0 ? m.Ordinal : null;
+            clean.Add(new WireMessage(NormalizeRole(m.Role), text,
+                DateTimeOffset.TryParse(m.Timestamp, out var timestamp) ? timestamp.ToUnixTimeMilliseconds() : 0,
+                wireKind, ordinal));
         }
 
         // Walk oldest->newest is wrong for a newest-first page 1: fill from the END backwards, so the
@@ -117,8 +121,12 @@ public static class TranscriptFetchProjection
             slices.Add(slice);
         }
 
-        // Publish an authoritative empty capture so an older parked transcript is replaced.
+        // An authoritative empty capture so an older parked transcript is replaced.
         if (slices.Count == 0) slices.Add(new List<WireMessage>());
+        // Completeness metadata: `truncated` is true when the oldest messages were dropped against the page
+        // cap, so a reader can say plainly that this capture is only the newest slice of history.
+        var truncated = index >= 0;
+        var totalMessages = clean.Count;
         var pages = new List<TranscriptPage>(slices.Count);
         for (var i = 0; i < slices.Count; i++)
         {
@@ -129,6 +137,8 @@ public static class TranscriptFetchProjection
                 fetchId,
                 page = i + 1,
                 pages = slices.Count,
+                truncated,
+                totalMessages,
                 messages = slices[i],
             });
             pages.Add(new TranscriptPage(i + 1, slices.Count, slices[i].Count, json));
@@ -150,10 +160,19 @@ public static class TranscriptFetchProjection
     private sealed record WireMessage(
         [property: System.Text.Json.Serialization.JsonPropertyName("role")] string Role,
         [property: System.Text.Json.Serialization.JsonPropertyName("text")] string Text,
-        [property: System.Text.Json.Serialization.JsonPropertyName("ts")] long Ts);
+        [property: System.Text.Json.Serialization.JsonPropertyName("ts")] long Ts,
+        [property: System.Text.Json.Serialization.JsonPropertyName("kind")]
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Kind = null,
+        [property: System.Text.Json.Serialization.JsonPropertyName("ordinal")]
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? Ordinal = null);
 
     private static string NormalizeRole(string? role)
-        => string.Equals(role, "user", StringComparison.OrdinalIgnoreCase) ? "user" : "assistant";
+    {
+        var r = (role ?? "").Trim().ToLowerInvariant();
+        if (r == "user") return "user";
+        if (r == "system") return "system";
+        return "assistant";
+    }
 
     // Serialized cost of one message inside the array, measured on the real encoder so escaping
     // (newlines, quotes, non-ASCII) is counted rather than estimated.
@@ -168,6 +187,8 @@ public static class TranscriptFetchProjection
             fetchId,
             page = MaxPages,
             pages = MaxPages,
+            truncated = true,
+            totalMessages = int.MaxValue,
             messages = Array.Empty<WireMessage>(),
         })) + 16;   // slack for the growing digits/brackets
 

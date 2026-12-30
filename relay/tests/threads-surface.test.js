@@ -75,7 +75,7 @@ async function withPhone(t, fn) {
 
 const LEAF_BAR = '  < Leaf 1: alpha  |  Leaf 2: beta  |  Leaf 3: gamma >   All 3';
 
-test('the conversation view carries its own session and leaf switcher', async t => {
+test('the conversation view carries leaf chips and the Live | Transcript mode switch, not a tab switcher', async t => {
   await withPhone(t, async ({ host, page }) => {
     await sendBottom(host, page, A, [
       '⏺ Ready to help.',
@@ -87,12 +87,17 @@ test('the conversation view carries its own session and leaf switcher', async t 
       LEAF_BAR,
     ]);
     const chips = await page.evaluate(() => ({
-      sessions: [...document.querySelectorAll('#threadnav .tchip:not(.leaf)')].map(b => b.textContent.replace(/\s+/g, ' ').trim()),
+      modes: [...document.querySelectorAll('#threadnav .tchip.mode')].map(b => b.textContent.trim()),
+      otherButtons: [...document.querySelectorAll('#threadnav button')]
+        .filter(b => !b.className.split(' ').some(c => c === 'mode' || c === 'leaf' || c === 'arrow'))
+        .map(b => b.textContent.trim()),
+      sessionAttrs: document.querySelectorAll('#threadnav [data-session]').length,
       leaves: [...document.querySelectorAll('#threadnav .tchip.leaf')].map(b => b.textContent.trim()),
       view: document.querySelector('#app').className,
     }));
-    assert.ok(chips.sessions.some(s => s.startsWith('alpha')), `alpha chip missing: ${JSON.stringify(chips)}`);
-    assert.ok(chips.sessions.some(s => s.startsWith('beta')), 'beta chip missing');
+    assert.deepEqual(chips.modes, ['Live', 'Transcript']);
+    assert.deepEqual(chips.otherButtons, [], 'tab/session switching belongs in the Tabs menu, not the chat bar');
+    assert.equal(chips.sessionAttrs, 0, 'no session/tab switcher attributes in the chat bar');
     assert.deepEqual(chips.leaves, ['Leaf 1: alpha', 'Leaf 2: beta', 'Leaf 3: gamma']);
     assert.ok(/mobile-view-threads/.test(chips.view), `still on the conversation view: ${chips.view}`);
   });

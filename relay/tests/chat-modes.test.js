@@ -1,0 +1,304 @@
+'use strict';
+// HAR-56: the chat surface on desktop, and the Transcript streaming mode on the phone. Live mode is
+// covered by threads-surface.test.js; this file proves the second data plane (parked transcript pages,
+// never the live xterm buffer) and the desktop Chat grid/toggle.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { RelayHarness, freePort, launchBrowser } = require('./harness');
+
+const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
+const A = 'alpha';
+const CHAT_A = 'chat-alpha-1';
+
+let browser = null, browserError = null;
+test.before(async () => {
+  try { browser = await launchBrowser(); } catch (e) { browserError = e; }
+});
+test.after(async () => { if (browser) await browser.close(); });
+
+function paintBottom(lines, rows, cols) {
+  const top = Math.max(0, rows - lines.length);
+  let out = '\x1b[2J\x1b[H';
+  lines.forEach((text, i) => { out += `\x1b[${top + i + 1};1H${String(text).slice(0, cols)}`; });
+  return out;
+}
+async function sendBottom(host, page, name, lines) {
+  const geo = await page.evaluate(() => ({ rows: term.rows, cols: term.cols }));
+  host.sendOutput(name, paintBottom(lines, geo.rows, geo.cols));
+  await page.waitForTimeout(400);
+}
+function inputSince(host, mark) {
+  return host.messages.slice(mark)
+    .filter(m => m && m.t === 'i')
+    .map(m => { try { return Buffer.from(String(m.d || ''), 'base64').toString('utf8'); } catch (e) { return ''; } })
+    .join('');
+}
+
+async function withPage(t, viewport, fn) {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return; }
+  const harness = new RelayHarness();
+  let host = null, context = null;
+  try {
+    harness.fixedPort = await freePort();
+    harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
+    await harness.start();
+    host = await harness.connectHost([
+      { name: A, sessionId: CHAT_A, alive: true, created: Date.now(), cols: 100, rows: 30,
+        owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
+    ]);
+    context = await browser.newContext({ viewport, locale: 'en-US' });
+    context.setDefaultTimeout(15000);
+    const page = await context.newPage();
+    page.on('pageerror', e => console.log('PAGE ERROR:', e.message));
+    await page.goto(`http://127.0.0.1:${harness.port}/?s=${A}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window._sessions && window._sessions.some(s => s.name === 'alpha'));
+    await page.evaluate(() => connect('alpha'));
+    await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
+    await page.waitForTimeout(400);
+    await fn({ harness, host, page });
+  } finally {
+    if (context) await context.close();
+    if (host) host.close();
+    await harness.stop();
+  }
+}
+
+const LEAF_BAR = '  < Leaf 1: alpha  |  Leaf 2: beta  |  Leaf 3: gamma >   All 3';
+
+test('desktop Chat toggle swaps the grid for a scrollable conversation and keeps the Tabs menu visible', async t => {
+  await withPage(t, { width: 1280, height: 800 }, async ({ host, page }) => {
+    await sendBottom(host, page, A, [
+      '❯ explain the scroll bug',
+      '⏺ The grid was hiding the conversation on desktop.',
+      '',
+      '─'.repeat(60),
+      '❯ ',
+      '─'.repeat(60),
+      LEAF_BAR,
+    ]);
+    const before = await page.evaluate(() => ({
+      cls: document.querySelector('#app').className,
+      chatBtn: !!document.querySelector('#chatbtn'),
+      threadsDisplay: getComputedStyle(document.querySelector('#threads')).display,
+    }));
+    assert.equal(before.chatBtn, true, 'desktop carries a Chat toggle');
+    assert.ok(!/\bchat-view\b/.test(before.cls), 'chat is closed before the first click');
+    assert.equal(before.threadsDisplay, 'none', 'conversation surface is hidden in grid mode');
+
+    await page.evaluate(() => document.querySelector('#chatbtn').click());
+    await page.waitForTimeout(500);
+    const open = await page.evaluate(() => {
+      const app = document.querySelector('#app');
+      const tabs = document.querySelector('#tabs');
+      const threads = document.querySelector('#threads');
+      return {
+        view: app.className,
+        chatPressed: document.querySelector('#chatbtn').getAttribute('aria-pressed'),
+        tabsVisible: getComputedStyle(document.querySelector('#tabs').closest('#tabwrap') || tabs).display !== 'none',
+        termDisplay: getComputedStyle(document.querySelector('#term')).display,
+        threadsDisplay: getComputedStyle(threads).display,
+        threadsWidth: threads.getBoundingClientRect().width,
+        threadOverflow: getComputedStyle(threads).overflowY,
+        bubbles: [...threads.querySelectorAll('.th-msg .th-body')].map(n => n.textContent),
+        modes: [...document.querySelectorAll('#threadnav .tchip.mode')].map(b => b.textContent.trim()),
+        leaves: [...document.querySelectorAll('#threadnav .tchip.leaf')].map(b => b.textContent.trim()),
+        composerVisible: getComputedStyle(document.querySelector('#composer')).display !== 'none',
+      };
+    });
+    assert.ok(/\bchat-view\b/.test(open.view), `chat-view class missing: ${open.view}`);
+    assert.equal(open.chatPressed, 'true');
+    assert.equal(open.tabsVisible, true, 'the Tabs menu stays visible in desktop chat view');
+    assert.equal(open.termDisplay, 'none', 'terminal grid is hidden behind the chat surface');
+    assert.equal(open.threadsDisplay, 'flex');
+    assert.ok(open.threadsWidth >= 800, `the chat grid must span the desktop width (58rem cap), got ${open.threadsWidth}px`);
+    assert.match(open.threadOverflow, /auto|scroll/, 'the conversation surface is the scroller');
+    assert.ok(open.bubbles.some(x => /scroll bug/.test(x)), `live history rendered: ${JSON.stringify(open.bubbles)}`);
+    assert.ok(open.bubbles.some(x => /hiding the conversation/.test(x)));
+    assert.deepEqual(open.modes, ['Live', 'Transcript']);
+    assert.deepEqual(open.leaves, ['Leaf 1: alpha', 'Leaf 2: beta', 'Leaf 3: gamma']);
+    assert.equal(open.composerVisible, true, 'composer stays available in desktop chat view');
+
+    // Toggling Chat off returns to the grid and heals the terminal surface.
+    await page.evaluate(() => document.querySelector('#chatbtn').click());
+    await page.waitForTimeout(300);
+    const closed = await page.evaluate(() => ({
+      cls: document.querySelector('#app').className,
+      termDisplay: getComputedStyle(document.querySelector('#term')).display,
+    }));
+    assert.ok(!/\bchat-view\b/.test(closed.cls));
+    assert.notEqual(closed.termDisplay, 'none');
+  });
+});
+
+test('phone Transcript mode streams parked pages, shows compactions, stays fetch-once, and offers Refresh on new output', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ host, page }) => {
+    // The transcript data plane is parked pages, not the live terminal: serve them from the MuxReader seam.
+    await page.evaluate(() => {
+      window.__loadCalls = 0;
+      window.__refreshCalls = 0;
+      const basePages = () => ([
+        { schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'fetch-1', page: 1, pages: 2, truncated: false,
+          totalMessages: 4, messages: [
+            { role: 'user', kind: 'compaction_summary', ordinal: 5, ts: 2000,
+              text: 'This session is being continued from a previous conversation.' },
+            { role: 'system', kind: 'compaction_boundary', ordinal: 6, ts: 3000, text: 'Conversation compacted' },
+            { role: 'assistant', ordinal: 7, ts: 4000, text: 'after compaction' },
+          ] },
+        { schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'fetch-1', page: 2, pages: 2, truncated: false,
+          totalMessages: 4, messages: [
+            { role: 'user', ordinal: 1, ts: 1000, text: 'old question' },
+          ] },
+      ]);
+      const refreshedPages = () => {
+        const pages = basePages();
+        pages.unshift({ schemaVersion: 1, sessionId: 'chat-alpha-1', fetchId: 'fetch-2', page: 1, pages: 3,
+          truncated: false, totalMessages: 5, messages: [
+            { role: 'assistant', ordinal: 9, ts: 6000, text: 'newer after refresh' },
+          ] });
+        pages[1].fetchId = 'fetch-2'; pages[1].page = 2; pages[1].pages = 3;
+        pages[2].fetchId = 'fetch-2'; pages[2].page = 3; pages[2].pages = 3;
+        return pages;
+      };
+      MuxReader.loadPages = async (sid, onPage) => {
+        window.__loadCalls++;
+        const pages = basePages();
+        if (typeof onPage === 'function') pages.forEach((p, i) => onPage(p, i + 1));
+        return { pages, sessionId: sid, totalPages: 2, fetchId: 'fetch-1', truncated: false, totalMessages: 4 };
+      };
+      MuxReader.refresh = async (sid) => {
+        window.__refreshCalls++;
+        const pages = refreshedPages();
+        return { ok: true, verified: true, pages, sessionId: sid, totalPages: 3, fetchId: 'fetch-2',
+          truncated: false, totalMessages: 5 };
+      };
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(500);
+    const view = await page.evaluate(() => ({
+      mode: [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.getAttribute('aria-pressed') === 'true').textContent.trim(),
+      leaves: document.querySelectorAll('#threadnav .tchip.leaf').length,
+      bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+      compaction: !!document.querySelector('#threads .th-compaction'),
+      summary: !!document.querySelector('#threads details.th-compaction-summary'),
+      summaryOpen: document.querySelector('#threads details.th-compaction-summary')?.open,
+      placeholder: document.querySelector('#threadinput').placeholder,
+      loadCalls: window.__loadCalls,
+      refreshCalls: window.__refreshCalls,
+      refreshButton: !!document.querySelector('#threadnav .tchip.refresh'),
+    }));
+    assert.equal(view.mode, 'Transcript');
+    assert.equal(view.leaves, 0, 'leaf chips are hidden in Transcript mode');
+    assert.deepEqual(view.bodies.filter(x => /old question|after compaction/.test(x)).length, 2);
+    assert.equal(view.compaction, true, 'the compaction boundary renders as a divider');
+    assert.equal(view.summary, true, 'the compaction summary renders as a collapsible card');
+    assert.equal(view.summaryOpen, false);
+    assert.equal(view.placeholder, 'Message the live session…');
+    assert.equal(view.loadCalls, 1, 'auto-fetch happens once on entry');
+    assert.equal(view.refreshCalls, 0, 'parked pages are read without asking the PC again');
+    assert.equal(view.refreshButton, true);
+
+    // The composer remains live in Transcript mode: it still sends to the live session.
+    const mark = host.messages.length;
+    await page.evaluate(async () => {
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'hello from transcript';
+      ta.dispatchEvent(new Event('input'));
+      await sendThreadMessage();
+    });
+    await page.waitForTimeout(300);
+    assert.equal(inputSince(host, mark), 'hello from transcript\r', 'typing/sending still reaches the session in Transcript mode');
+
+    // Bouncing Live -> Transcript must not trigger another fetch.
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Live').click();
+    });
+    await page.waitForTimeout(200);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(400);
+    assert.equal(await page.evaluate(() => window.__loadCalls), 1, 'mode bounce reuses the loaded transcript');
+
+    // New live output must NOT auto-refetch; it raises the Refresh pill.
+    await sendBottom(host, page, A, ['⏺ something new happened on the live screen']);
+    await page.waitForTimeout(500);
+    const pill = await page.evaluate(() => {
+      const b = document.querySelector('#threads .th-updated');
+      return b ? b.textContent : '';
+    });
+    assert.equal(pill, 'Session updated — Refresh');
+    assert.equal(await page.evaluate(() => window.__refreshCalls), 0, 'no background polling/refresh on output');
+
+    await page.evaluate(() => document.querySelector('#threads .th-updated').click());
+    await page.waitForTimeout(500);
+    const after = await page.evaluate(() => ({
+      bodies: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+      pill: !!document.querySelector('#threads .th-updated'),
+      refreshCalls: window.__refreshCalls,
+    }));
+    assert.equal(after.refreshCalls, 1, 'explicit Refresh asks the PC through MuxReader.refresh');
+    assert.ok(after.bodies.some(x => /newer after refresh/.test(x)), 'refreshed pages replace the capture');
+    assert.equal(after.pill, false, 'pill clears after the refreshed capture is adopted');
+  });
+});
+
+test('Transcript mode windows long history and Load earlier keeps the reader at the same message', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ page }) => {
+    await page.evaluate(() => {
+      MuxReader.loadPages = async (sid, onPage) => {
+        const messages = [];
+        for (let i = 0; i < 250; i++) messages.push({ role: i % 2 ? 'assistant' : 'user', text: `message ${String(i).padStart(3, '0')} with some body text to make it tall enough to scroll comfortably`, ordinal: i, ts: 1000 + i });
+        const pages = [{ schemaVersion: 1, sessionId: sid, fetchId: 'fetch-long', page: 1, pages: 1, truncated: false, totalMessages: 250, messages }];
+        if (typeof onPage === 'function') onPage(pages[0], 1);
+        return { pages, sessionId: sid, totalPages: 1, fetchId: 'fetch-long', truncated: false, totalMessages: 250 };
+      };
+      MuxReader.refresh = async () => ({ ok: true, pages: [] });
+    });
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#threadnav .tchip.mode')].find(b => b.textContent.trim() === 'Transcript').click();
+    });
+    await page.waitForTimeout(500);
+    const first = await page.evaluate(() => ({
+      rendered: document.querySelectorAll('#threads .th-msg').length,
+      earlier: (document.querySelector('#threads .th-earlier') || {}).textContent || '',
+      firstId: document.querySelector('#threads .th-msg').dataset.id,
+    }));
+    assert.equal(first.rendered, 200, 'only the latest window is in the DOM');
+    assert.equal(first.earlier, 'Load earlier (50 more)');
+    assert.equal(first.firstId, 'o50');
+
+    const before = await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      host.scrollTop = 1200;
+      const top = host.getBoundingClientRect().top;
+      const nodes = [...host.querySelectorAll('.th-msg')];
+      const anchor = nodes.find(n => n.getBoundingClientRect().bottom > top + 1);
+      return { id: anchor.dataset.id, offset: anchor.getBoundingClientRect().top - top, scrollTop: host.scrollTop };
+    });
+    await page.evaluate(() => document.querySelector('#threads .th-earlier').click());
+    await page.waitForTimeout(400);
+    const after = await page.evaluate(anchorId => {
+      const host = document.querySelector('#threads');
+      const top = host.getBoundingClientRect().top;
+      const node = [...host.querySelectorAll('.th-msg')].find(n => n.dataset.id === anchorId);
+      return {
+        rendered: host.querySelectorAll('.th-msg').length,
+        firstId: host.querySelector('.th-msg').dataset.id,
+        offset: node ? node.getBoundingClientRect().top - top : null,
+        scrollTop: host.scrollTop,
+      };
+    }, before.id);
+    assert.equal(after.firstId, 'o0', 'older messages are prepended');
+    assert.equal(after.rendered, 250);
+    assert.ok(after.scrollTop > before.scrollTop, 'scrollTop moves down with the prepended history');
+    assert.ok(after.offset !== null && Math.abs(after.offset - before.offset) <= 2,
+      `anchor stayed at the same viewport offset: before=${before.offset} after=${after.offset}`);
+  });
+});

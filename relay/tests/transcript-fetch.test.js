@@ -350,6 +350,10 @@ test('a page for a session nobody requested is refused, and bad shapes are rejec
       [pageBody(sessionId, 1, 1, 'nope'), /messages must be an array/],
       [pageBody(sessionId, 1, 1, [{ text: 'no role' }]), /role/],
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ts: 'soon' }]), /ts must be numeric/],
+      [{ ...pageBody(sessionId, 1, 1, []), truncated: 'yes' }, /truncated must be a boolean/],
+      [{ ...pageBody(sessionId, 1, 1, []), totalMessages: -1 }, /totalMessages must be a non-negative integer/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', kind: 'Bad Kind' }]), /kind must be a short/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 'first' }]), /ordinal must be numeric/],
     ];
     for (const [body, pattern] of bad) {
       const res = await pushPage(h, sessionId, body);
@@ -357,6 +361,41 @@ test('a page for a session nobody requested is refused, and bad shapes are rejec
       assert.match(res.body.error, pattern);
     }
     assert.equal((await h.request('GET', `/api/transcripts/${sessionId}`)).status, 404);
+  });
+});
+
+test('transcript pages carry additive role/kind/ordinal/truncated metadata through the store', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-meta';
+    assert.equal((await enqueueFetch(h, sessionId)).status, 200);
+    const pushed = await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [
+        { role: 'user', text: 'before', ordinal: 0, kind: 'user' },
+        { role: 'system', text: 'Conversation compacted', ordinal: 7, kind: 'compaction_boundary' },
+        { role: 'user', text: 'summary of earlier work', ordinal: 8, kind: 'compaction_summary' },
+        { role: 'assistant', text: 'after', ordinal: 9 },
+      ]),
+      truncated: true,
+      totalMessages: 12,
+    });
+    assert.equal(pushed.status, 200, pushed.text);
+    const got = await h.json('GET', `/api/transcripts/${sessionId}`);
+    assert.equal(got.truncated, true);
+    assert.equal(got.totalMessages, 12);
+    assert.deepEqual(got.messages, [
+      { role: 'user', text: 'before', ordinal: 0, kind: 'user' },
+      { role: 'system', text: 'Conversation compacted', ordinal: 7, kind: 'compaction_boundary' },
+      { role: 'user', text: 'summary of earlier work', ordinal: 8, kind: 'compaction_summary' },
+      { role: 'assistant', text: 'after', ordinal: 9 },
+    ]);
+    // Legacy pages without the additive fields stay readable with safe defaults.
+    const legacyId = 's-legacy';
+    assert.equal((await enqueueFetch(h, legacyId)).status, 200);
+    assert.equal((await pushPage(h, legacyId, pageBody(legacyId, 1, 1, [{ role: 'assistant', text: 'old bridge' }]))).status, 200);
+    const legacy = await h.json('GET', `/api/transcripts/${legacyId}`);
+    assert.equal(legacy.truncated, false);
+    assert.equal(legacy.totalMessages, 0);
+    assert.deepEqual(legacy.messages, [{ role: 'assistant', text: 'old bridge' }]);
   });
 });
 

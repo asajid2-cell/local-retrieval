@@ -192,20 +192,29 @@
   }
   READER.readHealth = readHealth;
 
-  async function loadPages(sessionId) {
+  async function loadPages(sessionId, onPage) {
     const url = apiBase() + '/api/transcripts/' + encodeURIComponent(sessionId);
     const first = await theFetch()(url, { headers: JSON_HEADERS });
     if (first && first.status === 404) return { pages: [], expired: true };
     if (!first || !first.ok) throw new Error('transcript HTTP ' + (first && first.status));
     const head = await first.json();
     const pages = [head];
+    if (typeof onPage === 'function') { try { onPage(head, 1); } catch (error) { /* progressive render is best-effort */ } }
     const rest = (Array.isArray(head.availablePages) ? head.availablePages : []).filter(p => p !== head.page);
+    let arrived = 1;
     for (const page of rest) {
       const response = await theFetch()(url + '?page=' + encodeURIComponent(page), { headers: JSON_HEADERS });
       if (!response || !response.ok) throw new Error('transcript page ' + page + ' HTTP ' + (response && response.status));
-      pages.push(await response.json());
+      const loaded = await response.json();
+      pages.push(loaded);
+      arrived++;
+      if (typeof onPage === 'function') { try { onPage(loaded, arrived); } catch (error) { /* best-effort */ } }
     }
-    return { pages, sessionId: head.sessionId, totalPages: head.pages, expiresAt: head.expiresAt };
+    return {
+      pages, sessionId: head.sessionId, totalPages: head.pages, expiresAt: head.expiresAt,
+      fetchId: head.fetchId || '', truncated: !!head.truncated,
+      totalMessages: Number.isFinite(Number(head.totalMessages)) ? Number(head.totalMessages) : 0,
+    };
   }
   READER.loadPages = loadPages;
 

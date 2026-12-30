@@ -3412,6 +3412,8 @@ let _transcripts = [];
     bytes: Number(record.bytes) || 0,
     updatedAt: Number(record.updatedAt) || 0,
     expiresAt: Number(record.expiresAt) || 0,
+    truncated: record.truncated === true,
+    totalMessages: Number.isFinite(Number(record.totalMessages)) ? Math.max(0, Math.trunc(Number(record.totalMessages))) : 0,
     pageList: (Array.isArray(record.pageList) ? record.pageList : [])
       .filter(page => page && typeof page === 'object' && Number.isInteger(Number(page.page)))
       .map(page => ({
@@ -3426,6 +3428,11 @@ function normalizeTranscriptMessages(messages) {
     const kept = { role: String(message.role || ''), text: String(message.text || '') };
     if (message.ts !== undefined && message.ts !== null && Number.isFinite(Number(message.ts)))
       kept.ts = Number(message.ts);
+    // HAR-56: optional display hints. Older bridges omit them; transcripts stay readable either way.
+    if (typeof message.kind === 'string' && /^[a-z0-9_]{1,64}$/.test(message.kind))
+      kept.kind = message.kind;
+    if (message.ordinal !== undefined && message.ordinal !== null && Number.isFinite(Number(message.ordinal)))
+      kept.ordinal = Math.trunc(Number(message.ordinal));
     return kept;
   });
 }
@@ -3445,6 +3452,10 @@ function transcriptPageProblem(body, sessionId) {
   if (!Number.isInteger(pages) || pages < 1 || pages > TRANSCRIPT_MAX_PAGES)
     return 'pages must be an integer in 1..' + TRANSCRIPT_MAX_PAGES;
   if (!Number.isInteger(page) || page < 1 || page > pages) return 'page must be an integer in 1..pages';
+  if (body.truncated !== undefined && typeof body.truncated !== 'boolean') return 'truncated must be a boolean';
+  if (body.totalMessages !== undefined
+    && (!Number.isInteger(Number(body.totalMessages)) || Number(body.totalMessages) < 0))
+    return 'totalMessages must be a non-negative integer';
   if (!Array.isArray(body.messages)) return 'messages must be an array';
   for (const message of body.messages) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) return 'each message must be an object';
@@ -3452,6 +3463,11 @@ function transcriptPageProblem(body, sessionId) {
     if (typeof message.text !== 'string') return 'each message needs text';
     if (message.ts !== undefined && message.ts !== null && !Number.isFinite(Number(message.ts)))
       return 'message ts must be numeric';
+    if (message.kind !== undefined
+      && (typeof message.kind !== 'string' || !/^[a-z0-9_]{1,64}$/.test(message.kind)))
+      return 'message kind must be a short lowercase identifier';
+    if (message.ordinal !== undefined && message.ordinal !== null && !Number.isFinite(Number(message.ordinal)))
+      return 'message ordinal must be numeric';
   }
   return '';
 }
@@ -3511,6 +3527,8 @@ app.post('/api/transcripts/:sessionId', (req, res) => {
     fetchId: authorizing.id,
     pages: Number(body.pages),
     bytes,
+    truncated: body.truncated === true,
+    totalMessages: Number.isFinite(Number(body.totalMessages)) ? Math.max(0, Math.trunc(Number(body.totalMessages))) : 0,
     updatedAt: now,
     expiresAt: now + TRANSCRIPT_TTL_MS,
     pageList,
@@ -3550,9 +3568,12 @@ app.get('/api/transcripts/:sessionId', (req, res) => {   // owner-gated by the g
   res.json({
     schemaVersion: TRANSCRIPT_SCHEMA_VERSION,
     sessionId,
+    fetchId: record.fetchId,
     page: found.page,
     pages: record.pages,
     availablePages: available,
+    truncated: record.truncated === true,
+    totalMessages: Number(record.totalMessages) || 0,
     expiresAt: record.expiresAt,
     messages: found.messages,
   });

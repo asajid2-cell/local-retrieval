@@ -376,6 +376,71 @@ public sealed class TranscriptFetchTests
         finally { File.Delete(path); }
     }
 
+    // HAR-56: transcript mode needs the compaction boundary/summary as first-class wire kinds, stable
+    // line ordinals for ids, and honest completeness metadata when the page cap drops older history.
+    [TestMethod]
+    public void BuildPages_CarriesCompactionKindsOrdinalsAndCompletenessMetadata()
+    {
+        var msgs = new List<ArchiveMessage>
+        {
+            new() { Role = "user", Kind = "user", Text = "before", Timestamp = "2026-07-01T00:00:00Z", Ordinal = 1 },
+            new() { Role = "system", Kind = "compaction_boundary", Text = "Conversation compacted", Timestamp = "2026-07-01T00:00:01Z", Ordinal = 4 },
+            new() { Role = "user", Kind = "compaction_summary", Text = "earlier work", Timestamp = "2026-07-01T00:00:02Z", Ordinal = 5 },
+            new() { Role = "assistant", Kind = "assistant", Text = "after", Timestamp = "2026-07-01T00:00:03Z", Ordinal = 6 },
+        };
+
+        var root = Parse(TranscriptFetchProjection.BuildPages(Sid, FetchId, msgs, redact: false)[0].Json);
+        Assert.IsFalse(root.GetProperty("truncated").GetBoolean());
+        Assert.AreEqual(4, root.GetProperty("totalMessages").GetInt32());
+        var wire = root.GetProperty("messages").EnumerateArray().ToArray();
+        CollectionAssert.AreEqual(new[] { "user", "system", "user", "assistant" },
+            wire.Select(m => m.GetProperty("role").GetString()).ToArray());
+        CollectionAssert.AreEqual(new long[] { 1, 4, 5, 6 },
+            wire.Select(m => m.GetProperty("ordinal").GetInt64()).ToArray());
+        Assert.AreEqual("compaction_boundary", wire[1].GetProperty("kind").GetString());
+        Assert.AreEqual("compaction_summary", wire[2].GetProperty("kind").GetString());
+        Assert.IsFalse(wire[0].TryGetProperty("kind", out _), "plain user turns stay kind-less on the wire");
+        Assert.IsFalse(wire[3].TryGetProperty("kind", out _), "plain assistant turns stay kind-less on the wire");
+
+        var body = new string('z', 150 * 1024);
+        var many = Enumerable.Range(0, TranscriptFetchProjection.MaxPages + 2)
+            .Select(i => Msg("assistant", $"m{i:D3} {body}", $"2026-07-01T{i / 60:D2}:{i % 60:D2}:00Z"))
+            .ToList();
+        var clipped = TranscriptFetchProjection.BuildPages(Sid, FetchId, many, redact: false);
+        var clippedRoot = Parse(clipped[0].Json);
+        Assert.IsTrue(clippedRoot.GetProperty("truncated").GetBoolean(), "dropping oldest pages must be declared");
+        Assert.AreEqual(many.Count, clippedRoot.GetProperty("totalMessages").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task ClaudeJsonl_CompactionBoundaryAndSummaryCarryKindsAndOrdinals()
+    {
+        var path = WriteJsonl(
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"before\"}}",
+            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"timestamp\":\"2026-07-01T00:00:01Z\",\"content\":\"Conversation compacted\"}",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-01T00:00:02Z\",\"isCompactSummary\":true,\"message\":{\"role\":\"user\",\"content\":\"This session is being continued from a previous conversation.\"}}",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-07-01T00:00:03Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"after\"}]}}");
+        try
+        {
+            var archive = NewArchive();
+            var session = new ArchiveSession { Id = Sid, Tool = "claude", SourcePath = path };
+
+            var extracted = await archive.ExtractReaderMessagesAsync(session, "all");
+            CollectionAssert.AreEqual(new[] { "user", "system", "user", "assistant" },
+                extracted.Select(m => m.Role).ToArray());
+            CollectionAssert.AreEqual(new[] { "user", "compaction_boundary", "compaction_summary", "assistant" },
+                extracted.Select(m => m.Kind).ToArray());
+            CollectionAssert.AreEqual(new long[] { 0, 1, 2, 3 }, extracted.Select(m => m.Ordinal).ToArray());
+
+            var wire = Parse(TranscriptFetchProjection.BuildPages(Sid, FetchId, extracted, redact: false)[0].Json)
+                .GetProperty("messages").EnumerateArray().ToArray();
+            Assert.AreEqual("compaction_boundary", wire[1].GetProperty("kind").GetString());
+            Assert.AreEqual("compaction_summary", wire[2].GetProperty("kind").GetString());
+            Assert.AreEqual(2L, wire[2].GetProperty("ordinal").GetInt64());
+        }
+        finally { File.Delete(path); }
+    }
+
     [TestMethod]
     public async Task CodexRollout_WithTruncatedInFlightLastLine_ProjectsEverythingBeforeIt()
     {
