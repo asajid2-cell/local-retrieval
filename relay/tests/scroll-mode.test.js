@@ -1149,3 +1149,63 @@ test('real touchscreen taps drive the chips; a Text-node chip target cannot stea
     await teardown(ctx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------------
+// 18. Lost releases outside touchstart: a right finger that vanishes silently (no changedTouches entry)
+// must never turn a later left lift into a click; a lost 2->1 right finger must re-baseline the survivor
+// instead of computing a wheel jump from the old two-finger centroid.
+test('a silently lost right finger neither clicks on a left lift nor jumps a surviving right drag', async t => {
+  const ctx = await boot(t, {
+    session: SESSION,
+    sessions: [{ name: SESSION, alive: true, created: Date.now(), cols: 80, rows: 24, hasCommand: true, shellOnly: false, ready: true, owner: false }],
+  });
+  if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    host.sendOutput(SESSION, ALT + ARMED);
+    await page.waitForTimeout(300);
+    await enableScroll(page);
+
+    // A) Left thumb 11 + right finger 12 down. Right's touchend is LOST: the left lift's touchend carries
+    // only changedTouches=[11] with touches=[] (12 vanished silently). That must never click.
+    await fireTouch(page, 'touchstart', [{ x: LEFT_X, y: 300, id: 11 }, { x: 300, y: 300, id: 12 }]);
+    await page.waitForTimeout(30);
+    assert.deepEqual(await page.evaluate(() => padGest.ids.slice()), [12]);
+    const markA = host.messages.length;
+    await fireTouch(page, 'touchend', [], [{ x: LEFT_X, y: 300, id: 11 }]);
+    await page.waitForTimeout(70);
+    assert.deepEqual(inputFrames(host, markA), [], 'a silently lost right finger must not click when the left thumb lifts');
+    const stA = await page.evaluate(() => ({ active: padGest.active, ids: padGest.ids.slice(), two: padGest.two, noClick: padGest.noClick }));
+    assert.equal(stA.active, false, 'the lost right gesture is retired, not released');
+    assert.deepEqual(stA.ids, []);
+
+    // B) Two right fingers 21 (y=300) + 22 (y=500) down. 22's release is lost; the next touchmove carries
+    // only 21, now at y=500 (200px below its start). With the old two-finger centroid this would be a wheel
+    // jump; the survivor must instead re-baseline (dy=0 this event, clicks suppressed) and drag afterwards.
+    await fireTouch(page, 'touchstart', [{ x: 300, y: 300, id: 21 }, { x: 300, y: 500, id: 22 }]);
+    await page.waitForTimeout(30);
+    assert.equal(await page.evaluate(() => padGest.two), true);
+    const p0 = await crossPoint(page);
+    const markB = host.messages.length;
+    await fireTouch(page, 'touchmove', [{ x: 300, y: 500, id: 21 }], [{ x: 300, y: 500, id: 21 }]);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, markB), [], 'a silently lost 2->1 finger must not emit a wheel jump');
+    assert.deepEqual(await crossPoint(page), p0, 'the re-baseline move moves nothing');
+    const stB = await page.evaluate(() => ({ active: padGest.active, ids: padGest.ids.slice(), two: padGest.two, noClick: padGest.noClick, lastY: padGest.lastY }));
+    assert.equal(stB.active, true);
+    assert.deepEqual(stB.ids, [21]);
+    assert.equal(stB.two, false, 'the survivor is a single-pointer drag now');
+    assert.equal(stB.noClick, true);
+    assert.equal(stB.lastY, 500, 'the baseline is the survivor’s own position');
+    // The next move drags the crosshair (single pointer), still with zero wheel frames.
+    await fireTouch(page, 'touchmove', [{ x: 300, y: 520, id: 21 }], [{ x: 300, y: 520, id: 21 }]);
+    const p1 = await crossPoint(page);
+    assert.ok(p1.y > p0.y + 20, `the surviving finger drags the crosshair (${p0.y} -> ${p1.y})`);
+    assert.deepEqual(inputFrames(host, markB), [], 'no wheel frames from the single-pointer continuation');
+    await padEvent(page, 'touchend', []);
+    await page.waitForTimeout(60);
+    assert.deepEqual(inputFrames(host, markB), [], 'the surviving release after a silent loss must never click');
+  } finally {
+    await teardown(ctx);
+  }
+});

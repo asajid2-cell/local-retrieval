@@ -4555,7 +4555,7 @@ function scrollEmit(lines){
   // events without one fall back to the event target.
   const isChipTouch=(t,evt)=>{ const tg=(t && t.target != null) ? t.target : (evt && evt.target); return chipTarget(tg); };
   // Touches that STARTED in THIS event. Real events list them in changedTouches — that list is the
-  // authoritatitive new lifetime: a reused identifier gets its old half/chip mapping cleared before it is
+  // authoritative new lifetime: a reused identifier gets its old half/chip mapping cleared before it is
   // re-classified. Synthetic tests that carry only `touches` fall back to ids not currently admitted or
   // chip-owned. A finger that began outside the overlay is never admitted.
   const freshIds=(e,ts)=>{
@@ -4729,6 +4729,34 @@ function scrollEmit(lines){
     if(!left.length){ resetScrollGest(true); return; }
     if(!left.some(t=>t.identifier===g.leftId)) leftAnchor(left[0]);
   }
+  // A tracked pad finger that vanished from e.touches WITHOUT an explicit release (the OS dropped its event):
+  // forget it and re-baseline any surviving finger with clicks suppressed. Only a pointer listed in
+  // changedTouches can complete a tap, and an unexplained disappearance never counts as a release.
+  const reconcilePad=(list, dropIds)=>{
+    if(!padGest.active) return false;
+    const ids=padGest.ids;
+    const missing=dropIds || ids.filter(id=>!list.some(t=>t.identifier===id));
+    const gone=ids.filter(id=>missing.includes(id));
+    if(!gone.length) return false;
+    const keep=ids.filter(id=>!gone.includes(id));
+    const surv=list.filter(t=>keep.includes(t.identifier));
+    padGest.ids=keep;
+    if(!keep.length || !surv.length){
+      padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+      padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      return true;
+    }
+    padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0; padGest.dist=9999;
+    padGest.two=keep.length>=2; padGest.three=keep.length>=3;
+    padGest.lastX=avgX(surv); padGest.lastY=avgY(surv);
+    return true;
+  };
+  const pruneIdentity=live=>{
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+  };
 
   ui.addEventListener('touchstart', e=>{
     if(!padMode && !scrollMode) return;
@@ -4798,17 +4826,26 @@ function scrollEmit(lines){
   ui.addEventListener('touchmove', e=>{
     if(!padMode && !scrollMode) return;
     const ts=Array.from(e.touches||[]);
+    const live=new Set(ts.map(t=>t.identifier));
+    // Reconcile an unexplained vanished pointer BEFORE reading deltas: the survivor re-baselines (dy=0 this
+    // event) with clicks suppressed instead of computing from a stale centroid.
+    pruneIdentity(live);
     const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
-    if(!surf.length) return;
+    if(!surf.length){ reconcilePad([]); return; }
     if(!scrollMode && !padGest.active) return;
+    if(scrollMode && !padGest.active && !surf.some(isLeft)) return;
     e.preventDefault(); e.stopPropagation();
     if(scrollMode){
       const left=surf.filter(isLeft), right=surf.filter(isRight);
       if(left.length) leftMove(left);
-      if(right.length && padGest.active) padMove(right);
+      if(padGest.active){
+        reconcilePad(right);
+        if(right.length && padGest.active) padMove(right);
+      }
       return;
     }
-    padMove(surf);
+    reconcilePad(surf);
+    if(padGest.active) padMove(surf);
   }, {passive:false, capture:true});
 
   ui.addEventListener('touchend', e=>{
@@ -4820,23 +4857,33 @@ function scrollEmit(lines){
     for(const id of [...chipIds]) if(!live.has(id)){ chipIds.delete(id); chipEnded=true; }
     for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
     for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
     const chipHere=chipTarget(e.target);
     if(!(chipEnded || chipHere)){ e.preventDefault(); e.stopPropagation(); }
     // Surviving fingers counted here are ADMITTED surface touches only: an external finger held before the
     // overlay opened can never stand in for a press, a release or a click.
     const remain=remainAll.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    // A lift is EXPLICIT only when changedTouches names it. Synthetic events without changedTouches keep
+    // the legacy inference (a tracked id absent from e.touches counts as ended). A tracked id that
+    // disappeared WITHOUT being named is a lost release: reconcile it with clicks suppressed, never padEnd.
+    const chIds=new Set(Array.from(e.changedTouches||[]).map(t=>t.identifier));
+    const hasCh=chIds.size>0;
     if(scrollMode){
       const left=remain.filter(isLeft), right=remain.filter(isRight);
       leftEnd(left);
+      const prevIds=padGest.ids.slice();
+      const silent=hasCh ? prevIds.filter(id=>!live.has(id) && !chIds.has(id)) : [];
+      if(silent.length) reconcilePad(right, silent);
       // RIGHT membership transitions only when a right touch actually ended: a left thumb lifting (or a chip
       // finger lifting) never alters the right gesture, its click, or its multi-touch state.
-      const prevIds=padGest.ids;
-      const endedRight=prevIds.some(id=>!right.some(t=>t.identifier===id));
+      const endedRight=prevIds.some(id=> hasCh ? chIds.has(id) : !right.some(t=>t.identifier===id));
       if(endedRight) padEnd(right);
       return;
     }
-    const prevIds=padGest.ids;
-    const ended=prevIds.some(id=>!remain.some(t=>t.identifier===id));
+    const prevIds=padGest.ids.slice();
+    const silent=hasCh ? prevIds.filter(id=>!live.has(id) && !chIds.has(id)) : [];
+    if(silent.length) reconcilePad(remain, silent);
+    const ended=prevIds.some(id=> hasCh ? chIds.has(id) : !remain.some(t=>t.identifier===id));
     if(ended) padEnd(remain);
   }, {passive:false, capture:true});
   ui.addEventListener('touchcancel', e=>{
@@ -4856,7 +4903,8 @@ function scrollEmit(lines){
         padGest.lastX=avgX(list); padGest.lastY=avgY(list);
         padGest.two=list.length>=2; padGest.three=list.length>=3;
       } else {
-        padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false; padGest.ids=[];
+        padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+        padGest.ids=[]; padGest.dist=0; padGest.accY=0;
       }
     };
     if(scrollMode){
