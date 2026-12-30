@@ -93,9 +93,15 @@ internal sealed class MuxLink : IDisposable
     // flip, unwatch). Producers capture it at admission and re-check it at insertion, so a slow copy
     // that started against socket A cannot land its frame on socket B.
     private int _admissionEpoch;
-    // Origin generation for remote-input receipts, keyed by rid, so a delayed inputResult cannot be
-    // delivered to a replacement link that never sent that input.
-    private readonly ConcurrentDictionary<string, int> _inputGenerations = new();
+    // Origin of a remote input receipt. Wire rids can repeat across connections, so each admitted input
+    // gets a unique local token mapped to (wire rid, generation); completion resolves that token only and
+    // unknown tokens are dropped rather than answered on the current link.
+    private readonly ConcurrentDictionary<long, (string Rid, int Generation)> _receipts = new();
+    private long _nextReceiptToken;
+    // Geometry revision for hello/publication reconciliation: any size change (SetSize/SendSize, or an
+    // applied remote resize) bumps it under _gate, and Connect re-announces the latest size at publication
+    // if the revision moved while the hello was already sent.
+    private int _sizeRevision;
     private Task? _send, _recv;
 
     // Test seams (internal for MuxTee.Tests): the current socket, its generation, a hook that runs
@@ -158,18 +164,29 @@ internal sealed class MuxLink : IDisposable
     // whether that watch produced a fresh ring snapshot, so a relay waits on it only where it is set.
     internal object HelloPayload()
     {
-        return new
+        return BuildHelloForConnect(out _);
+    }
+
+    // Captures the size revision together with the hello snapshot, so Connect can tell whether the
+    // geometry moved while the hello was being sent and re-announce it at publication.
+    private object BuildHelloForConnect(out int revision)
+    {
+        lock (_gate)
         {
-            t = "owner",
-            s = _name,
-            ownerKey = _ownerKey,
-            cmd = "",
-            cols = _cols,
-            rows = _rows,
-            childPid = _childPid,
-            stream = true,
-            watchAck = true,
-        };
+            revision = _sizeRevision;
+            return new
+            {
+                t = "owner",
+                s = _name,
+                ownerKey = _ownerKey,
+                cmd = "",
+                cols = _cols,
+                rows = _rows,
+                childPid = _childPid,
+                stream = true,
+                watchAck = true,
+            };
+        }
     }
 
     // The child app set a new tab title (OSC 0/1/2). It rides the text queue so it can never reorder
@@ -180,13 +197,14 @@ internal sealed class MuxLink : IDisposable
         SendText("{\"t\":\"title\",\"title\":" + JsonSerializer.Serialize(title) + "}");
     }
 
-    private void OnRemoteInputWritten(string rid, bool ok)
+    private void OnRemoteInputWritten(string rid, long receiptToken, bool ok)
     {
-        var frame = "{\"t\":\"inputResult\",\"rid\":" + JsonSerializer.Serialize(rid) +
+        // Resolve ONLY the unique local token. An unknown token belongs to an input whose link is gone
+        // (or was never admitted) and is dropped rather than answered on whatever link is current now.
+        if (!_receipts.TryRemove(receiptToken, out var origin)) return;
+        var frame = "{\"t\":\"inputResult\",\"rid\":" + JsonSerializer.Serialize(origin.Rid) +
                     ",\"ok\":" + (ok ? "true" : "false") + "}";
-        // Answer only on the link generation whose input produced this receipt.
-        int generation = _inputGenerations.TryRemove(rid, out var origin) ? origin : -1;
-        SendText(frame, generation);
+        SendText(frame, origin.Generation);
     }
 
     public static string DefaultUri()
@@ -200,11 +218,17 @@ internal sealed class MuxLink : IDisposable
     public void SetSize(int cols, int rows)
     {
         if (cols <= 0 || rows <= 0) return;
-        if (cols == _cols && rows == _rows) return;
-        _cols = cols;
-        _rows = rows;
-        // Off-link the next hello carries it, and the queue is purged on connect anyway.
-        SendText("{\"t\":\"size\",\"cols\":" + cols + ",\"rows\":" + rows + "}");
+        bool queued;
+        lock (_gate)
+        {
+            if (cols == _cols && rows == _rows) return;
+            _cols = cols;
+            _rows = rows;
+            _sizeRevision++;
+            // Off-link the next hello carries it, and the queue is purged on connect anyway.
+            queued = TryEnqueueTextLocked(SizeFrame(cols, rows));
+        }
+        if (queued) try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
     // Grid ownership (GRID-OWNERSHIP-CONTRACT.md). The engine owns the pty, so the link asks it to apply
@@ -261,6 +285,12 @@ internal sealed class MuxLink : IDisposable
         bool queued;
         lock (_gate)
         {
+            if (result.Ok && result.Cols > 0 && result.Rows > 0)
+            {
+                _cols = result.Cols;
+                _rows = result.Rows;
+                _sizeRevision++;
+            }
             queued = IsCurrentLocked(ws, generation)
                 ? TryEnqueueTextLocked(ack, generation)
                 // The socket was replaced while the pty resize ran: the ack belongs to the dead link, but
@@ -288,9 +318,15 @@ internal sealed class MuxLink : IDisposable
     public void SendSize(int cols, int rows)
     {
         if (cols <= 0 || rows <= 0) return;
-        _cols = cols;
-        _rows = rows;
-        SendText(SizeFrame(cols, rows));
+        bool queued;
+        lock (_gate)
+        {
+            _cols = cols;
+            _rows = rows;
+            _sizeRevision++;
+            queued = TryEnqueueTextLocked(SizeFrame(cols, rows));
+        }
+        if (queued) try { _outWake.Release(); } catch (SemaphoreFullException) { }
     }
 
     // A local key or mouse event was seen. Text, so it cannot be dropped behind the binary ingest queue.
@@ -428,8 +464,11 @@ internal sealed class MuxLink : IDisposable
         _watched = false;
         _admissionEpoch++;
         if (current is not null) _generation++;
+        // Outstanding remote-input receipts belong to the link we just lost; retire them so a later
+        // completion drops instead of answering on a replacement (or matching a reused wire rid).
+        _receipts.Clear();
         // Frames queued for the link we just lost are stale screen: never replay a torn stream on the
-        // replacement socket's registration.
+        // replacement socket's hello/registration.
         while (_out.TryDequeue(out var stale)) Interlocked.Add(ref _outBytes, -stale.Length);
         while (_outText.TryDequeue(out _)) { }
         return current;
@@ -523,6 +562,7 @@ internal sealed class MuxLink : IDisposable
         // makes a live tab go deaf: the deadline fires mid-session and every receive throws.
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
         attempt.CancelAfter(ConnectTimeout);
+        int helloRevision;
         try
         {
             await ws.ConnectAsync(new Uri(_uri), attempt.Token);
@@ -537,8 +577,9 @@ internal sealed class MuxLink : IDisposable
             // A stream owner reports itself as a plain shell with no resolvable command identity (section
             // 6.3): muxtee relays a terminal that muxd may not relaunch, so it must not claim a writer
             // slot. cols/rows are read NOW, so a reconnect announces the tab's current size, not the
-            // construction-time one.
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(HelloPayload());
+            // construction-time one. The revision captured with the hello lets publication detect a
+            // resize that landed after the hello was sent but before the socket was published.
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(BuildHelloForConnect(out helloRevision));
             await ws.SendAsync(bytes, WebSocketMessageType.Text, true, attempt.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
@@ -562,7 +603,7 @@ internal sealed class MuxLink : IDisposable
         // Publication is atomic with shutdown and with the flag reset: either a live link is published
         // and visible in one step, or the link is closed and the socket is disposed instead.
         bool reject;
-        int publishedGeneration = 0;
+        bool queuedCorrection = false;
         lock (_gate)
         {
             reject = _closed || ct.IsCancellationRequested;
@@ -576,7 +617,11 @@ internal sealed class MuxLink : IDisposable
                 _watched = false;
                 _admissionEpoch++;
                 Volatile.Write(ref _ws, ws);
-                publishedGeneration = ++_generation;
+                _generation++;
+                // A resize that completed after the hello was built (while this socket was still
+                // unpublished) must not be lost: announce the current geometry on the fresh link.
+                if (_sizeRevision != helloRevision)
+                    queuedCorrection = TryEnqueueTextLocked(SizeFrame(_cols, _rows));
             }
         }
         if (reject)
@@ -584,6 +629,7 @@ internal sealed class MuxLink : IDisposable
             try { ws.Dispose(); } catch { }
             throw new OperationCanceledException(ct);
         }
+        if (queuedCorrection) try { _outWake.Release(); } catch (SemaphoreFullException) { }
 
         _connectFailures = 0;
         LogLine("mux link registered stream owner " + _name + " at " + _uri);
@@ -680,11 +726,17 @@ internal sealed class MuxLink : IDisposable
                                 : null;
                             // Check and enqueue in one critical section: stale-socket input must never
                             // reach the child as if it arrived on the new link.
+                            long receiptToken = 0;
                             lock (_gate)
                             {
                                 if (!IsCurrentLocked(ws, generation)) return;
-                                if (rid is not null) _inputGenerations[rid] = generation;
-                                _input.Enqueue(data, rid);
+                                if (rid is not null)
+                                {
+                                    receiptToken = ++_nextReceiptToken;
+                                    _receipts[receiptToken] = (rid, generation);
+                                }
+                                if (!_input.Enqueue(data, rid, receiptToken) && receiptToken != 0)
+                                    _receipts.TryRemove(receiptToken, out _);
                             }
                         }
                     }
