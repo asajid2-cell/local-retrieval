@@ -811,3 +811,60 @@ test('a pan that shrinks innerHeight (iOS 26.5 sim geometry) keeps kb-open on an
   assert.equal(await page.evaluate(() => window.scrollY), 0, 'the scrollY-only pan is reset');
   assert.equal(syPan.kbOpen, true, 'kb-open stays on through the scrollY-only pan');
 });
+
+// HAR-53 REOPEN (live gateway session): the first fix only sized the shell inside applyViewport, i.e.
+// only when visualViewport fired 'resize'. On a real session the keyboard can present with NO resize
+// event — Safari pans (offsetTop) and fires 'scroll' only — and the keyboard state is then learned from
+// the pan sample / the 320ms focus check / the re-anchor callbacks, which read the inset WITHOUT ever
+// shrinking #app. kb-open went on, the sheet collapsed to its composer at the bottom of the still-full
+// layout height (drawn behind the keyboard, invisible), and keys typed after tapping the prompt-bar
+// area went to the terminal. Every geometry sample must size the shell, and a pan-only sample must
+// read the keyboard without needing a 'resize'.
+test('a keyboard geometry learned only from a pan (no resize event) still sizes the shell and keeps the prompt bar in view', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  assert.equal((await kbState(page)).focused, true, 'the sheet opens on Type with the prompt bar focused');
+  const before = await kbState(page);
+  assert.equal(before.appH, '844px', 'the shell starts at the layout height');
+  // Safari presents the keyboard and pans: the visible height shrinks (695 -> 358) and offsetTop moves,
+  // but NO 'resize' event is dispatched — only the pan's 'scroll'. (innerHeight stays the layout height.)
+  await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 358, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 230, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: 1, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 695, configurable: true });
+    vv.dispatchEvent(new Event('scroll'));
+  });
+  await page.waitForTimeout(700);   // past the 320ms focus check, the re-anchor rAF and its 180ms retry
+  const st = await kbState(page);
+  assert.equal(st.focused, true, 'the prompt bar keeps focus');
+  assert.equal(st.kbOpen, true, 'the pan-only keyboard reads as kb-open');
+  assert.equal(st.appH, '358px', 'the shell must shrink to the visible height even without a resize event');
+  assert.equal(st.vv.ot, 0, 'the panned visual viewport is re-anchored');
+  assert.ok(st.rect.top >= 0 && st.rect.bottom <= 358 + 1,
+    `the prompt bar must sit inside the visible viewport [0, 358], got ${JSON.stringify(st.rect)}`);
+  await page.keyboard.type('go');
+  assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'go',
+    'typing reaches the focused prompt bar, not the terminal');
+});
+
+// A live relay reconnects on its own (or the socket opens after the tap that opened the sheet). The
+// onopen handler focuses the terminal so a desktop user can type - on a phone that stole focus from the
+// open Type sheet's prompt bar and sent the next keys to the session instead of the prompt.
+test('a socket (re)connect must not steal focus from the open Type sheet', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await openSheet(page);
+  assert.equal(await textFocused(page), true, 'the prompt bar holds focus before the reconnect');
+  await page.evaluate(s => connect(s), SESSION);
+  await page.waitForTimeout(700);
+  assert.equal(await textFocused(page), true, 'a reconnect must not move focus off the prompt bar');
+  assert.equal(await section(page), 'type', 'the sheet is still open on Type');
+  await page.keyboard.type('hi');
+  assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'hi',
+    'keys typed after a reconnect still reach the prompt');
+});

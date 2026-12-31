@@ -826,7 +826,7 @@
   // rows, and this file is what reads it; a page from one build with a segmenter from another silently
   // draws the old parse as if it were current - merged chips, taps on the wrong leaf, and no error
   // anywhere. The page refuses leaf chips unless this matches its own stamp, so the two can never drift.
-  var BUILD = '2026-12-30-har53-kb-inset-r2';
+  var BUILD = '2026-12-31-har53-live-geometry-r3';
 
   global.MuxThreads = {
     BUILD: BUILD,
