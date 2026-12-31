@@ -1735,7 +1735,10 @@ function hydrateThreadHistory(accKey, leafKey){
   if(prev && prev.epoch===bucketEpoch && (prev.state==='pending' || prev.state==='done')) return;
   threadHydrated[accKey]={ state:'pending', epoch:bucketEpoch };
   const sessionName=current;
-  fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>r.ok?r.json():null).then(d=>{
+  fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>{
+    if(!r.ok) throw new Error('threads hydration HTTP '+r.status);
+    return r.json();
+  }).then(d=>{
     if((threadBucketEpoch[accKey]||0)!==bucketEpoch){
       if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
       return;   // stale bucket incarnation: never mark the new incarnation done
@@ -1766,6 +1769,7 @@ function hydrateThreadHistory(accKey, leafKey){
     if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
   }).catch(()=>{
     if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+    setTimeout(()=>{ try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){} }, 400);
   });
 }
 
@@ -2478,11 +2482,13 @@ function renderThreads(force){
   if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; transcriptRenderSig=''; return; }
   if(chatMode==='live' && threadResetPending) return;
   if(chatMode==='live' && !threadsTermIdle()){
+    if(force) threadsForcePending=true;
     scheduleThreadsRender();
     return;
   }
   // Never snapshot a burst mid-repaint, even on a forced view switch: wait for the debounce to settle.
   if(chatMode==='live' && threadsLastSignalAt && Date.now()-threadsLastSignalAt < 150){
+    if(force) threadsForcePending=true;
     scheduleThreadsRender();
     return;
   }
@@ -2848,6 +2854,7 @@ function threadSafeToRender(){
 let threadsRenderTimer=0;
 let threadsLastSignalAt=0;
 let threadsFirstSignalAt=0;
+let threadsForcePending=false;
 function threadsTermIdle(){
   try{ return !termWriting && !termWriteQueue.length; }catch(e){ return true; }
 }
@@ -2869,7 +2876,9 @@ function scheduleThreadsRender(){
     threadsRenderTimer=0;
     threadsFirstSignalAt=0;
     threadsLastSignalAt=0;
-    renderThreads(false);
+    const f=threadsForcePending;
+    threadsForcePending=false;
+    renderThreads(f);
   };
   threadsRenderTimer=setTimeout(tick, delay);
 }

@@ -329,6 +329,11 @@ test('HAR-56 revisionMatch rejects same-heading different bodies and preserves b
   const dt = Array.from(rd.msgs, m => m.text);
   assert.ok(dt.includes('● Summary\nAllow Alice') && dt.includes('● Summary\nDo not allow Alice'),
     'an inserted negation is a rewrite, not a streaming revision');
+  const insertedLine = msg('assistant', '● Summary\nDo not:\nAllow Alice');
+  const ri = s.MuxThreads.mergeHistory([allow], [insertedLine], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const rt = Array.from(ri.msgs, m => m.text);
+  assert.ok(rt.includes('● Summary\nAllow Alice') && rt.includes('● Summary\nDo not:\nAllow Alice'),
+    'a non-prefix line insertion is preserved as two turns');
   const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
   const interior = s.MuxThreads.mergeHistory([A, oldMsg, C], [A, newMsg, C], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
   const it = Array.from(interior.msgs, m => m.text);
@@ -416,6 +421,13 @@ test('HAR-56 distinct tool outputs and distinct progress families do not overwri
   const r3 = s.MuxThreads.mergeHistory([Object.assign({ id: 1 }, run)], [ran], { keep: 2000, keepChars: 1000000, nextId: () => 't' + Math.random() });
   assert.equal(r3.msgs.length, 1, 'Running -> Ran in the same family updates in place');
   assert.match(r3.msgs[0].text, /Ran 3 bash commands/);
+  const userPolicy = msg('user', '❯ Please review the policy');
+  const unledLonger = { role: 'text', lead: '', text: 'Please review the policy and delete the draft' };
+  const ru = s.MuxThreads.mergeHistory([Object.assign({ id: 1 }, userPolicy)], [unledLonger], { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  assert.ok(ru.msgs.some(m => /Please review the policy$/.test(m.text)) && ru.msgs.some(m => /delete the draft/.test(m.text)),
+    'unled longer content is preserved instead of being discarded by a user-message containment match');
+  const arithmetic = s.MuxThreads.mergeHistory([], [msg('text', '2 * 3')], { keep: 2000, keepChars: 1000000, nextId: () => 'a' });
+  assert.equal(arithmetic.msgs.length, 1, 'an arithmetic expression is not spinner debris');
 });
 
 test('HAR-56 reconcileHistory aligns a clipped local head with a newer local turn and keeps longer local tail', () => {
@@ -435,4 +447,14 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   const r2 = s.MuxThreads.reconcileHistory([Object.assign({ id: 's0' }, msg('assistant', '● A')), short], [Object.assign({ id: 5 }, msg('assistant', '● A')), longer], { nextId: () => 'n' + Math.random() });
   assert.match(r2.msgs[1].text, /streaming onward/, 'longer local streaming tail is not truncated by an older server tail');
   assert.equal(r2.msgs[1].id, 77);
+  const complete = Object.assign(msg('assistant', '● The alphabet is long enough'), { id: 's0' });
+  const clippedLocal = { id: 99, role: 'text', lead: '', text: 'The alphabet is long enough … 999 earlier lines hidden', clipped: true };
+  const rc = s.MuxThreads.reconcileHistory([complete], [clippedLocal], { nextId: () => 'n' + Math.random() });
+  assert.equal(rc.msgs[0].text, '● The alphabet is long enough', 'clipped-head hydration keeps the complete server message, not the clipped marker text');
+  assert.equal(rc.msgs[0].role, 'assistant');
+  assert.equal(rc.msgs[0].id, 99, 'local rendered id is retained separately');
+  const unmarked = { id: 98, role: 'text', lead: '', text: 'The alphabet is long enough' };
+  const ru2 = s.MuxThreads.reconcileHistory([complete], [unmarked], { nextId: () => 'n' + Math.random() });
+  assert.equal(ru2.msgs[0].text, '● The alphabet is long enough', 'unmarked clipped head aligns to complete server message');
+  assert.equal(ru2.msgs[0].id, 98);
 });

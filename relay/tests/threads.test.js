@@ -539,8 +539,12 @@ test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and trans
     'ordinary markdown bullet without an immediate activity ellipsis stays body');
   assert.equal(T.classify('* Note… this is a substantive warning').kind, 'body',
     'markdown warning with ellipsis is not spinner chrome');
-  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Note… this is a substantive warning' }), false,
-    'substantive markdown warning is never transient spinner content');
+  assert.equal(T.classify('* Estimate… the total is $42').kind, 'body',
+    'markdown sentence containing the word total is not spinner chrome');
+  assert.equal(T.classify('* Wait... let me check').kind, 'body',
+    'markdown ellipsis bullet is preserved as content');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Estimate… the total is $42' }), false,
+    'substantive markdown sentence is never transient spinner content');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Working…\n\n42' }), false,
     'numeric-only continuation content immediately under a spinner is preserved');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '* Pontificating…     28      74 0' }), true,
@@ -615,6 +619,14 @@ test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a
   const colZeroScreen = T.inspectScreen(colZeroStats, 'normal');
   assert.ok(!colZeroScreen.messages.some(m => /context 369k\/450k|working/.test(m.text)),
     'trimmed/column-0 telemetry and fleet tail in the bottom widget band are chrome');
+  assert.equal(T.isGatewayFooterRow('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 42s total'), true);
+  assert.equal(T.isGatewayFooterRow('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 1h 05m total'), true);
+  const fullRows = [row('⏺ Answer:', false, 0)];
+  for (let i = 1; i < 29; i++) fullRows.push(row('', false, i));
+  fullRows.push(row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 42s total', false, 29));
+  const fullScreen = T.inspectScreen(fullRows, 'normal', 80);
+  assert.ok(!fullScreen.messages.some(m => /context 369k\/450k/.test(m.text)),
+    'full-screen footer with zero blank rows above is still chrome');
 });
 
 test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {

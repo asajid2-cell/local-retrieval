@@ -47,7 +47,7 @@
   // capitalized single activity word ending in an ellipsis AND an independent activity-chrome tail
   // (numeric counters/telemetry/thinking hint/end-of-line), so a markdown warning ("* Note… this is
   // substantive") is never reclassified as spinner chrome.
-  var SPINNER_DOT_RE = /^\s*[*\u00b7]\s+[A-Z][A-Za-z-]*(?:\u2026|\.\.\.)(?:\s*$|\s*[\d\s()·.*✶✢✽✳✻✺∗…]+$|\s*.*(?:\b\d+\s+in\s*·|thinking with|tok\/s|\b\d+(?:\.\d+)?[kKmM]?\s+tokens\b|\btotal\b|\(\d+s\b))/;
+  var SPINNER_DOT_RE = /^\s*[*\u00b7]\s+[A-Z][A-Za-z-]*(?:\u2026|\.\.\.)(?:\s*$|\s*[\d\s()·.*✶✢✽✳✻✺∗…]+$|\s*.*(?:\b\d+\s+in\s*·|thinking with|tok\/s|\b\d+(?:\.\d+)?[kKmM]?\s+tokens\b|\b\d+(?:\.\d+)?[smhkKmM]?\s+total\b|\b\d+h\s+\d+m\s+total\b|\(\d+s\b))/;
   function isSpinnerLine(text) {
     var t = String(text || '');
     return SPINNER.test(t) || SPINNER_DOT_RE.test(t);
@@ -155,7 +155,7 @@
   // zone so telemetry quoted inside a real message is never removed.
   // Anchored full telemetry tail shape (tok/s + total). The bottom chrome gate requires independent
   // multi-blank separation, so quoted telemetry inside a message paragraph is still preserved.
-  var GATEWAY_STATS_RE = /^\s*(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+left\s*·\s*\d+(?:\.\d+)?\s+tok\/s\s+\d+(?:\.\d+)?m\s+total/;
+  var GATEWAY_STATS_RE = /^\s*(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+left\s*·\s*\d+(?:\.\d+)?\s+tok\/s\s+(?:\d+(?:\.\d+)?(?:[smh]\s+total|m\s+total)|\d+h\s+\d+m\s+total)/;
   var GATEWAY_FLEET_RE = /^\s*·\s*(?:(?:working|idle|busy|waiting|done|error)\s+\d+\s+\S+|(?:working|idle|busy|waiting|done|error)\s*$)/;
   var GATEWAY_LEAFBAR_RE = /^\s*(?:·\s*)?(?:(?:[A-Za-z0-9_.-]+\s+)?\d+\s+\S+|\[?Leaf\s+\d+\s*:\s*\S+\]?|[A-Za-z0-9_.-]+)\s*·\s*…\s+\d/;
   function isGatewayFooterRow(text) {
@@ -740,7 +740,8 @@
       var topChrome = neIdx[chromeCount - 1];
       var pv = topChrome - 1;
       while (pv >= 0 && !String((msgRows[pv] && msgRows[pv].text) || '').trim()) pv--;
-      var sep = pv < 0 || (topChrome - pv) >= 3;
+      var fullHeight = msgRows.length >= 20 && topChrome >= msgRows.length - 3;
+      var sep = pv < 0 || (topChrome - pv) >= 3 || fullHeight;
       if (sep) for (var di = 0; di < chromeCount; di++) bottomDrop[neIdx[di]] = true;
     }
     if (Object.keys(bottomDrop).length) {
@@ -891,11 +892,12 @@
     // Unmarked top clipping: a zero-scrollback repaint can cut the top lines off an open thought/tool/
     // assistant reply, leaving an unled text fragment at row 0. If the fragment is contained in the
     // recorded message, align it to that message (safeUpdateMessage keeps the fuller recorded text).
-    if (opts && opts.isHead && lr === 'text' && !liveMsg.lead) {
+    if (opts && opts.isHead && lr === 'text' && !liveMsg.lead && rr !== 'user' && rr !== 'peer') {
       var bHead = textForMatch(liveMsg);
       if (bHead.length >= 16) {
         var aHead = textForMatch(recMsg);
-        if (aHead && (aHead.indexOf(bHead) >= 0 || (aHead.length >= 16 && bHead.indexOf(aHead) >= 0))) return true;
+        if (aHead && aHead.indexOf(bHead) >= 0) return true;
+        if (rr === 'thought' && aHead && aHead.length >= 16 && bHead.indexOf(aHead) >= 0) return true;
       }
     }
     if (rr !== lr) return false;
@@ -938,26 +940,8 @@
     var nl = t.indexOf('\n');
     return collapseWs(stripLeadGlyph(nl < 0 ? t : t.slice(0, nl)));
   }
-  // In-place streaming revision: same role and same opening line, with the rest of the frame matching
-  // exactly. Continuity is proven at LINE granularity: every existing non-empty body line must survive
-  // unchanged and in order, and at least one new line must be added. A same-heading rewrite that inserts
-  // a negation inside a line ("Allow Alice" -> "Do not allow Alice") does not qualify.
-  function revisionMatch(recMsg, liveMsg) {
-    if (!recMsg || !liveMsg) return false;
-    var rr = recMsg.role || 'text', lr = liveMsg.role || 'text';
-    if (rr !== lr) return false;
-    if (rr !== 'assistant' && rr !== 'tool') return false;
-    var fl = firstLineKey(recMsg);
-    if (!fl || fl !== firstLineKey(liveMsg)) return false;
-    var oldLines = String(recMsg.text || '').split('\n').slice(1).map(collapseWs).filter(Boolean);
-    var newLines = String(liveMsg.text || '').split('\n').slice(1).map(collapseWs).filter(Boolean);
-    if (!oldLines.length || newLines.length <= oldLines.length) return false;
-    var j = 0;
-    for (var i = 0; i < newLines.length && j < oldLines.length; i++) {
-      if (newLines[i] === oldLines[j]) j++;
-    }
-    return j === oldLines.length;
-  }
+  // Non-prefix rewrites are ambiguous (a same-opening body can be a different settled turn), so they
+  // are preserved as separate turns. Only monotonic prefix growth updates a turn in place.
   function isSpinnerDebris(m) {
     if (!m) return false;
     var role = m.role || 'text';
@@ -970,6 +954,8 @@
       var s = lines[i].trim();
       if (!s) continue;
       sawLine = true;
+      // Debris must START with a spinner glyph; an arithmetic expression like "2 * 3" is content.
+      if (i === 0 && !/^[·*✶✢✽✳✻✺∗∗…\u2722-\u273d]/.test(s)) return false;
       if (!/^[\s\d()·*✶✢✽✳✻✺∗∗…\u2722-\u273d]+$/.test(s)) return false;
       if (/[·*✶✢✽✳✻✺∗∗\u2722-\u273d]/.test(s)) sawGlyph = true;
     }
@@ -998,7 +984,7 @@
         var hdr = String(t).split('\n')[0] || '';
         return Object.assign({}, target, { text: hdr + '\n\n' + i, kind: incoming.kind || target.kind || 'text' });
       }
-      if (fullBody && (newBody.indexOf(fullBody) >= 0 || fullBody.indexOf(newBody) >= 0)) return target;
+      if (fullBody && fullBody.indexOf(newBody) >= 0) return target;   // clipped subset: keep full recorded text
     }
     if (t === i && (target.kind || 'text') === (incoming.kind || target.kind || 'text')) return target;
     return Object.assign({}, target, {
@@ -1059,7 +1045,7 @@
         var growIdx = -1, okG = true;
         for (var ig = 0; ig < kg; ig++) {
           if (slotMatches(base[R - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === kg - 1 })) continue;
-          if (growIdx < 0 && (growthMatch(base[R - kg + ig], live[ig]) || (kg >= 2 && revisionMatch(base[R - kg + ig], live[ig])))) {
+          if (growIdx < 0 && growthMatch(base[R - kg + ig], live[ig])) {
             growIdx = ig; continue;
           }
           okG = false; break;
@@ -1138,17 +1124,27 @@
       var full = collapseWs(stripLeadGlyph(textForMatch(fullMsg)));
       return !!full && full.indexOf(frag) >= 0;
     }
+    function unmarkedFragmentContainedIn(fragMsg, fullMsg) {
+      if (!fragMsg || (fragMsg.role || 'text') !== 'text' || fragMsg.lead) return false;
+      var frag = textForMatch(fragMsg);
+      if (!frag || frag.length < 16) return false;
+      var full = collapseWs(stripLeadGlyph(textForMatch(fullMsg)));
+      return !!full && full.indexOf(frag) >= 0;
+    }
     function compatiblePair(a, b) {
       if (strictPair(a, b)) return true;
       var ra = a.role || 'text', rb = b.role || 'text';
       if (ra === 'user' || ra === 'peer' || rb === 'user' || rb === 'peer') return false;
       if (fragmentContainedIn(a, b) || fragmentContainedIn(b, a)) return true;
+      if (unmarkedFragmentContainedIn(a, b) || unmarkedFragmentContainedIn(b, a)) return true;
       if (ra !== rb) return false;
+      if (['assistant', 'thought', 'tool', 'status'].indexOf(ra) < 0) return false;
       var ta = textForMatch(a), tb = textForMatch(b);
       if (ta && tb) {
-        if (tb.indexOf(ta) === 0 || ta.indexOf(tb) === 0) return true;
+        var shorter = ta.length <= tb.length ? ta : tb, longer = ta.length <= tb.length ? tb : ta;
+        if (shorter.length >= 4 && longer.indexOf(shorter) === 0) return true;
       }
-      if (revisionMatch(a, b) || revisionMatch(b, a)) return true;
+      if (growthMatch(a, b) || growthMatch(b, a)) return true;
       return slotMatches(a, b, { isTail: true });
     }
     // Cross-source matching is strict except for the last (still-open) message of the overlap, where a
@@ -1164,7 +1160,11 @@
     }
     function mergePair(srv, loc) {
       var st = String(srv.text || ''), lt = String(loc.text || '');
-      var pick = lt.length >= st.length ? loc : srv;
+      var sClip = isClippedFragment(srv), lClip = isClippedFragment(loc);
+      var pick;
+      if (lClip && !sClip) pick = srv;
+      else if (sClip && !lClip) pick = loc;
+      else pick = lt.length >= st.length ? loc : srv;
       return Object.assign({}, pick, {
         id: loc.id != null ? loc.id : srv.id,
         role: pick.role || srv.role || loc.role || 'text',
@@ -1175,8 +1175,10 @@
     // Clipped-head alignment: the first local message may be the visible tail of server[0]; align the
     // rest by index, keep local IDs, and append any newer local continuation after server.
     function clippedHeadAlign(srv, loc) {
-      if (!loc.length || !srv.length || !isClippedFragment(loc[0])) return null;
-      if (!fragmentContainedIn(loc[0], srv[0])) return null;
+      if (!loc.length || !srv.length) return null;
+      var l0 = loc[0];
+      var fragOk = isClippedFragment(l0) ? fragmentContainedIn(l0, srv[0]) : unmarkedFragmentContainedIn(l0, srv[0]);
+      if (!fragOk) return null;
       var upto = Math.min(srv.length, loc.length);
       for (var i = 1; i < upto; i++) if (!strictPair(srv[i], loc[i])) return null;
       var out = srv.slice();

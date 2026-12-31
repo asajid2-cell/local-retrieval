@@ -22,9 +22,9 @@ function screen(replyExtra = '') {
     '⏺ Paired and drove the set.',
     '',
     '  What the set did:',
-    ...(replyExtra ? ['  ' + replyExtra] : []),
     '',
     '  Two fixes, gated and deployed:',
+    ...(replyExtra ? ['  ' + replyExtra] : []),
     '',
     '✻ Cooked for 46m 39s',
     '❯ ',
@@ -145,7 +145,7 @@ test('the phone shows stored history its own buffer no longer has', async t => {
     const el = document.getElementById('threads');
     if (!el) return null;
     const hit = Array.from(el.querySelectorAll('.th-msg')).find(n => n.textContent.includes('happened while nobody watched'));
-    return hit ? hit.textContent.trim().slice(0, 80) : null;
+    return hit ? hit.textContent.trim().slice(0, 240) : null;
   }), 'stored turn rendered in Threads');
   assert.match(label, /happened while nobody wat/);
 });

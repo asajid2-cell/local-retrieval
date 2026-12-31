@@ -140,6 +140,11 @@ function createThreadStore(stateDir) {
       sessions.set(name, entry);
       return entry;
     }
+    if (entry.legacyError) {
+      entry.loaded = false;   // allow a later load to retry a transient archive failure
+      sessions.set(name, entry);
+      return entry;
+    }
     entry.loaded = true;
     sessions.set(name, entry);
     if (migrated) {
