@@ -1747,7 +1747,7 @@ function hydrateThreadHistory(accKey, leafKey){
     const rs=threadHydrationRetry[accKey];
     const attempt=(rs && rs.epoch===bucketEpoch) ? rs.attempt : 0;
     if(rs && rs.epoch===bucketEpoch && rs.timer) clearTimeout(rs.timer);
-    const delay=Math.min(30000, 400*Math.pow(2, attempt));
+    const delay=Math.min(30000, 400*Math.pow(2, Math.min(attempt, 10)));
     const nextRetryAt=Date.now()+delay;
     const timer=setTimeout(()=>{
       const cur=threadHydrationRetry[accKey];
