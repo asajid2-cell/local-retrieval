@@ -6895,7 +6895,7 @@ function connect(name, isRetry){
       // A (re)connect must not steal the soft keyboard from an open sheet: the Type prompt bar owns focus
       // while the sheet is open, and moving it to the terminal here is what sent typed keys into the
       // session instead of the prompt on a live relay (the socket opens asynchronously, after the tap).
-      if(sheetSection===null) term.focus();
+      if(sheetSection===null && !sheetEditable()) term.focus();
       // Fresh socket => fresh signing channel. The queue opens+verifies its own channel.accept and attach
       // replay before it flushes anything; the old channel id and its sequence are burned, never reused.
       if(inputQueue) inputQueue.reconnect(name).catch(err => flash('Buffered input not flushed: '+(err&&err.message||err)));

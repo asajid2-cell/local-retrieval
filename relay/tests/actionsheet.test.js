@@ -862,6 +862,41 @@ test('a keyboard geometry learned only from a pan (no resize event) still sizes 
   const afterChurn = (await viewFrames(page)).length;
   assert.ok(afterChurn - settled <= 1,
     `pan-only scroll churn must not re-measure the grid: ${afterChurn - settled} viewport frames after 20 scroll events`);
+  // A pinch-zoomed pan-only sample must not read as a keyboard, must keep the layout height, and must
+  // never be re-anchored (the zoom is the user's).
+  const beforePinch = (await kbState(page)).scrolls.length;
+  await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 422, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 150, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: 2, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+    vv.dispatchEvent(new Event('scroll'));
+  });
+  await page.waitForTimeout(300);
+  const pinch = await kbState(page);
+  assert.equal(pinch.kbOpen, false, 'a pinched pan-only sample is not a keyboard');
+  assert.equal(pinch.appH, '844px', 'a pinched pan-only sample keeps the layout height');
+  assert.equal(pinch.scrolls.length, beforePinch, 'a zoomed pan is never re-anchored');
+  // A resize after a scroll sample still reaches the normal resize path (no memo collision).
+  await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 504, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: 1, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForTimeout(500);
+  const resized = await kbState(page);
+  assert.equal(resized.kbOpen, true, 'a resize after a scroll sample still reads the keyboard');
+  assert.equal(resized.appH, '504px', 'a resize after a scroll sample still sizes the shell');
+  // Dismissal restores the layout height.
+  await setViewport(page, { innerHeight: 844, height: 844, offsetTop: 0 });
+  await page.waitForTimeout(400);
+  const dismissed = await kbState(page);
+  assert.equal(dismissed.kbOpen, false, 'dismissal drops kb-open');
+  assert.equal(dismissed.appH, '844px', 'dismissal restores the layout height');
 });
 
 // A live relay reconnects on its own (or the socket opens after the tap that opened the sheet). The
