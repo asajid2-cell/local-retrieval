@@ -531,6 +531,20 @@ test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and trans
   assert.equal(T.isTransientSpinner(active[0]), true, 'and is dropped from accumulated history');
   assert.match(screen.chrome.spinner || '', /Nebulizing/);
   assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Nebulizing… (49s · ↓ 2.2k tokens · thinking with high effort)' }), true);
+  assert.equal(T.classify('* Pontificating…     28      74 0').kind, 'status',
+    'ASCII-star animated TUI spinner is a status row, not a markdown bullet');
+  assert.equal(T.classify('· Pontificating…     28      74 0').kind, 'status',
+    'middle-dot animated TUI spinner is a status row');
+  assert.equal(T.classify('* Note: plain markdown bullet').kind, 'body',
+    'ordinary markdown bullet without an immediate activity ellipsis stays body');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Pontificating…     28      74 0' }), true,
+    'animated TUI spinner with redraw counter remnants is transient');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✶ Pontificating…    41    6 1\n\n\n\n\n\n0' }), true,
+    'animated TUI spinner with ornament-only continuation fragments is transient');
+  assert.equal(T.isGatewayFooterRow('    headarch    7 archive-server · … 13 babyboy · working    9'), true,
+    'live leaf/fleet footer row with a leading matriarch name is chrome');
+  assert.equal(T.isGatewayFooterRow('    7 archive-server · … 13 babyboy · working 16 choralus-neon · … 22 webboy · asleep 10'), true,
+    'live leaf/fleet footer row with numbered leaves is chrome');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '✻ Brewed for 2m 37s' }), false);
   assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Nebulizing… (49s)\n\n→ Peer reply from Leaf 19: real content' }), false,
     'a spinner carrying absorbed real body text is not transient');
@@ -562,11 +576,19 @@ test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a
   const exactQuoted = [
     row('⏺ Answer:', false, 0),
     row('', false, 1),
-    row('  gh    3    1.3k in · 453 out · context 242.9k/450k (54%) · 207.1k left · 122.7 tok/s 38.3m total', false, 2),
+    row(footer, false, 2),
   ];
   const quotedScreen = T.inspectScreen(exactQuoted, 'normal');
   assert.ok(quotedScreen.messages.some(m => /context 242\.9k\/450k/.test(m.text)),
-    'exact-shaped quoted telemetry separated by a blank paragraph in a real message is preserved');
+    'exact-shaped quoted telemetry separated by one blank paragraph in a real message is preserved');
+  const realWidget = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1), row('', false, 2), row('', false, 3),
+    row(footer, false, 4),
+  ];
+  const widgetScreen = T.inspectScreen(realWidget, 'normal');
+  assert.ok(!widgetScreen.messages.some(m => /context 242\.9k\/450k/.test(m.text)),
+    'the real footer in the multi-blank bottom widget band is chrome');
 });
 
 test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {

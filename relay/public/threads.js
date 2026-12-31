@@ -42,6 +42,14 @@
   // is its SHAPE: a spinner glyph + text ending with an ellipsis or an interrupt hint.
   var SPINNER_GLYPH_RE = /^[\s]*[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+\S/;
   var SPINNER = /^\s*(?:[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+.*(?:\u2026|\.\.\.|\((?:esc|ctrl\+c)\s+to\s+interrupt\b)|.*\((?:esc|ctrl\+c)\s+to\s+interrupt\b)/i;
+  // Some live TUI frames animate the activity word behind an ASCII star or middle dot, e.g.
+  // "* Pontificating…     28  74 0". Require the capitalized single activity word ending in an ellipsis
+  // so an ordinary markdown bullet ("* Note…") is not reclassified as chrome.
+  var SPINNER_DOT_RE = /^\s*[*\u00b7]\s+[A-Z][A-Za-z-]*(?:\u2026|\.\.\.)/;
+  function isSpinnerLine(text) {
+    var t = String(text || '');
+    return SPINNER.test(t) || SPINNER_DOT_RE.test(t);
+  }
   // Explicit thought-trace headers emitted by agent TUIs.
   var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:))/i;
   // Tool invocation headers (e.g. "⏺ Bash(ping -n 3 host)", "● Update(main.cpp)").
@@ -64,7 +72,7 @@
     if (RELAY_BANNER.test(raw)) return { kind: 'rule', indent: indent, lead: ch };
     if (RULE.indexOf(ch) >= 0) return { kind: 'rule', indent: indent, lead: ch };
     // A SPINNER row starts a status message no matter its glyph, so it can never extend the turn above it.
-    if (SPINNER.test(raw)) return { kind: 'status', indent: indent, lead: ch };
+    if (isSpinnerLine(raw)) return { kind: 'status', indent: indent, lead: ch };
     if (THOUGHT_HEADER.test(raw) && indent <= 2) return { kind: 'thought', indent: indent, lead: ch };
     if (indent === 0 && TOOLCALL_RE.test(raw)) return { kind: 'toolcall', indent: indent, lead: ch };
     for (var k in LEAD) {
@@ -147,7 +155,7 @@
   // A sentence that merely quotes a context percentage is not chrome.
   var GATEWAY_STATS_RE = /^\s{8,}(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+left\s*·\s*\d+(?:\.\d+)?\s+tok\/s\s+\d+(?:\.\d+)?m\s+total/;
   var GATEWAY_FLEET_RE = /^\s*·\s*(?:working|idle|busy|waiting|done|error)\s+\d+\s+\S+/;
-  var GATEWAY_LEAFBAR_RE = /^\s*(?:·\s*)?(?:\d+\s+\S+\s*)?·\s*…\s+\d+\s+\S+/;
+  var GATEWAY_LEAFBAR_RE = /^\s*(?:·\s*)?(?:(?:[A-Za-z0-9_.-]+\s+)?\d+\s+\S+|\[?Leaf\s+\d+\s*:\s*\S+\]?|[A-Za-z0-9_.-]+)\s*·\s*…\s+\d/;
   function isGatewayFooterRow(text) {
     var t = String(text || '');
     return GATEWAY_STATS_RE.test(t) || GATEWAY_FLEET_RE.test(t) || GATEWAY_LEAFBAR_RE.test(t);
@@ -345,13 +353,16 @@
     if (!m || m.role !== 'status') return false;
     var lines = String(m.text || '').split('\n');
     var head = lines[0] || '';
-    if (!SPINNER.test(head) && !/\((?:esc|ctrl\+c)\s+to\s+interrupt/i.test(head)) return false;
-    // A spinner frame may carry no substantive body. If a non-footer line was absorbed under it (for
-    // example a peer message), it is real content and must never be dropped as a transient tick.
+    if (!isSpinnerLine(head) && !/\((?:esc|ctrl\+c)\s+to\s+interrupt/i.test(head)) return false;
+    // A spinner frame may carry no substantive body. Ornament-only fragments (counters/blank padding
+    // emitted while a TUI redraws its activity line) are not content; a genuine line under the spinner
+    // (for example a peer message) still vetoes dropping it.
     for (var i = 1; i < lines.length; i++) {
       var line = lines[i];
       if (!line.trim()) continue;
-      if (!isGatewayFooterRow(line)) return false;
+      if (isGatewayFooterRow(line)) continue;
+      if (/^[\s\d()·*✶✢✽✳✻✺∗∗…]+$/.test(line)) continue;
+      return false;
     }
     return true;
   }
@@ -631,7 +642,7 @@
         chrome.footerTasks = trimmed;
         continue;
       }
-      if (SPINNER.test(raw)) {
+      if (isSpinnerLine(raw)) {
         chrome.spinner = trimmed;
         continue;
       }
@@ -712,7 +723,9 @@
       if (!isGatewayFooterRow(btxt) && !parseLeafBar(btxt, rowNum(msgRows[bb], bb), cols)) continue;
       var pv = bb - 1;
       while (pv >= 0 && !String((msgRows[pv] && msgRows[pv].text) || '').trim()) pv--;
-      var sep = pv < 0 || (bb - pv) > 1;
+      // Independent chrome-boundary evidence: the bottom widget band is separated from content by a
+      // multi-row blank gap (at least two blank rows), not merely one blank paragraph in a message.
+      var sep = pv < 0 || (bb - pv) >= 3;
       var prevChrome = false;
       if (pv >= 0) {
         var ptxt = String((msgRows[pv] && msgRows[pv].text) || '');

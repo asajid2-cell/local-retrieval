@@ -2458,6 +2458,15 @@ function renderThreads(force){
   if(!chatSurfaceActive()) return;
   if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; transcriptRenderSig=''; return; }
   if(chatMode==='live' && threadResetPending) return;
+  if(chatMode==='live' && !threadsTermIdle()){
+    scheduleThreadsRender();
+    return;
+  }
+  // Never snapshot a burst mid-repaint, even on a forced view switch: wait for the debounce to settle.
+  if(chatMode==='live' && threadsLastSignalAt && Date.now()-threadsLastSignalAt < 150){
+    scheduleThreadsRender();
+    return;
+  }
   if(chatMode==='transcript'){
     renderThreadNav(current, null);
     renderTuiControls({});
@@ -2818,10 +2827,26 @@ function threadSafeToRender(){
 // forced renderThreads(true) drew it correctly.) Output arrival is the real signal, so it schedules the
 // rebuild directly; the render hook stays as a second source for cursor/repaint-driven changes.
 let threadsRenderTimer=0;
+let threadsLastSignalAt=0;
+function threadsTermIdle(){
+  try{ return !termWriting && !termWriteQueue.length; }catch(e){ return true; }
+}
 function scheduleThreadsRender(){
   if(!threadSafeToRender()) return;
-  if(threadsRenderTimer) return;                 // a burst of output is one rebuild, not one per frame
-  threadsRenderTimer=setTimeout(()=>{ threadsRenderTimer=0; renderThreads(false); }, 120);
+  // Debounce, not throttle: a TUI repaint arrives as a burst of chunks, and sampling 120ms after the
+  // FIRST chunk catches a half-drawn frame (partial spinner/leafbar fragments). Reset the timer on each
+  // signal so the observed frame is the settled screen after the burst goes quiet.
+  threadsLastSignalAt=Date.now();
+  if(threadsRenderTimer) clearTimeout(threadsRenderTimer);
+  const tick=()=>{
+    if(chatSurfaceActive() && !threadsTermIdle()){
+      threadsRenderTimer=setTimeout(tick, 80);   // xterm still parsing the burst; wait for queue drain
+      return;
+    }
+    threadsRenderTimer=0;
+    renderThreads(false);
+  };
+  threadsRenderTimer=setTimeout(tick, 180);
 }
 // The composer is not a second input channel: it hands text to the SAME path the terminal uses (term.paste
 // -> onData -> send), so the lease checks, mouse-report stripping and signing all still apply. Sending is
@@ -6695,9 +6720,10 @@ function explainScrollAffordance(){
 try{ term.buffer.onBufferChange(()=>applyScrollAffordance()); }catch(e){}
 try{ term.onRender(()=>applyScrollAffordance()); }catch(e){}
 // The thread view is a REPAINT of the same buffer, so it follows the terminal's own render cadence rather
-// than polling. It is a no-op unless the phone is actually on that view, and renderThreads() collapses a
-// rebuild by signature, so a burst of writes costs one DOM pass, not one per frame.
-try{ term.onRender(()=>{ if(threadSafeToRender()) renderThreads(false); }); }catch(e){}
+// than polling. A TUI repaints cell-by-cell across several terminal parse chunks; snapshotting on every
+// render catches half-drawn frames ("Pontificat  g…" spinner fragments) and records them as turns. Use the
+// same debounce as output arrival so the observed frame is the settled screen.
+try{ term.onRender(()=>{ if(threadSafeToRender()) scheduleThreadsRender(); }); }catch(e){}
 term.onScroll(()=>{
   if(!viewportRestoreApplying && (!terminalWriteActive || !atBottom())) noteUserScroll();
   if(atBottom()){ newLines=0; showJump(); }

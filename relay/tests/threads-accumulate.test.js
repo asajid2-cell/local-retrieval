@@ -344,3 +344,27 @@ test('HAR-56 reconcileHistory keeps the fuller body and local id for streaming o
   const incompatible = s.MuxThreads.reconcileHistory([A, msg('assistant', '● Old reply')], [A, msg('assistant', '● Different reply')], { nextId: () => 'n' + Math.random() });
   assert.ok(incompatible.orphans.length > 0, 'incompatible local history is preserved as orphans rather than lost');
 });
+
+test('HAR-56 animated ASCII-star TUI spinners and leaf/fleet footer rows do not flood live history', () => {
+  const s = harness();
+  const head = [msg('assistant', '● Earlier answer'), msg('peer', '→ Peer reply from Leaf 21: real content')];
+  let cur = head.slice();
+  for (let tick = 0; tick < 20; tick++) {
+    const spin = { role: 'status', text: '* Pontificating…     ' + (28 + tick) + '      ' + (74 + tick) + ' ' + tick };
+    const rows = [
+      { i: 0, text: '⏺ Earlier answer', wrapped: false },
+      { i: 1, text: '→ Peer reply from Leaf 21: real content', wrapped: false },
+      { i: 2, text: '', wrapped: false }, { i: 3, text: '', wrapped: false }, { i: 4, text: '', wrapped: false },
+      { i: 5, text: spin.text, wrapped: false },
+      { i: 6, text: '', wrapped: false }, { i: 7, text: '', wrapped: false }, { i: 8, text: '', wrapped: false },
+      { i: 9, text: '    headarch    7 archive-server · … 13 babyboy · working    ' + (9 + tick), wrapped: false },
+    ];
+    const sc = s.MuxThreads.inspectScreen(rows, 'normal', 209);
+    assert.ok(!sc.messages.some(m => /archive-server|babyboy/.test(m.text)),
+      `tick ${tick}: live leaf/fleet footer row is chrome, not a message`);
+    const live = sc.messages;
+    const r = s.MuxThreads.mergeHistory(cur, live, { keep: 2000, keepChars: 1000000, nextId: () => 'z' + tick + Math.random() });
+    cur = Array.from(r.msgs);
+    assert.equal(cur.length, head.length, `tick ${tick} stays one tight turn list`);
+  }
+});
