@@ -428,6 +428,8 @@ test('HAR-56 distinct tool outputs and distinct progress families do not overwri
     'unled longer content is preserved instead of being discarded by a user-message containment match');
   const arithmetic = s.MuxThreads.mergeHistory([], [msg('text', '2 * 3')], { keep: 2000, keepChars: 1000000, nextId: () => 'a' });
   assert.equal(arithmetic.msgs.length, 1, 'an arithmetic expression is not spinner debris');
+  const mdList = s.MuxThreads.mergeHistory([], [msg('text', '* 1\n* 2\n* 3'), msg('assistant', '● * Note… the total cost is $500')], { keep: 2000, keepChars: 1000000, nextId: () => 'm' });
+  assert.equal(mdList.msgs.length, 2, 'markdown numeric list and markdown total sentence survive intact');
 });
 
 test('HAR-56 reconcileHistory aligns a clipped local head with a newer local turn and keeps longer local tail', () => {
@@ -457,4 +459,22 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   const ru2 = s.MuxThreads.reconcileHistory([complete], [unmarked], { nextId: () => 'n' + Math.random() });
   assert.equal(ru2.msgs[0].text, '● The alphabet is long enough', 'unmarked clipped head aligns to complete server message');
   assert.equal(ru2.msgs[0].id, 98);
+  // Mid-session phone opening: server S0..S49, local visible tail [clipped S42, S43..S49, S50].
+  const server50 = [];
+  for (let i = 0; i < 50; i++) server50.push(Object.assign(msg(i % 3 === 0 ? 'thought' : 'assistant', '● S' + i + ' body text long enough for matching'), { id: 's' + i }));
+  server50[42] = Object.assign(msg('assistant', '● S42 complete authoritative message body'), { id: 's42' });
+  const localTail = [{ id: 942, role: 'text', lead: '', text: 'authoritative message body … 4 earlier lines hidden', clipped: true }];
+  for (let i = 43; i < 50; i++) localTail.push(Object.assign({ id: 900 + i }, msg(i % 3 === 0 ? 'thought' : 'assistant', '● S' + i + ' body text long enough for matching')));
+  localTail.push(Object.assign(msg('assistant', '● S50 newer streaming turn'), { id: 950 }));
+  const rm = s.MuxThreads.reconcileHistory(server50, localTail, { nextId: () => 'n' + Math.random() });
+  assert.equal(rm.msgs.length, 51, 'mid-session clipped head aligns to S42 and appends the newer local S50');
+  assert.equal(rm.msgs[42].text, '● S42 complete authoritative message body', 'complete S42 text is retained over the clipped marker');
+  assert.equal(rm.msgs[42].id, 942, 'local rendered id preserved at S42');
+  assert.equal(rm.msgs[50].text, '● S50 newer streaming turn');
+  assert.equal(rm.msgs[50].id, 950);
+  assert.equal(rm.orphans.length, 0);
+  const unmarkedTail = [Object.assign({ id: 942 }, { role: 'text', lead: '', text: 'complete authoritative message body' })].concat(localTail.slice(1));
+  const rum = s.MuxThreads.reconcileHistory(server50, unmarkedTail, { nextId: () => 'n' + Math.random() });
+  assert.equal(rum.msgs.length, 51, 'unmarked clipped head also aligns mid-session');
+  assert.equal(rum.msgs[42].text, '● S42 complete authoritative message body');
 });

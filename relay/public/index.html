@@ -1735,6 +1735,10 @@ function hydrateThreadHistory(accKey, leafKey){
   if(prev && prev.epoch===bucketEpoch && (prev.state==='pending' || prev.state==='done')) return;
   threadHydrated[accKey]={ state:'pending', epoch:bucketEpoch };
   const sessionName=current;
+  function retryHydrationSoon(){
+    if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+    setTimeout(()=>{ try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){} }, 400);
+  }
   fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>{
     if(!r.ok) throw new Error('threads hydration HTTP '+r.status);
     return r.json();
@@ -1743,12 +1747,13 @@ function hydrateThreadHistory(accKey, leafKey){
       if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
       return;   // stale bucket incarnation: never mark the new incarnation done
     }
+    if(!d || !Array.isArray(d.leaves) || !(Number(d.schemaVersion)>=2)){
+      // Temporary server loadError/legacyError or old schema: do not mark done; retry after repair.
+      retryHydrationSoon();
+      return;
+    }
     threadHydrated[accKey]={ state:'done', epoch:bucketEpoch };
-    if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
-    // Legacy v1 stores are polluted by repeated whole-screen appends; never hydrate them. Fresh live
-    // observations build a clean v2 record; the old record is archived server-side and Transcript remains
-    // the complete conversation archive.
-    if(!(Number(d.schemaVersion)>=2)) return;
+    if(!d.leaves.length) return;
     // Never import an unknown-leaf bucket into a named leaf: match the exact leaf key only.
     const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || null;
     if(!leaf || !Array.isArray(leaf.messages) || !leaf.messages.length) return;
@@ -1767,10 +1772,7 @@ function hydrateThreadHistory(accKey, leafKey){
     if(rec.orphans && rec.orphans.length) st.hydrationOrphans=rec.orphans;
     // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
     if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
-  }).catch(()=>{
-    if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
-    setTimeout(()=>{ try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){} }, 400);
-  });
+  }).catch(()=>{ retryHydrationSoon(); });
 }
 
 // ---- the conversation surface's own controls -------------------------------------------------------

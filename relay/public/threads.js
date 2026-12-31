@@ -948,18 +948,19 @@
     if (role === 'user' || role === 'peer') return false;
     var t = String(m.text || '').trim();
     if (!t) return false;
-    var sawGlyph = false, sawLine = false;
+    var sawGlyph = false, sawLine = false, nonEmpty = 0;
     var lines = t.split('\n');
     for (var i = 0; i < lines.length; i++) {
       var s = lines[i].trim();
       if (!s) continue;
       sawLine = true;
+      nonEmpty++;
       // Debris must START with a spinner glyph; an arithmetic expression like "2 * 3" is content.
       if (i === 0 && !/^[·*✶✢✽✳✻✺∗∗…\u2722-\u273d]/.test(s)) return false;
       if (!/^[\s\d()·*✶✢✽✳✻✺∗∗…\u2722-\u273d]+$/.test(s)) return false;
       if (/[·*✶✢✽✳✻✺∗∗\u2722-\u273d]/.test(s)) sawGlyph = true;
     }
-    return sawLine && sawGlyph;
+    return sawLine && sawGlyph && nonEmpty === 1;
   }
   function sanitizeMessage(m) {
     if (!m || !String(m.text || '').trim()) return null;
@@ -1172,23 +1173,33 @@
         kind: pick.kind || srv.kind || loc.kind || 'text',
       });
     }
-    // Clipped-head alignment: the first local message may be the visible tail of server[0]; align the
-    // rest by index, keep local IDs, and append any newer local continuation after server.
+    // Clipped-head alignment: local[0] may be the visible tail of some server[start] (phone opened
+    // mid-session). Find that server slot, verify the following local messages align by index, keep local
+    // IDs, and append any newer local continuation after the server history.
     function clippedHeadAlign(srv, loc) {
       if (!loc.length || !srv.length) return null;
       var l0 = loc[0];
-      var fragOk = isClippedFragment(l0) ? fragmentContainedIn(l0, srv[0]) : unmarkedFragmentContainedIn(l0, srv[0]);
-      if (!fragOk) return null;
-      var upto = Math.min(srv.length, loc.length);
-      for (var i = 1; i < upto; i++) if (!strictPair(srv[i], loc[i])) return null;
-      var out = srv.slice();
-      out[0] = mergePair(out[0], loc[0]);
-      for (var j = 1; j < upto; j++) out[j] = mergePair(out[j], loc[j]);
-      for (var k = srv.length; k < loc.length; k++) {
-        var lm = loc[k];
-        out.push({ id: lm.id != null ? lm.id : nextId(), role: lm.role || 'text', lead: lm.lead || '', text: String(lm.text || ''), kind: lm.kind || 'text' });
+      for (var start = 0; start < srv.length; start++) {
+        var fragOk = isClippedFragment(l0) ? fragmentContainedIn(l0, srv[start]) : unmarkedFragmentContainedIn(l0, srv[start]);
+        if (!fragOk) continue;
+        var avail = srv.length - start;
+        var upto = Math.min(avail, loc.length);
+        if (upto < 2 && loc.length > 1) continue;
+        var ok = true;
+        for (var i = 1; i < upto; i++) {
+          if (!strictPair(srv[start + i], loc[i])) { ok = false; break; }
+        }
+        if (!ok) continue;
+        var out = srv.slice();
+        out[start] = mergePair(out[start], loc[0]);
+        for (var j = 1; j < upto; j++) out[start + j] = mergePair(out[start + j], loc[j]);
+        for (var k = avail; k < loc.length; k++) {
+          var lm = loc[k];
+          out.push({ id: lm.id != null ? lm.id : nextId(), role: lm.role || 'text', lead: lm.lead || '', text: String(lm.text || ''), kind: lm.kind || 'text' });
+        }
+        return { msgs: out, orphans: [], overlap: upto, direction: 'local-clipped-newer' };
       }
-      return { msgs: out, orphans: [], overlap: upto, direction: 'local-clipped-newer' };
+      return null;
     }
     function overlapLen(a, b) {
       var max = Math.min(a.length, b.length);

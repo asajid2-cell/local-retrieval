@@ -541,6 +541,8 @@ test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and trans
     'markdown warning with ellipsis is not spinner chrome');
   assert.equal(T.classify('* Estimate… the total is $42').kind, 'body',
     'markdown sentence containing the word total is not spinner chrome');
+  assert.equal(T.classify('* Note… the total cost is $500').kind, 'body',
+    'markdown sentence with a dollar total is not spinner chrome');
   assert.equal(T.classify('* Wait... let me check').kind, 'body',
     'markdown ellipsis bullet is preserved as content');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '* Estimate… the total is $42' }), false,
@@ -627,6 +629,13 @@ test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a
   const fullScreen = T.inspectScreen(fullRows, 'normal', 80);
   assert.ok(!fullScreen.messages.some(m => /context 369k\/450k/.test(m.text)),
     'full-screen footer with zero blank rows above is still chrome');
+  const fullRows2 = [row('⏺ Answer:', false, 0)];
+  for (let i = 1; i < 28; i++) fullRows2.push(row('', false, i));
+  fullRows2.push(row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 1h 05m total', false, 28));
+  fullRows2.push(row('· working', false, 29));
+  const fullScreen2 = T.inspectScreen(fullRows2, 'normal', 80);
+  assert.ok(!fullScreen2.messages.some(m => /context 369k\/450k|working/.test(m.text)),
+    'full-screen 2-line footer with zero blank rows above is chrome');
 });
 
 test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {
