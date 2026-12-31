@@ -541,6 +541,8 @@ test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and trans
     'animated TUI spinner with redraw counter remnants is transient');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '✶ Pontificating…    41    6 1\n\n\n\n\n\n0' }), true,
     'animated TUI spinner with ornament-only continuation fragments is transient');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Waddling…\n\n\n\n\n\n1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 84.2m total' }), true,
+    'trimmed telemetry remainder under a spinner does not make it substantive');
   assert.equal(T.isGatewayFooterRow('    headarch    7 archive-server · … 13 babyboy · working    9'), true,
     'live leaf/fleet footer row with a leading matriarch name is chrome');
   assert.equal(T.isGatewayFooterRow('    7 archive-server · … 13 babyboy · working 16 choralus-neon · … 22 webboy · asleep 10'), true,
@@ -589,6 +591,24 @@ test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a
   const widgetScreen = T.inspectScreen(realWidget, 'normal');
   assert.ok(!widgetScreen.messages.some(m => /context 242\.9k\/450k/.test(m.text)),
     'the real footer in the multi-blank bottom widget band is chrome');
+  const twoLineWidget = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1), row('', false, 2), row('', false, 3),
+    row(footer, false, 4),
+    row('    · working    16 choralus-neon · … 22 webboy', false, 5),
+  ];
+  const twoScreen = T.inspectScreen(twoLineWidget, 'normal');
+  assert.ok(!twoScreen.messages.some(m => /context 242\.9k\/450k|choralus-neon/.test(m.text)),
+    'a contiguous multi-row footer/fleet block is dropped as one chrome run');
+  const colZeroStats = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1), row('', false, 2), row('', false, 3),
+    row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 84.2m total', false, 4),
+    row('· working', false, 5),
+  ];
+  const colZeroScreen = T.inspectScreen(colZeroStats, 'normal');
+  assert.ok(!colZeroScreen.messages.some(m => /context 369k\/450k|working/.test(m.text)),
+    'trimmed/column-0 telemetry and fleet tail in the bottom widget band are chrome');
 });
 
 test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {

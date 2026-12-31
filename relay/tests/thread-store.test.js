@@ -268,3 +268,25 @@ test('HAR-56 relay store: read/parse failure fails closed and retries safely aft
   assert.ok(fs.existsSync(path.join(threadsDir, 'tab-readfail.legacy-v1.json')), 'valid legacy record is archived');
   assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-readfail.legacy-v1.json'), 'utf8'), raw);
 });
+
+test('HAR-56 relay store: an existing unreadable path (EISDIR) fails closed and retries after repair', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-eisdir-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const file = path.join(threadsDir, 'tab-dir.json');
+  fs.mkdirSync(file);   // readFileSync throws EISDIR on an existing path
+  const store = createThreadStore(dir);
+  const bad = store.list('tab-dir');
+  assert.equal(bad.schemaVersion, 1);
+  assert.ok(bad.loadError, 'an unreadable existing path surfaces loadError');
+  assert.equal(store.observe('tab-dir', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols), false,
+    'observations fail closed while the existing path cannot be read');
+  fs.rmdirSync(file);
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  fs.writeFileSync(file, raw);
+  const recovered = store.list('tab-dir');
+  assert.equal(recovered.schemaVersion, 2, 'repairing the path allows a safe retry/migration');
+  assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-dir.legacy-v1.json'), 'utf8'), raw);
+});

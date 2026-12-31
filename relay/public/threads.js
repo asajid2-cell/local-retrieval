@@ -151,14 +151,21 @@
   // (elapsed seconds, token counts, context percentages). If one of these lands inside a message, its
   // text and key mutate on every repaint. Shape-only matching here; callers gate it to the bottom chrome
   // zone so telemetry quoted inside a real message is never removed.
-  // Anchored, right-aligned footer widget shape (leading padding + full telemetry tail with tok/s total).
-  // A sentence that merely quotes a context percentage is not chrome.
-  var GATEWAY_STATS_RE = /^\s{8,}(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+left\s*·\s*\d+(?:\.\d+)?\s+tok\/s\s+\d+(?:\.\d+)?m\s+total/;
-  var GATEWAY_FLEET_RE = /^\s*·\s*(?:working|idle|busy|waiting|done|error)\s+\d+\s+\S+/;
+  // Anchored full telemetry tail shape (tok/s + total). The bottom chrome gate requires independent
+  // multi-blank separation, so quoted telemetry inside a message paragraph is still preserved.
+  var GATEWAY_STATS_RE = /^\s*(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+left\s*·\s*\d+(?:\.\d+)?\s+tok\/s\s+\d+(?:\.\d+)?m\s+total/;
+  var GATEWAY_FLEET_RE = /^\s*·\s*(?:(?:working|idle|busy|waiting|done|error)\s+\d+\s+\S+|(?:working|idle|busy|waiting|done|error)\s*$)/;
   var GATEWAY_LEAFBAR_RE = /^\s*(?:·\s*)?(?:(?:[A-Za-z0-9_.-]+\s+)?\d+\s+\S+|\[?Leaf\s+\d+\s*:\s*\S+\]?|[A-Za-z0-9_.-]+)\s*·\s*…\s+\d/;
   function isGatewayFooterRow(text) {
     var t = String(text || '');
     return GATEWAY_STATS_RE.test(t) || GATEWAY_FLEET_RE.test(t) || GATEWAY_LEAFBAR_RE.test(t);
+  }
+  // Telemetry remainder inside a spinner body is trimmed/wrapped by segmentation and may no longer have
+  // the leading alignment spaces, so match the core shape loosely there (never in message content).
+  function isTelemetryRemainder(text) {
+    var c = collapseWs(text);
+    if (!/\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·/.test(c)) return false;
+    return /\(\d+%\)/.test(c) || /\bleft\b/.test(c) || /tok\/s/.test(c) || /\btotal\b/.test(c);
   }
   function stripGatewayFooterLines(text) {
     return String(text || '').split('\n').filter(function (line) {
@@ -361,6 +368,7 @@
       var line = lines[i];
       if (!line.trim()) continue;
       if (isGatewayFooterRow(line)) continue;
+      if (isTelemetryRemainder(line)) continue;
       if (/^[\s\d()·*✶✢✽✳✻✺∗∗…]+$/.test(line)) continue;
       return false;
     }
@@ -710,28 +718,28 @@
     }
 
     var msgRows = list.slice(0, bodyEnd);
-    // Bottom chrome gate: gateway telemetry / fleet rows are chrome only when they sit in the bottom
-    // widget band (last 4 non-empty rows), are shape-matched, AND are separated from conversation content
-    // by a blank row or directly continue another chrome row. Quoted telemetry inside a real message body
-    // (even at the bottom, adjacent to its lead/body) stays content.
+    // Bottom chrome gate: identify the contiguous suffix of shape-matched chrome rows in the bottom
+    // widget band (last 4 non-empty rows), then check separation once at the TOP of that chrome run.
+    // This handles multi-row telemetry+fleet blocks and preserves quoted telemetry inside a message
+    // body separated by a single blank paragraph.
     var bottomDrop = {};
-    var seenBottomNe = 0;
-    for (var bb = msgRows.length - 1; bb >= 0 && seenBottomNe < 4; bb--) {
+    var neIdx = [];
+    for (var bb = msgRows.length - 1; bb >= 0 && neIdx.length < 4; bb--) {
       var btxt = String((msgRows[bb] && msgRows[bb].text) || '');
-      if (!btxt.trim()) continue;
-      seenBottomNe++;
-      if (!isGatewayFooterRow(btxt) && !parseLeafBar(btxt, rowNum(msgRows[bb], bb), cols)) continue;
-      var pv = bb - 1;
+      if (btxt.trim()) neIdx.push(bb);
+    }
+    var chromeCount = 0;
+    for (var ci = 0; ci < neIdx.length; ci++) {
+      var ciText = String((msgRows[neIdx[ci]] && msgRows[neIdx[ci]].text) || '');
+      if (isGatewayFooterRow(ciText) || parseLeafBar(ciText, rowNum(msgRows[neIdx[ci]], neIdx[ci]), cols)) chromeCount++;
+      else break;
+    }
+    if (chromeCount) {
+      var topChrome = neIdx[chromeCount - 1];
+      var pv = topChrome - 1;
       while (pv >= 0 && !String((msgRows[pv] && msgRows[pv].text) || '').trim()) pv--;
-      // Independent chrome-boundary evidence: the bottom widget band is separated from content by a
-      // multi-row blank gap (at least two blank rows), not merely one blank paragraph in a message.
-      var sep = pv < 0 || (bb - pv) >= 3;
-      var prevChrome = false;
-      if (pv >= 0) {
-        var ptxt = String((msgRows[pv] && msgRows[pv].text) || '');
-        prevChrome = !!bottomDrop[pv] || isGatewayFooterRow(ptxt) || !!parseLeafBar(ptxt, rowNum(msgRows[pv], pv), cols);
-      }
-      if (sep || prevChrome) bottomDrop[bb] = true;
+      var sep = pv < 0 || (topChrome - pv) >= 3;
+      if (sep) for (var di = 0; di < chromeCount; di++) bottomDrop[neIdx[di]] = true;
     }
     if (Object.keys(bottomDrop).length) {
       msgRows = msgRows.filter(function (r, idx) { return !bottomDrop[idx]; });
@@ -825,7 +833,21 @@
   function stripLeadGlyph(s) {
     return String(s || '').replace(/^[ \t]*[●∴⎿→❯⏵›⏺○⏎└✻✳✢✽✺💭•·]\s*/, '');
   }
-  var PROGRESS_BASH_RE = /^(?:Running|Ran|Reading|Read|Searching|Searched|Listing|Listed|Writing|Wrote|Editing|Edited|Testing|Tested|Fetching|Fetched)\s+\d+\s+(?:bash\s+commands?|commands?|files?|searches?|tests?|directories|dirs?|matches|results|tasks?)(?:…|\.\.\.)?(?:\s*\([^)]*\))?$/i;
+  var PROGRESS_BASH_RE = /^(Running|Ran|Reading|Read|Searching|Searched|Listing|Listed|Writing|Wrote|Editing|Edited|Testing|Tested|Fetching|Fetched)\s+\d+\s+(?:bash\s+commands?|commands?|files?|searches?|tests?|directories|dirs?|matches|results|tasks?)(?:…|\.\.\.)?(?:\s*\([^)]*\))?$/i;
+  function progressFamily(text) {
+    var m = PROGRESS_BASH_RE.exec(collapseWs(stripLeadGlyph(text)));
+    if (!m) return '';
+    var v = m[1].toLowerCase();
+    if (v === 'running' || v === 'ran') return 'run';
+    if (v === 'reading' || v === 'read') return 'read';
+    if (v === 'searching' || v === 'searched') return 'search';
+    if (v === 'listing' || v === 'listed') return 'list';
+    if (v === 'writing' || v === 'wrote') return 'write';
+    if (v === 'editing' || v === 'edited') return 'edit';
+    if (v === 'testing' || v === 'tested') return 'test';
+    if (v === 'fetching' || v === 'fetched') return 'fetch';
+    return v;
+  }
   function canonicalKey(m) {
     var role = (m && m.role) || 'text';
     var text = String((m && m.text) || '');
@@ -838,7 +860,8 @@
       return 'thought|__hdr__|' + hdr;
     }
     var norm = collapseWs(stripLeadGlyph(text));
-    if (role === 'assistant' && PROGRESS_BASH_RE.test(norm)) norm = '__progress_bash__';
+    var fam = role === 'assistant' ? progressFamily(norm) : '';
+    if (fam) norm = '__progress__|' + fam;
     return role + '|' + norm;
   }
   function textForMatch(m) {
@@ -874,6 +897,16 @@
   function slotMatches(recMsg, liveMsg, opts) {
     if (!recMsg || !liveMsg) return false;
     var rr = recMsg.role || 'text', lr = liveMsg.role || 'text';
+    // Unmarked top clipping: a zero-scrollback repaint can cut the top lines off an open thought/tool/
+    // assistant reply, leaving an unled text fragment at row 0. If the fragment is contained in the
+    // recorded message, align it to that message (safeUpdateMessage keeps the fuller recorded text).
+    if (opts && opts.isHead && lr === 'text' && !liveMsg.lead) {
+      var bHead = textForMatch(liveMsg);
+      if (bHead.length >= 16) {
+        var aHead = textForMatch(recMsg);
+        if (aHead && (aHead.indexOf(bHead) >= 0 || (aHead.length >= 16 && bHead.indexOf(aHead) >= 0))) return true;
+      }
+    }
     if (rr !== lr) return false;
     if (canonicalKey(recMsg) === canonicalKey(liveMsg)) return true;
     // A header-only active thought (∴ Thinking… Ns · ~N tokens) becomes the same thought once its first
@@ -894,8 +927,7 @@
         if (shorter.length >= 4 && longer.indexOf(shorter) === 0) return true;
       }
     }
-    if (rr === 'assistant' && PROGRESS_BASH_RE.test(collapseWs(stripLeadGlyph(recMsg.text || '')))
-        && PROGRESS_BASH_RE.test(collapseWs(stripLeadGlyph(liveMsg.text || '')))) return true;
+    if (rr === 'assistant' && progressFamily(recMsg.text || '') && progressFamily(recMsg.text || '') === progressFamily(liveMsg.text || '')) return true;
     if (opts && opts.isHead && rr === 'text' && !liveMsg.lead && b.length >= 16 && a.indexOf(b) >= 0) return true;
     return false;
   }
@@ -939,9 +971,27 @@
     for (var i = 0; i < nw.length && j < ow.length; i++) if (nw[i] === ow[j]) j++;
     return j === ow.length;
   }
+  function isSpinnerDebris(m) {
+    if (!m) return false;
+    var role = m.role || 'text';
+    if (role === 'user' || role === 'peer') return false;
+    var t = String(m.text || '').trim();
+    if (!t) return false;
+    var sawGlyph = false, sawLine = false;
+    var lines = t.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var s = lines[i].trim();
+      if (!s) continue;
+      sawLine = true;
+      if (!/^[\s\d()·*✶✢✽✳✻✺∗∗…\u2722-\u273d]+$/.test(s)) return false;
+      if (/[·*✶✢✽✳✻✺∗∗\u2722-\u273d]/.test(s)) sawGlyph = true;
+    }
+    return sawLine && sawGlyph;
+  }
   function sanitizeMessage(m) {
     if (!m || !String(m.text || '').trim()) return null;
     if (isTransientSpinner(m)) return null;
+    if (isSpinnerDebris(m)) return null;
     return m;
   }
   function safeUpdateMessage(target, incoming) {
@@ -951,6 +1001,17 @@
       var ic = i.replace(/(?:…|\.\.\.)$/, '');
       if (ic && (t.indexOf(ic) === 0 || collapseWs(t).indexOf(collapseWs(ic)) >= 0)) return target;
       if (/(?:…|\.\.\.)?\s*\d+\s+earlier lines hidden/i.test(i)) return target;
+    }
+    var tr = target.role || 'text', ir = incoming.role || 'text';
+    if (tr !== ir && ir === 'text' && !incoming.lead) {
+      var fullBody = textForMatch(target);
+      var newBody = collapseWs(stripLeadGlyph(i));
+      if (tr === 'thought' && fullBody && newBody.indexOf(fullBody) === 0) {
+        // Header scrolled off and body grew: preserve the recorded thought header/role, replace body.
+        var hdr = String(t).split('\n')[0] || '';
+        return Object.assign({}, target, { text: hdr + '\n\n' + i, kind: incoming.kind || target.kind || 'text' });
+      }
+      if (fullBody && (newBody.indexOf(fullBody) >= 0 || fullBody.indexOf(newBody) >= 0)) return target;
     }
     if (t === i && (target.kind || 'text') === (incoming.kind || target.kind || 'text')) return target;
     return Object.assign({}, target, {
@@ -995,17 +1056,17 @@
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
     }
     var R = base.length, M = live.length;
-    var found = { k: 0, liveStart: 0, containedAt: -1 };
+    var found = { k: 0, liveStart: 0 };
     // Pass 1: strict/normalized suffix-prefix (skip 0).
     for (var k = Math.min(R, M); k >= 1; k--) {
       var ok = true;
       for (var i = 0; i < k; i++) {
         if (!slotMatches(base[R - k + i], live[i], { isHead: i === 0, isTail: i === k - 1 })) { ok = false; break; }
       }
-      if (ok) { found = { k: k, liveStart: 0, containedAt: -1 }; break; }
+      if (ok) { found = { k: k, liveStart: 0 }; break; }
     }
     // Pass 1b: one streaming-growth extension in an otherwise exact frame (reply is still being written
-    // even when a status line follows it). Only prefix extensions qualify; arbitrary edits never do.
+    // even when a status line follows it). Only proven growth/continuity qualifies; arbitrary edits never do.
     if (!found.k) {
       for (var kg = Math.min(R, M); kg >= 1; kg--) {
         var growIdx = -1, okG = true;
@@ -1016,7 +1077,7 @@
           }
           okG = false; break;
         }
-        if (okG && growIdx >= 0) { found = { k: kg, liveStart: 0, containedAt: -1 }; break; }
+        if (okG && growIdx >= 0) { found = { k: kg, liveStart: 0 }; break; }
       }
     }
     // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
@@ -1033,29 +1094,13 @@
           var tailNorm = textForMatch(live[1]);
           if (tailNorm.length < 24) continue;
         }
-        found = { k: k2, liveStart: 1, containedAt: -1 };
+        found = { k: k2, liveStart: 1 };
         break;
       }
     }
-    // Pass 3: live is an already-recorded suffix of the record (viewport shrink). A delayed interior
-    // slice is deliberately not matched here: without revision evidence, substituting it can reorder or
-    // drop settled turns. It will be appended honestly instead of overwriting history.
-    if (!found.k && M >= 2 && R >= M) {
-      var okSuffix = true;
-      for (var is = 0; is < M; is++) {
-        if (!slotMatches(base[R - M + is], live[is], { isHead: is === 0, isTail: is === M - 1 })) { okSuffix = false; break; }
-      }
-      if (okSuffix) found = { k: M, liveStart: 0, containedAt: R - M };
-    }
     var out = base.slice();
     var updated = 0, appended = 0;
-    if (found.k && found.containedAt >= 0) {
-      for (var ic = 0; ic < found.k; ic++) {
-        var ni = found.containedAt + ic;
-        var up = safeUpdateMessage(out[ni], live[ic]);
-        if (up !== out[ni]) { out[ni] = up; updated++; }
-      }
-    } else if (found.k) {
+    if (found.k) {
       for (var iu = 0; iu < found.k; iu++) {
         var idx = R - found.k + iu;
         var src = live[found.liveStart + iu];
@@ -1077,7 +1122,7 @@
     var trimmed = trimHistory(out, keep, keepChars);
     if (trimmed.length !== out.length) changed = true;
     if (updated || appended) changed = true;
-    return { msgs: trimmed, changed: changed, overlap: found.k, liveStart: found.liveStart, containedAt: found.containedAt, appended: appended, updated: updated };
+    return { msgs: trimmed, changed: changed, overlap: found.k, liveStart: found.liveStart, appended: appended, updated: updated };
   }
   // Reconcile the relay's authoritative history with what this page observed while it was open. They are
   // independent observations: the relay may be ahead, the page may hold an older prefix the relay missed,
@@ -1095,8 +1140,16 @@
     if (!server.length) return { msgs: local, orphans: [], overlap: 0, direction: 'local-only' };
     if (!local.length) return { msgs: server, orphans: [], overlap: 0, direction: 'server-only' };
     function strictPair(a, b) { return canonicalKey(a) === canonicalKey(b); }
+    function fragmentContainedIn(fragMsg, fullMsg) {
+      if (!isClippedFragment(fragMsg)) return false;
+      var frag = clippedFragmentText(fragMsg);
+      if (frag.length < 16) return false;
+      var full = collapseWs(stripLeadGlyph(textForMatch(fullMsg)));
+      return !!full && full.indexOf(frag) >= 0;
+    }
     function compatiblePair(a, b) {
       if (strictPair(a, b)) return true;
+      if (fragmentContainedIn(a, b) || fragmentContainedIn(b, a)) return true;
       if ((a.role || 'text') !== (b.role || 'text')) return false;
       var ta = textForMatch(a), tb = textForMatch(b);
       if (ta && tb) {
@@ -1110,7 +1163,8 @@
     function seqAt(a, aStart, b, bStart, len, allowFuzzyLast) {
       for (var i = 0; i < len; i++) {
         if (strictPair(a[aStart + i], b[bStart + i])) continue;
-        if (allowFuzzyLast && i === len - 1 && compatiblePair(a[aStart + i], b[bStart + i])) continue;
+        var trueTail = i === len - 1 && aStart + i === a.length - 1 && bStart + i === b.length - 1;
+        if (allowFuzzyLast && trueTail && compatiblePair(a[aStart + i], b[bStart + i])) continue;
         return false;
       }
       return true;
@@ -1125,6 +1179,22 @@
         kind: pick.kind || srv.kind || loc.kind || 'text',
       });
     }
+    // Clipped-head alignment: the first local message may be the visible tail of server[0]; align the
+    // rest by index, keep local IDs, and append any newer local continuation after server.
+    function clippedHeadAlign(srv, loc) {
+      if (!loc.length || !srv.length || !isClippedFragment(loc[0])) return null;
+      if (!fragmentContainedIn(loc[0], srv[0])) return null;
+      var upto = Math.min(srv.length, loc.length);
+      for (var i = 1; i < upto; i++) if (!strictPair(srv[i], loc[i])) return null;
+      var out = srv.slice();
+      out[0] = mergePair(out[0], loc[0]);
+      for (var j = 1; j < upto; j++) out[j] = mergePair(out[j], loc[j]);
+      for (var k = srv.length; k < loc.length; k++) {
+        var lm = loc[k];
+        out.push({ id: lm.id != null ? lm.id : nextId(), role: lm.role || 'text', lead: lm.lead || '', text: String(lm.text || ''), kind: lm.kind || 'text' });
+      }
+      return { msgs: out, orphans: [], overlap: upto, direction: 'local-clipped-newer' };
+    }
     function overlapLen(a, b) {
       var max = Math.min(a.length, b.length);
       for (var k = max; k >= 1; k--) {
@@ -1135,6 +1205,8 @@
     }
     // If local is already a contiguous slice of server, server is authoritative; merge the compatible
     // slice pair so a fuller local streaming body is retained and rendered local IDs are preserved.
+    var clipped = clippedHeadAlign(server, local);
+    if (clipped) return clipped;
     if (local.length <= server.length) {
       for (var st = server.length - local.length; st >= 0; st--) {
         if (seqAt(server, st, local, 0, local.length, true)) {
