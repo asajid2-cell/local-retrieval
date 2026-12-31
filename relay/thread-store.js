@@ -22,6 +22,7 @@ const MuxThreads = global.MuxThreads;
 
 const KEEP = 2000;                 // messages retained per leaf
 const KEEP_CHARS = 1000000;        // and a character budget, so a wall of output stays bounded
+const SCHEMA_VERSION = 2;          // v2: shared mergeHistory + sanitized footer/spinner + legacy repair
 const WRITE_DELAY_MS = 1500;       // persistence is debounced per session; the process copy is authoritative
 
 function safeName(name) {
@@ -52,17 +53,39 @@ function createThreadStore(stateDir) {
     let entry = sessions.get(name);
     if (entry && entry.loaded) return entry;
     entry = entry || { leaves: new Map(), loaded: false, timer: null, dirty: false };
+    let migrated = false;
+    const file = fileFor(name);
     try {
-      const raw = JSON.parse(fs.readFileSync(fileFor(name), 'utf8'));
-      if (raw && raw.leaves && typeof raw.leaves === 'object') {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const legacy = !(Number(raw && raw.schemaVersion) >= SCHEMA_VERSION);
+      if (legacy && fs.existsSync(file)) {
+        // Old v1 stores were polluted by whole-screen duplicate appends and lack provenance to separate
+        // legitimate repeated turns safely. Archive the raw record read-only, and start a clean v2 active
+        // history from fresh observations (Transcript remains the full authoritative archive).
+        const legacyFile = file.replace(/\.json$/, '.legacy-v1.json');
+        if (!fs.existsSync(legacyFile)) {
+          try { fs.copyFileSync(file, legacyFile); } catch {}
+        }
+        migrated = true;
+      } else if (raw && raw.leaves && typeof raw.leaves === 'object') {
         for (const [key, leaf] of Object.entries(raw.leaves)) {
           if (!leaf || !Array.isArray(leaf.msgs)) continue;
-          entry.leaves.set(key, { msgs: leaf.msgs, nextId: Number(leaf.nextId) | 0 });
+          const msgs = leaf.msgs;
+          let maxId = Number(leaf.nextId) | 0;
+          for (const m of msgs) {
+            const n = Number(m && m.id);
+            if (Number.isFinite(n) && n > maxId) maxId = n;
+          }
+          entry.leaves.set(key, { msgs, nextId: maxId });
         }
       }
     } catch {}
     entry.loaded = true;
     sessions.set(name, entry);
+    if (migrated) {
+      entry.dirty = true;
+      persist(name);
+    }
     return entry;
   }
 
@@ -72,7 +95,7 @@ function createThreadStore(stateDir) {
     entry.dirty = false;
     const leaves = {};
     for (const [key, leaf] of entry.leaves) leaves[key] = { nextId: leaf.nextId, msgs: leaf.msgs };
-    const body = JSON.stringify({ v: 1, build: MuxThreads.BUILD, leaves });
+    const body = JSON.stringify({ v: 1, schemaVersion: SCHEMA_VERSION, build: MuxThreads.BUILD, leaves });
     const file = fileFor(name);
     const tmp = file + '.tmp-' + process.pid;
     try {
@@ -97,40 +120,18 @@ function createThreadStore(stateDir) {
   }
 
   // Merge one observation into the leaf's record. The screen shows a TAIL of the conversation, so the
-  // merge is an ALIGNMENT: find the longest run at the end of the record that is also the start of what
-  // is on screen. That is what makes a streaming reply grow in place instead of appending twice, and
-  // what keeps two turns that merely open the same way distinct.
+  // merge is the shared MuxThreads.mergeHistory rule: tolerant suffix/prefix alignment, transient
+  // spinner chrome dropped before merge, streaming updates in place, and only new turns appended.
   function merge(leaf, live) {
-    const rec = leaf.msgs;
-    let overlap = 0;
-    for (let k = Math.min(rec.length, live.length); k > 0; k--) {
-      let ok = true;
-      for (let i = 0; i < k; i++) {
-        if (msgKey(rec[rec.length - k + i]) !== msgKey(live[i])) { ok = false; break; }
-      }
-      if (ok) { overlap = k; break; }
-    }
-    let changed = false;
-    for (let i = 0; i < overlap; i++) {
-      const r = rec[rec.length - overlap + i];
-      const m = live[i];
-      if (r.text !== m.text || (m.kind && r.kind !== m.kind)) { r.text = m.text; r.kind = m.kind || r.kind; changed = true; }
-    }
-    for (let i = overlap; i < live.length; i++) {
-      const m = live[i];
-      if (!m || !String(m.text || '').trim()) continue;
-      rec.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
-      changed = true;
-    }
-    let total = 0;
-    for (const m of rec) total += String(m.text || '').length;
-    let cut = 0;
-    while (cut < rec.length && (rec.length - cut > KEEP || total > KEEP_CHARS)) {
-      total -= String(rec[cut].text || '').length;
-      cut++;
-    }
-    if (cut) { leaf.msgs = rec.slice(cut); changed = true; }
-    return changed;
+    if (!MuxThreads.mergeHistory) return false;
+    const result = MuxThreads.mergeHistory(leaf.msgs || [], live, {
+      keep: KEEP,
+      keepChars: KEEP_CHARS,
+      nextId: () => ++leaf.nextId,
+    });
+    if (!result.changed) return false;
+    leaf.msgs = result.msgs || leaf.msgs || [];
+    return true;
   }
 
   // Observe the server's current copy of a session's screen. `snap` is screenModel.rows(name).
@@ -158,7 +159,7 @@ function createThreadStore(stateDir) {
     for (const [key, leaf] of entry.leaves) {
       leaves.push({ key, messages: leaf.msgs.map(m => ({ id: m.id, role: m.role, lead: m.lead || '', text: m.text, kind: m.kind || 'text' })) });
     }
-    return { name, build: MuxThreads.BUILD, leaves };
+    return { name, build: MuxThreads.BUILD, schemaVersion: SCHEMA_VERSION, leaves };
   }
 
   function reset(name) {

@@ -515,3 +515,26 @@ test('transcriptMessages prefers ordinals, ignores zero/empty timestamps, and dr
   assert.equal(out[1].ts, null, 'zero ts from the bridge is a missing timestamp');
   assert.equal(out[2].ordinal, null, 'empty ordinal string is not ordinal 0');
 });
+
+test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and transient status', () => {
+  const T = load();
+  const cap = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+  const screen = T.inspectScreen(cap.rows, 'normal', cap.cols);
+  const msgs = screen.messages;
+  assert.ok(!msgs.some(m => /\bin\s*·\s*\d+(?:\.\d+)?k?\s+out\s*·\s*context\s+\d/.test(m.text)),
+    'gateway telemetry footer is chrome, not a message body');
+  assert.ok(msgs.some(m => m.role === 'peer' && /^→ Peer request from Leaf 34/.test(m.text)),
+    'the peer request header starts its own peer message instead of being glued to the thought above');
+  assert.ok(msgs.every(m => !m.text.startsWith(' '.repeat(100))), 'wrapped rows never inherit whitespace-only row padding');
+  const active = msgs.filter(m => /✽ Nebulizing…/.test(m.text));
+  assert.equal(active.length, 1, 'the active spinner is one live status frame');
+  assert.equal(T.isTransientSpinner(active[0]), true, 'and is dropped from accumulated history');
+  assert.match(screen.chrome.spinner || '', /Nebulizing/);
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Nebulizing… (49s · ↓ 2.2k tokens · thinking with high effort)' }), true);
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✻ Brewed for 2m 37s' }), false);
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Nebulizing… (49s)\n\n→ Peer reply from Leaf 19: real content' }), false,
+    'a spinner carrying absorbed real body text is not transient');
+  const activeThought = { role: 'thought', text: '∴ Thinking… 4s · ~422 tokens\n\nVerified: zip matches.' };
+  const tickThought = { role: 'thought', text: '∴ Thinking… 6s · ~510 tokens\n\nVerified: zip matches.' };
+  assert.equal(T.canonicalKey(activeThought), T.canonicalKey(tickThought), 'thought timer/token counters do not change identity');
+});

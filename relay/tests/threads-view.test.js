@@ -8,6 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 const { RelayHarness, REPO, freePort, launchBrowser, waitFor, sleep } = require('./harness');
 
@@ -222,4 +223,68 @@ test('scrolling back through history keeps the reader where they were', async t 
   });
   assert.equal(after.anchor, mid.anchor, 'the reader stays on the same message');
   assert.ok(after.scrollTop > 0, 'and is not thrown to the top of the list');
+});
+
+const LIVE_CAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+function liveAnsi(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  for (const r of rows) {
+    if (/Nebulizing/.test(r.text)) {
+      r.text = r.text.replace(/\(\d+s\b/, '(' + (49 + tick) + 's').replace(/↓\s*[\d.]+k tokens/, '↓ ' + (2.2 + tick / 10).toFixed(1) + 'k tokens');
+    }
+    if (/Thinking… 4s/.test(r.text)) {
+      r.text = r.text.replace(/4s · ~422 tokens/, (4 + tick) + 's · ~' + (422 + tick * 3) + ' tokens');
+    }
+    if (/in\s*·\s*280 out\s*·\s*context/.test(r.text)) {
+      r.text = r.text.replace(/712 in · 280 out/, (712 + tick) + ' in · ' + (280 + tick) + ' out');
+    }
+  }
+  return '\x1b[2J\x1b[H' + rows.map(r => String(r.text || '')).join('\r\n');
+}
+
+test('HAR-56 live capture: repeated spinner/footer ticks do not flood the phone conversation', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const row = Object.assign(teedRow(SESSION), { cols: LIVE_CAP.cols, rows: LIVE_CAP.rows.length });
+  const host = await harness.connectHost([row]);
+  t.after(() => host.close());
+  const { context, page } = await openPhone(harness);
+  t.after(async () => { await context.close(); await harness.stop(); });
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === SESSION), 'scrollback request', TEST_TIMEOUT_MS);
+  host.sendScrollback(SESSION, liveAnsi(0));
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(SESSION) && text.includes('live') ? true : null;
+  }, 'live terminal status', TEST_TIMEOUT_MS);
+
+  await page.click('[data-mobile-view="threads"]');
+  await waitFor(async () => await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length > 0), 'threads open', 5000);
+  await sleep(400);
+  const snap = () => page.evaluate(() => ({
+    count: document.querySelectorAll('#threads .th-msg').length,
+    texts: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+    loadEarlier: (document.querySelector('#threads .th-earlier, #threads .th-later') || {}).textContent || '',
+    scrollHeight: document.querySelector('#threads').scrollHeight,
+    clientHeight: document.querySelector('#threads').clientHeight,
+  }));
+  let first = await snap();
+  assert.ok(first.count >= 5 && first.count <= 12, `captured screen is one tight block, got ${first.count} bubbles`);
+  assert.equal(first.texts.filter(x => /Running 3 bash commands/.test(x)).length, 1, 'no duplicate bash-progress bubble');
+  assert.equal(first.texts.filter(x => /Peer request from Leaf 34/.test(x)).length, 1, 'peer request is one preserved bubble');
+  assert.ok(!first.texts.some(x => /\bin\s*·\s*280 out\s*·\s*context\s+259/.test(x)), 'gateway footer is not a bubble');
+  assert.ok(!/Load earlier/.test(first.loadEarlier), 'no bogus Load earlier count for one visible block');
+
+  for (let tick = 1; tick <= 12; tick++) {
+    host.sendOutput(SESSION, liveAnsi(tick));
+    await sleep(120);
+  }
+  await sleep(500);
+  const after = await snap();
+  assert.equal(after.count, first.count, 'pure spinner/footer ticks must not add bubbles');
+  assert.equal(after.texts.filter(x => /Running 3 bash commands/.test(x)).length, 1);
+  assert.equal(after.texts.filter(x => /Peer request from Leaf 34/.test(x)).length, 1);
+  assert.ok(after.scrollHeight > after.clientHeight, 'the live conversation is genuinely scrollable');
+  assert.equal(after.loadEarlier, first.loadEarlier, 'Load earlier count is unchanged and truthful');
 });

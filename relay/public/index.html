@@ -1675,51 +1675,19 @@ function accumulateThreads(live, accKey){
   const name=accKey || current||'';
   if(!name) return live;
   const st=threadAccum[name] || (threadAccum[name]={ msgs:[] });
-  const rec=st.msgs;
-  // The screen shows a TAIL of the conversation, so the merge is an ALIGNMENT, not a lookup: find the
-  // longest run at the end of the record that is also the start of what is on screen. That is the overlap,
-  // and it is what makes a streaming reply (same first line, longer body) update in place instead of
-  // appending a second copy - and what keeps two turns that merely OPEN the same way distinct.
-  const key=m=>threadsKey(m);
-  let overlap=0;
-  for(let k=Math.min(rec.length, live.length); k>0; k--){
-    let ok=true;
-    for(let i=0;i<k;i++){
-      if(key(rec[rec.length-k+i])!==key(live[i])){ ok=false; break; }
-    }
-    if(ok){ overlap=k; break; }
-  }
-  // A live message that is new is appended; one that is part of the overlap refreshes the recorded copy,
-  // because the screen is the newer truth for a turn that is still being written.
-  for(let i=0;i<overlap;i++){
-    const r=rec[rec.length-overlap+i];
-    r.text=live[i].text;
-    r.kind=live[i].kind||r.kind;
-  }
-  for(let i=overlap;i<live.length;i++){
-    const m=live[i];
-    if(!m || !String(m.text||'').trim()) continue;
-    // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id
-    // survives a text update, so an open thought block stays open while the message below it streams.
-    rec.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
-  }
-  // Trim from the front against a message count and a character budget, so a long session stays bounded.
-  let total=0;
-  for(const m of rec) total+=m.text.length;
-  let cut=0;
-  while(cut<rec.length && (rec.length-cut>THREADS_KEEP || total>THREADS_KEEP_CHARS)){
-    total-=rec[cut].text.length; cut++;
-  }
-  if(cut) st.msgs=rec.slice(cut);
+  if(!st.msgs) st.msgs=[];
+  // The merge rule lives in MuxThreads (shared with the relay store): the visible screen is a tail of the
+  // conversation, so a suffix of the record is aligned with a prefix/run of the current screen; matching
+  // tolerates streaming growth and volatile status/thought counters, and drops transient spinner chrome
+  // before it can become history. Stable ids survive in-place updates so the DOM diff keeps open details.
+  const merged=(window.MuxThreads && MuxThreads.mergeHistory)
+    ? MuxThreads.mergeHistory(st.msgs, live, { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) })
+    : null;
+  if(merged && Array.isArray(merged.msgs)) st.msgs=merged.msgs;
   if(!st.msgs.length) return live;
-  // Transient spinner ticks are the SAME activity with a different glyph. Left in, every tick is a new
-  // message by key, so a long run appended a stack of dead "working…" bubbles and the list grew by one
-  // per repaint. Collapse them before they are recorded, not after they are drawn.
+  // The list is bounded by mergeHistory; collapse/group remain render-only labels over the clean record.
   const collapsed=(window.MuxThreads && MuxThreads.collapseTransient) ? MuxThreads.collapseTransient(st.msgs) : st.msgs;
-  // The labels are recomputed over the WHOLE record, so a run that began before the screen scrolled still
-  // labels once and a continuation still reads as a continuation.
   const out=(window.MuxThreads && MuxThreads.grouped) ? MuxThreads.grouped(collapsed) : collapsed;
-  // grouped() builds fresh objects; carry the id across so the renderer can key by it.
   for(let i=0;i<out.length;i++) if(collapsed[i]) out[i].id=collapsed[i].id;
   return out;
 }
@@ -1731,23 +1699,28 @@ const threadHydrated={};
 function hydrateThreadHistory(accKey, leafKey){
   if(!current || threadHydrated[accKey]) return;
   threadHydrated[accKey]='pending';
-  fetch(base+'/api/threads/'+encodeURIComponent(current)).then(r=>r.ok?r.json():null).then(d=>{
+  const sessionName=current;
+  fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>r.ok?r.json():null).then(d=>{
     threadHydrated[accKey]='done';
     if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
+    // Legacy v1 stores are polluted by repeated whole-screen appends; never hydrate them. Fresh live
+    // observations build a clean v2 record; the old record is archived server-side and Transcript remains
+    // the complete conversation archive.
+    if(!(Number(d.schemaVersion)>=2)) return;
     const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || d.leaves.find(l=>l.key==='') || null;
     if(!leaf || !Array.isArray(leaf.messages) || !leaf.messages.length) return;
     const st=threadAccum[accKey] || (threadAccum[accKey]={msgs:[]});
-    const incoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
-    const rec=st.msgs||[];
-    // Longest run at the END of the stored history that is also the START of what this page recorded.
-    let overlap=0;
-    for(let k=Math.min(incoming.length, rec.length); k>0; k--){
-      let ok=true;
-      for(let i=0;i<k;i++){ if(threadsKey(incoming[incoming.length-k+i])!==threadsKey(rec[i])){ ok=false; break; } }
-      if(ok){ overlap=k; break; }
+    const cleanIncoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
+    // Server history is the older record; whatever this page observed is a newer tail, merged with the same
+    // shared rule instead of blindly prepending a second copy of the same turns.
+    if(window.MuxThreads && MuxThreads.mergeHistory){
+      const merged=MuxThreads.mergeHistory(cleanIncoming, st.msgs||[], { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) });
+      st.msgs=merged.msgs||st.msgs||[];
+    } else {
+      st.msgs=cleanIncoming.concat(st.msgs||[]);
     }
-    st.msgs=incoming.concat(rec.slice(overlap));
-    renderThreads(true);
+    // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
+    if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
   }).catch(()=>{ threadHydrated[accKey]='done'; });
 }
 
@@ -2327,7 +2300,7 @@ function renderSlashTray(chrome){
 
 // NOTE: the assistant label is resolved at render time, not here - `current` is declared later in the
 // script, and reading it during initialisation threw a TDZ error that took the whole page down.
-const WHO={user:'You',status:'status',tool:'result',toolcall:'work',thought:'thinking',text:''};
+const WHO={user:'You',peer:'peer',status:'status',tool:'result',toolcall:'work',thought:'thinking',text:''};
 function threadNodeFor(m){
   const wrap=document.createElement('div');
   wrap.className='th-msg '+(m.role||'text');

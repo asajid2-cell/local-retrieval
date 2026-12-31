@@ -149,3 +149,73 @@ test('the phone shows stored history its own buffer no longer has', async t => {
   }), 'stored turn rendered in Threads');
   assert.match(label, /happened while nobody wat/);
 });
+
+const LIVE_CAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+
+function liveRows(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  for (const r of rows) {
+    if (/Nebulizing/.test(r.text)) {
+      r.text = r.text.replace(/\(\d+s\b/, '(' + (49 + tick) + 's').replace(/↓\s*[\d.]+k tokens/, '↓ ' + (2.2 + tick / 10).toFixed(1) + 'k tokens');
+    }
+    if (/Thinking… 4s/.test(r.text)) {
+      r.text = r.text.replace(/4s · ~422 tokens/, (4 + tick) + 's · ~' + (422 + tick * 3) + ' tokens');
+    }
+    if (/in\s*·\s*280 out\s*·\s*context/.test(r.text)) {
+      r.text = r.text.replace(/712 in · 280 out/, (712 + tick) + ' in · ' + (280 + tick) + ' out');
+    }
+  }
+  return rows;
+}
+
+test('HAR-56 relay store: actual live screen ticks stay one tight history, no footer/spinner duplicates', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-live-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const store = createThreadStore(dir);
+  t.after(() => store.reset('tab-live'));
+  let firstCount = null;
+  let firstIds = null;
+  for (let tick = 0; tick <= 40; tick++) {
+    store.observe('tab-live', { type: 'normal', rows: liveRows(tick) }, LIVE_CAP.cols);
+    const msgs = (store.list('tab-live').leaves || []).flatMap(l => l.messages);
+    if (firstCount === null) { firstCount = msgs.length; firstIds = msgs.map(m => m.id); }
+    assert.equal(msgs.length, firstCount, `tick ${tick} must not append a duplicate block`);
+    assert.deepEqual(msgs.map(m => m.id), firstIds, `tick ${tick} must keep stable ids`);
+  }
+  const body = store.list('tab-live');
+  assert.equal(body.schemaVersion, 2);
+  const msgs = (body.leaves || []).flatMap(l => l.messages);
+  assert.ok(msgs.length >= 6 && msgs.length <= 12, `captured live screen must be one tight block, got ${msgs.length}`);
+  assert.equal(msgs.filter(m => /Nebulizing…/.test(m.text)).length, 0, 'transient spinner is not stored');
+  assert.ok(!msgs.some(m => /\bin\s*·\s*\d+(?:\.\d+)?k?\s+out\s*·\s*context\s+\d/.test(m.text)), 'gateway footer is not stored');
+  assert.equal(new Set(msgs.map(m => m.id)).size, msgs.length, 'ids are unique');
+  assert.equal(msgs.filter(m => m.role === 'peer' && /Peer request from Leaf 34/.test(m.text)).length, 1,
+    'the peer header is a single peer message, not swallowed');
+});
+
+test('HAR-56 relay store: polluted v1 record is archived read-only and active history starts clean', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-legacy-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  fs.writeFileSync(path.join(threadsDir, 'tab-legacy.json'), raw);
+  const store = createThreadStore(dir);
+  const listed = store.list('tab-legacy');
+  assert.equal(listed.schemaVersion, 2);
+  assert.equal((listed.leaves || []).flatMap(l => l.messages).length, 0, 'legacy polluted messages are never hydrated as clean history');
+  const backup = path.join(threadsDir, 'tab-legacy.legacy-v1.json');
+  assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'raw v1 record is archived byte-for-byte for audit');
+  // Fresh observations reconstruct the active record cleanly.
+  store.observe('tab-legacy', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols);
+  const clean = (store.list('tab-legacy').leaves || []).flatMap(l => l.messages);
+  assert.ok(clean.length >= 6 && clean.length <= 12, 'fresh active history holds only clean current turns');
+  assert.ok(fs.existsSync(backup) && fs.readFileSync(backup, 'utf8') === raw, 'backup remains untouched');
+  store.persist('tab-legacy');
+  // A fresh process reads the clean v2 active record, not the legacy raw.
+  const reloaded = createThreadStore(dir);
+  const after = (reloaded.list('tab-legacy').leaves || []).flatMap(l => l.messages);
+  assert.equal(after.length, clean.length, 'clean record survives a restart');
+});

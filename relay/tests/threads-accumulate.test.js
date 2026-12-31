@@ -134,3 +134,77 @@ test('the record is per session, and a switch starts a new one', () => {
   const a = s.accumulate([msg('assistant', 'only in A')]);
   assert.deepEqual(Array.from(a, m => m.text), ['only in A']);
 });
+
+// HAR-56 reopened regression: the real live screen has mutable spinner/status + thought token counters and
+// gateway footer rows. Replaying the captured 51-row screen across ticks must keep one history, not append
+// the whole visible block per repaint.
+const LIVE_CAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+function liveScreen(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  for (const r of rows) {
+    if (/Nebulizing/.test(r.text)) {
+      r.text = r.text.replace(/\(\d+s\b/, '(' + (49 + tick) + 's').replace(/↓\s*[\d.]+k tokens/, '↓ ' + (2.2 + tick / 10).toFixed(1) + 'k tokens');
+    }
+    if (/Thinking… 4s/.test(r.text)) {
+      r.text = r.text.replace(/4s · ~422 tokens/, (4 + tick) + 's · ~' + (422 + tick * 3) + ' tokens');
+    }
+    if (/in\s*·\s*280 out\s*·\s*context/.test(r.text)) {
+      r.text = r.text.replace(/712 in · 280 out/, (712 + tick) + ' in · ' + (280 + tick) + ' out');
+    }
+  }
+  return sInspect(rows);
+}
+function sInspect(rows) {
+  const sandbox = { window: {} };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sandbox);
+  return sandbox.window.MuxThreads.inspectScreen(rows, 'normal', LIVE_CAP.cols).messages;
+}
+
+test('HAR-56 live capture: 50 repaint ticks do not duplicate the visible screen block', () => {
+  const s = harness();
+  const first = s.accumulate(liveScreen(0));
+  const firstIds = Array.from(first, m => m.id);
+  assert.ok(first.length >= 6 && first.length <= 12, `expected the captured screen to segment into a tight block, got ${first.length}`);
+  for (let tick = 1; tick <= 50; tick++) {
+    const next = s.accumulate(liveScreen(tick));
+    assert.equal(next.length, first.length, `tick ${tick} must not append a duplicate block`);
+    assert.deepEqual(Array.from(next, m => m.id), firstIds, `tick ${tick} must keep stable message ids`);
+    assert.equal(next.filter(m => /Nebulizing/.test(m.text)).length, 0, 'transient spinner stays chrome, not a bubble');
+  }
+  assert.equal(s.threadAccum['tab-test'].msgs.length, first.length, 'raw accumulation stays bounded to the visible turns');
+});
+
+test('HAR-56 live capture: a clipped top fragment scrolled off still aligns and only appends the new turn', () => {
+  const s = harness();
+  const base = s.accumulate(liveScreen(0));
+  const raw = liveScreen(0);
+  assert.match(raw[0].text, /earlier lines hidden/, 'fixture starts with a clipped top context fragment');
+  const nextLive = raw.slice(1).concat([{ role: 'assistant', lead: '●', text: '● Fresh reply after the scroll', kind: 'text' }]);
+  const next = s.accumulate(nextLive);
+  assert.equal(next.length, base.length + 1, 'the scroll clips the newest prefix but appends only the genuinely new message');
+  assert.equal(next.filter(m => /Fresh reply after the scroll/.test(m.text)).length, 1);
+  assert.ok(next.some(m => /In handover/.test(m.text)), 'the fuller recorded top context is preserved');
+});
+
+test('HAR-56 live capture: reflowed whitespace from a narrower viewport aligns without duplicates', () => {
+  const s = harness();
+  const base = s.accumulate(liveScreen(0));
+  const raw = liveScreen(0).map(m => Object.assign({}, m));
+  for (const m of raw) {
+    if (m.role === 'tool' || m.role === 'thought') m.text = m.text.replace(/\n/g, '\n   ').replace(/ {2,}/g, ' ');
+  }
+  const next = s.accumulate(raw);
+  assert.equal(next.length, base.length, 'wrap-width differences must not append a second copy');
+  assert.deepEqual(Array.from(next, m => m.id), Array.from(base, m => m.id));
+});
+
+test('hydration merge leaves one shared tail and appends only newer local turns', () => {
+  const s = harness();
+  const server = [
+    msg('user', 'older one'), msg('assistant', 'older two'), msg('assistant', 'shared tail'),
+  ];
+  const local = [msg('assistant', 'shared tail'), msg('assistant', 'newer tail')];
+  const r = s.MuxThreads.mergeHistory(server, local, { keep: 2000, keepChars: 1000000, nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(r.msgs, m => m.text), ['older one', 'older two', 'shared tail', 'newer tail']);
+});
