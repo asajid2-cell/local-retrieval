@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-30-har56-live-dedupe-r1';</script>
+<script>window.__muxBuild='2026-12-31-har56-live-dedupe-r2';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -3701,7 +3701,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-30-har56-live-dedupe-r1';
+window.__muxBuild = window.__muxBuild || '2026-12-31-har56-live-dedupe-r2';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -5111,7 +5111,24 @@ function updateKeyboardInset(){
   // while a pan persists (even if its shrunk innerHeight read as "no keyboard") refilling the budget would
   // let a reset Safari ignores be retried forever.
   if(!open && !viewportPanned(vv)) refillReanchor();
+  // EVERY geometry sample sizes the shell to what is visible - not only the visualViewport 'resize' path.
+  // On a real session the keyboard state can be learned from a pan-only (visualViewport 'scroll') or from
+  // the re-anchor callbacks; reading kb-open there without also shrinking #app left the shell at the full
+  // layout height with the sheet drawn below the keyboard (invisible, and keys typed into the terminal).
+  syncShellHeight(inset, vv);
   return inset;
+}
+// The shell takes the visible height: vv.height when unzoomed, or innerHeight minus the keyboard inset when
+// pinch-zoomed (vv.height is divided by the pinched scale). Writes only on change, so repeat samples are free.
+function syncShellHeight(inset, vv){
+  const app=$('#app');
+  if(!app || !vv || !(vv.height>0)) return;
+  const zoomed = vv.scale > 1.01;
+  const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
+  if(height!==_lastViewportGeometry){
+    _lastViewportGeometry=height;
+    app.style.height=height;
+  }
 }
 
 // A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to
@@ -5119,8 +5136,9 @@ function updateKeyboardInset(){
 // the visible window starts BELOW the shell: the app - and the focused textarea with it - slides out of
 // the visual viewport while the keyboard is presenting. Re-anchor the visible window to the top with
 // window.scrollTo(0,0) instead of moving the app: it changes no layout (html/body are fixed/overflow:
-// hidden, so the document has no scroll range and does not grow) and there is no visualViewport 'scroll'
-// listener, so it cannot re-enter applyViewport or storm the PTY. A pinch (zoom) is the user's and is
+// hidden, so the document has no scroll range and does not grow); the light visualViewport 'scroll'
+// listener below only re-reads geometry (updateKeyboardInset + a coalesced re-anchor check) and never
+// calls applyViewport, so a reset cannot re-measure the grid or storm the PTY. A pinch (zoom) is the user's and is
 // left alone. SCOPED: only the mobile Type sheet with the prompt bar focused, never another sheet
 // section, never desktop. The pan is Safari's whether or not kb-open is currently set: on a fixed,
 // overflow-hidden page an unzoomed pan is never the user's scroll, and gating on kb-open deadlocked the
@@ -5160,7 +5178,7 @@ function reanchorVisualViewport(){
 function applyViewport(){
   const inset=updateKeyboardInset();
   _lastViewportResizeAt=Date.now();
-  const vv=window.visualViewport, app=$('#app');
+  const vv=window.visualViewport;
   if(vv && vv.height>0){
     // Height ONLY. A margin/offset compensation for the iOS visual-viewport shift was tried and
     // reverted: it makes the document taller than the layout viewport, which lets the page scroll,
@@ -5172,12 +5190,9 @@ function applyViewport(){
     // half-size app in the top-left corner, which is exactly the "it resizes and zooms in weirdly" a
     // phone user sees after returning with the browser's remembered zoom. The shell keeps the layout
     // viewport's height; only a real keyboard inset (undoing the scale) may shrink it.
-    const zoomed = vv.scale > 1.01;
-    const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
-    if(height!==_lastViewportGeometry){
-      _lastViewportGeometry=height;
-      app.style.height=height;
-    }
+    // syncShellHeight is the ONE writer of #app's height; updateKeyboardInset already ran it for this
+    // sample, and the call here keeps applyViewport honest if that order ever changes.
+    syncShellHeight(inset, vv);
     reanchorVisualViewport();
   }
   scheduleViewportFit(0);
@@ -5187,9 +5202,14 @@ if (window.visualViewport){
     applyViewport();
     scheduleViewportFit(isMobile()?140:40);
   });
-  // Deliberately NO 'scroll' listener: it fires on ordinary page scrolling, and applyViewport
-  // re-measures the grid, so every scroll became a PTY resize. The keyboard changes the viewport
-  // HEIGHT, and 'resize' is what reports that.
+  // A PAN IS NOT A RESIZE: Safari can move the visible window (offsetTop) without firing 'resize' — when
+  // the keyboard finishes settling, or when it re-pans to reveal a field — and on a real session that is
+  // how the keyboard state can be learned with no resize event at all. Keep kb-open and the shell height
+  // in step from the pan sample itself, WITHOUT applyViewport's scheduleViewportFit: that is what turned
+  // every scroll into a PTY resize storm. Geometry only here; the grid is measured on the resize path.
+  visualViewport.addEventListener('scroll', ()=>{
+    try{ updateKeyboardInset(); reanchorVisualViewport(); }catch(e){}
+  });
 }
 // Safari's pan can land AFTER the last 'resize' (the keyboard finishes settling, or switching back to Type
 // re-focuses the prompt bar). Check once more 320ms after the prompt bar takes focus, so a delayed pan is
@@ -6955,7 +6975,11 @@ function connect(name, isRetry){
     if(seed){ lastViewportReport=seed.cols+'x'+seed.rows; lastViewportReportSocket=sock; }
     // setStatusHtml, not setStatus: r.3.8 was written against the pre-rename helper, and setStatus sets
     // textContent — it would render this markup as literal text. Its inputQueue.reconnect() is kept.
-    sock.onopen = () => { if(!fresh()) return; reconnectDelay=1000; setStatusHtml('live', `<span class="name">${esc(name)}</span> &middot; live`); scheduleViewportFit(0); term.focus();
+    sock.onopen = () => { if(!fresh()) return; reconnectDelay=1000; setStatusHtml('live', `<span class="name">${esc(name)}</span> &middot; live`); scheduleViewportFit(0);
+      // A (re)connect must not steal the soft keyboard from an open sheet: the Type prompt bar owns focus
+      // while the sheet is open, and moving it to the terminal here is what sent typed keys into the
+      // session instead of the prompt on a live relay (the socket opens asynchronously, after the tap).
+      if(sheetSection===null && !sheetEditable()) term.focus();
       // Fresh socket => fresh signing channel. The queue opens+verifies its own channel.accept and attach
       // replay before it flushes anything; the old channel id and its sequence are burned, never reused.
       if(inputQueue) inputQueue.reconnect(name).catch(err => flash('Buffered input not flushed: '+(err&&err.message||err)));
