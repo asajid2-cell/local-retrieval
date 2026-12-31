@@ -1167,11 +1167,19 @@
       var sNorm = sClip ? clippedFragmentText(srv) : collapseWs(stripLeadGlyph(st));
       var lNorm = lClip ? clippedFragmentText(loc) : collapseWs(stripLeadGlyph(lt));
       var pick;
-      if (sNorm && lNorm && sNorm.indexOf(lNorm) >= 0) pick = srv;        // server is the complete source
-      else if (sNorm && lNorm && lNorm.indexOf(sNorm) >= 0) pick = loc;   // local is the complete source
-      else if (lClip && !sClip) pick = srv;
-      else if (sClip && !lClip) pick = loc;
-      else pick = lt.length >= st.length ? loc : srv;
+      // Clipping preference comes first: a complete source wins over a clipped one when it contains the
+      // clipped side's known substantive text, regardless of raw length or equal normalized fragments.
+      if (sClip && !lClip) {
+        pick = (!lNorm || !sNorm || lNorm.indexOf(sNorm) >= 0) ? loc : (lt.length >= st.length ? loc : srv);
+      } else if (lClip && !sClip) {
+        pick = (!sNorm || !lNorm || sNorm.indexOf(lNorm) >= 0) ? srv : (lt.length >= st.length ? loc : srv);
+      } else if (sNorm && lNorm && sNorm.indexOf(lNorm) >= 0) {
+        pick = srv;
+      } else if (sNorm && lNorm && lNorm.indexOf(sNorm) >= 0) {
+        pick = loc;
+      } else {
+        pick = lt.length >= st.length ? loc : srv;
+      }
       return Object.assign({}, pick, {
         id: loc.id != null ? loc.id : srv.id,
         role: pick.role || srv.role || loc.role || 'text',

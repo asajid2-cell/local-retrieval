@@ -342,13 +342,17 @@ test('HAR-56 hydration retries after a transient HTTP 503 and renders stored his
   const host = await harness.connectHost([teedRow(SESSION)]);
   t.after(() => host.close());
   t.after(async () => { await harness.stop(); });
-  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Stored turn survives a 503 retry\r\n');
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Stored-only history survives a 503 retry\r\n');
   await waitFor(async () => {
     const r = await fetch(`http://127.0.0.1:${harness.port}/api/threads/${SESSION}`);
     if (!r.ok) return null;
     const body = await r.json();
-    return (body.leaves || []).flatMap(l => l.messages).some(m => /Stored turn survives a 503 retry/.test(m.text)) ? true : null;
+    return (body.leaves || []).flatMap(l => l.messages).some(m => /Stored-only history survives a 503 retry/.test(m.text)) ? true : null;
   }, 'stored turn available', 8000);
+  // Move the live screen on so the stored turn is NOT present in the viewer's current screen; it can
+  // only appear through hydration.
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Live-only screen message\r\n');
+  await sleep(300);
 
   const { context, page } = await openPhone(harness);
   t.after(() => context.close());
@@ -360,9 +364,9 @@ test('HAR-56 hydration retries after a transient HTTP 503 and renders stored his
   });
   await page.click('[data-mobile-view="threads"]');
   const text = await waitFor(async () => await page.evaluate(() => {
-    const hit = [...document.querySelectorAll('#threads .th-body')].find(n => /Stored turn survives a 503 retry/.test(n.textContent));
+    const hit = [...document.querySelectorAll('#threads .th-body')].find(n => /Stored-only history survives a 503 retry/.test(n.textContent));
     return hit ? hit.textContent : null;
   }), 'hydration retried and rendered', 6000);
-  assert.match(text, /Stored turn survives a 503 retry/);
+  assert.match(text, /Stored-only history survives a 503 retry/);
   assert.ok(hits >= 2, 'the first failed hydration was retried after the 503');
 });

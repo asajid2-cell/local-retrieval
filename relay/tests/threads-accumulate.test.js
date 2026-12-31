@@ -481,4 +481,12 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   const rum = s.MuxThreads.reconcileHistory(server50, unmarkedTail, { nextId: () => 'n' + Math.random() });
   assert.equal(rum.msgs.length, 51, 'unmarked clipped head also aligns mid-session');
   assert.equal(rum.msgs[42].text, '● S42 complete authoritative message body');
+  // Reverse direction: server carries the clipped marker, local carries the complete assistant text.
+  const clippedServer = Object.assign({ id: 's0', clipped: true }, msg('text', 'The alphabet is long enough … 4 earlier lines hidden'));
+  const completeLocal = Object.assign({ id: 77 }, msg('assistant', '● The alphabet is long enough'));
+  const rr = s.MuxThreads.reconcileHistory([clippedServer], [completeLocal], { nextId: () => 'n' + Math.random() });
+  assert.equal(rr.msgs[0].text, '● The alphabet is long enough', 'complete local source wins over clipped server text');
+  assert.equal(rr.msgs[0].role, 'assistant');
+  assert.equal(rr.msgs[0].id, 77);
+  assert.equal(rr.orphans.length, 0);
 });
