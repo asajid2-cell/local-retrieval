@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-31-har56-live-dedupe-r2';</script>
+<script>window.__muxBuild='2026-12-31-har53-sheetbtn-type-r4';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -3701,7 +3701,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-31-har56-live-dedupe-r2';
+window.__muxBuild = window.__muxBuild || '2026-12-31-har53-sheetbtn-type-r4';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -7961,7 +7961,12 @@ function wireQuickKeys(){
   btn.addEventListener('click', ev=>{
     ev.preventDefault();
     if(sheetSection!==null) sheetClose();
-    else sheetShow(LS.get('mux_sheet_section','type'));
+    // The keyboard button always opens Type (the prompt bar, keyboard up). Opening the section that was
+    // open LAST made the button land on Keys/Scroll/Pointer after any earlier visit there (the pad's ⌨
+    // chip opens Pointer, the nav Keys button opens Keys) - a panel with no keyboard, no focused prompt,
+    // which reads as "the keyboard button did not open the keyboard". The sheet's own tabs still switch
+    // between all four sections, and they remember nothing across a close.
+    else sheetShow('type');
   });
   document.addEventListener('touchstart', ev=>{
     if(ev.target.closest && ev.target.closest('#sheetbtn')) markActive();
@@ -8015,7 +8020,6 @@ function sheetShow(section){
   if(mobileView!=='terminal') setMobileView('terminal');
   const first = sheetSection===null;
   sheetSection=section;
-  LS.set('mux_sheet_section', section);
   const app=$('#app'), sh=$('#actionsheet');
   app.classList.add('sheet-open');
   sh.hidden=false;

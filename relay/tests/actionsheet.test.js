@@ -416,14 +416,13 @@ test('switching to Type focuses the prompt bar synchronously inside the click', 
     'the Type activation must focus #sheettext synchronously in the click (iOS needs the gesture)');
 });
 
-// The sheet can also be opened ON Type from closed (the pinned button, with mux_sheet_section saved as
-// type). The same in-gesture guarantee must hold there: a bubble listener on document runs in the click
-// dispatch right after the button's own handler, before any timer could fire.
+// The sheet can also be opened ON Type from closed (the pinned keyboard button always opens Type). The
+// same in-gesture guarantee must hold there: a bubble listener on document runs in the click dispatch
+// right after the button's own handler, before any timer could fire.
 test('opening the sheet on Type focuses the prompt bar synchronously inside the click', async t => {
   const ctx = await boot(t); if (!ctx) return;
   const { page } = ctx;
   await page.evaluate(() => {
-    LS.set('mux_sheet_section', 'type');
     window.__focusAfterOpen = null;
     document.addEventListener('click', () => {
       const a = document.activeElement;
@@ -923,4 +922,135 @@ test('a socket (re)connect must not steal focus from the open Type sheet', async
   await page.keyboard.type('hi');
   assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'hi',
     'keys typed after a reconnect still reach the prompt');
+});
+
+// The keyboard button opens the KEYBOARD. It used to reopen the section that was open last (stored in
+// mux_sheet_section, now gone). After a visit to Keys (the nav Keys item), Scroll or Pointer (the pad's
+// chip opens Pointer) the next tap on the keyboard button landed on a panel with no keyboard and no
+// focused prompt - and on Pointer one more tap hit "Open the mouse pad". The button now always opens
+// Type; the sheet's own tabs still reach every section, and the nav Keys item and the pad chip keep
+// their own behaviour.
+test('the keyboard button always opens Type, whatever section was visited last', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  const closed = async () => {
+    await page.evaluate(() => sheetClose());
+    await page.waitForFunction(() => !document.getElementById('app').classList.contains('sheet-open'));
+  };
+  for (const sec of ['keys', 'scroll', 'pointer']) {
+    await page.evaluate(s => sheetShow(s), sec);
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    assert.equal(await section(page), sec, `sheetShow('${sec}') opens ${sec}`);
+    await closed();
+    await page.locator('#sheetbtn').click();
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+    assert.equal(await section(page), 'type', `after visiting ${sec}, the keyboard button opens Type`);
+    assert.equal(await textFocused(page), true, `after visiting ${sec}, the prompt bar holds focus`);
+    await closed();
+  }
+  // The real triggers. The nav Keys item opens Keys without raising the keyboard...
+  await page.locator('[data-mobile-view="keys"]').click();
+  await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'keys');
+  assert.equal(await textFocused(page), false, 'the Keys section leaves the prompt bar unfocused');
+  await closed();
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  assert.equal(await section(page), 'type', 'after the nav Keys item, the keyboard button opens Type');
+  assert.equal(await textFocused(page), true, 'after the nav Keys item, the prompt bar holds focus');
+  await closed();
+  // ...and the pad's chip opens Pointer (the pad is the screen; the chip hands back to the sheet).
+  await page.evaluate(() => setPointerMode('mouse'));
+  await page.waitForFunction(() => { const ui = document.getElementById('padui'); return ui && !ui.hidden; });
+  await page.locator('#padkb').click();
+  await page.waitForFunction(() => document.getElementById('actionsheet').dataset.section === 'pointer');
+  await closed();
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  assert.equal(await section(page), 'type', 'after the pad chip, the keyboard button opens Type');
+  assert.equal(await textFocused(page), true, 'after the pad chip, the prompt bar holds focus');
+});
+
+// A phone tab that goes to the background and comes back (Home, another app, Safari tab switch) fires
+// visibilitychange around the visual viewport coming and going. The instrumented live run on the 14 Pro
+// logged exactly this: VIS hidden, then VIS visible with the keyboard briefly down (kb-open off) before
+// the OS re-presented it - and in both cases the sheet, its section, aria-expanded, focus and the shell
+// height must survive untouched. A second live gate failed only because a tap landed on the Pointer
+// panel's "Open the mouse pad" (see the test above); no state was lost across the app switch itself.
+async function setDocVisibility(page, state) {
+  await page.evaluate(s => {
+    Object.defineProperty(document, 'visibilityState', { value: s, configurable: true });
+    Object.defineProperty(document, 'hidden', { value: s === 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+}
+const ariaExpanded = page => page.evaluate(() => document.getElementById('sheetbtn').getAttribute('aria-expanded'));
+
+test('the open Type sheet survives a background/foreground with the keyboard up (live Run A)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await openSheet(page);
+  assert.equal(await section(page), 'type', 'the sheet is open on Type');
+  assert.equal(await textFocused(page), true, 'the prompt bar is focused');
+  await setViewport(page, { innerHeight: 844, height: 358, offsetTop: 0 });   // keyboard up: visible height 358
+  await page.waitForTimeout(400);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'kb-open with the keyboard up');
+  assert.equal(st.appH, '358px', 'the shell is sized to the visible height');
+  // Background: the OS takes the keyboard away while the page is hidden (kb-open goes off)...
+  await setDocVisibility(page, 'hidden');
+  await setViewport(page, { innerHeight: 844, height: 844, offsetTop: 0 });
+  await page.waitForTimeout(250);
+  assert.equal(await sheetOpen(page), true, 'the sheet class survives the hidden moment');
+  assert.equal(await sheetVisible(page), true, 'the sheet stays laid out while hidden');
+  assert.equal(await section(page), 'type', 'still on Type while hidden');
+  assert.equal(await ariaExpanded(page), 'true', 'aria-expanded stays true while hidden');
+  // ...and foreground: the keyboard comes back.
+  await setDocVisibility(page, 'visible');
+  await setViewport(page, { innerHeight: 844, height: 358, offsetTop: 0 });
+  await page.waitForTimeout(400);
+  st = await kbState(page);
+  assert.equal(st.focused, true, 'the prompt bar still holds focus after the app switch');
+  assert.equal(st.kbOpen, true, 'kb-open is back with the keyboard');
+  assert.equal(st.appH, '358px', 'the shell is sized to the visible height again');
+  assert.equal(await sheetOpen(page), true, 'the sheet class survives the app switch');
+  assert.equal(await sheetVisible(page), true, 'the sheet is visible after the app switch');
+  assert.equal(await section(page), 'type', 'the sheet is still on Type');
+  assert.equal(await ariaExpanded(page), 'true', 'aria-expanded is still true');
+  await page.keyboard.type('ok');
+  assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'ok',
+    'typing still reaches the prompt after the app switch');
+});
+
+test('the sheet left open with the keyboard dismissed survives a background/foreground (live Run B)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await openSheet(page);
+  await setViewport(page, { innerHeight: 844, height: 358, offsetTop: 0 });
+  await page.waitForTimeout(400);
+  assert.equal((await kbState(page)).kbOpen, true, 'keyboard up first');
+  // Accessory Done: keyboard down, sheet back to its full tabbed state.
+  await setViewport(page, { innerHeight: 844, height: 844, offsetTop: 0 });
+  await page.waitForTimeout(400);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, false, 'dismissal drops kb-open');
+  assert.equal(st.appH, '844px', 'dismissal restores the layout height');
+  assert.equal(await sheetOpen(page), true, 'the sheet stays open after dismissal');
+  assert.equal(await sheetVisible(page), true, 'the tabbed sheet is visible after dismissal');
+  assert.equal(await ariaExpanded(page), 'true', 'aria-expanded stays true');
+  // Background then foreground with nothing else happening: the state must be exactly as left.
+  await setDocVisibility(page, 'hidden');
+  await page.waitForTimeout(250);
+  await setDocVisibility(page, 'visible');
+  await page.waitForTimeout(400);
+  st = await kbState(page);
+  assert.equal(st.kbOpen, false, 'kb-open is still off after the app switch');
+  assert.equal(st.appH, '844px', 'the shell keeps the layout height');
+  assert.equal(await sheetOpen(page), true, 'the sheet class survives the app switch');
+  assert.equal(await sheetVisible(page), true, 'the tabbed sheet is still visible');
+  assert.equal(await section(page), 'type', 'the sheet is still on Type');
+  assert.equal(await ariaExpanded(page), 'true', 'aria-expanded is still true');
+  // The sheet's own tabs still work after the switch, and switching back to Type focuses the prompt.
+  await go(page, 'keys');
+  await go(page, 'type');
+  assert.equal(await textFocused(page), true, 'the Type tab still focuses the prompt bar after the app switch');
 });
