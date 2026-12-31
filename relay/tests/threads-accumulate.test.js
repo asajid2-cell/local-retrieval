@@ -208,3 +208,102 @@ test('hydration merge leaves one shared tail and appends only newer local turns'
   const r = s.MuxThreads.mergeHistory(server, local, { keep: 2000, keepChars: 1000000, nextId: () => 'n' + Math.random() });
   assert.deepEqual(Array.from(r.msgs, m => m.text), ['older one', 'older two', 'shared tail', 'newer tail']);
 });
+
+test('HAR-56 no silent overwrite: interior same-role edits and long shared prefixes preserve both turns', () => {
+  const s = harness();
+  const A = msg('assistant', '● A message'); const C = msg('assistant', '● C message');
+  const r1 = s.MuxThreads.mergeHistory([A, msg('user', '❯ old question'), C], [A, msg('user', '❯ new question'), C], { keep: 2000, keepChars: 1000000, nextId: () => 'i' + Math.random() });
+  const texts = Array.from(r1.msgs, m => m.text);
+  assert.ok(texts.includes('❯ old question'), 'the old question is never overwritten by a fuzzy interior match');
+  assert.ok(texts.includes('❯ new question'), 'the new question is appended');
+  const prefix = 'y'.repeat(140);
+  const l1 = msg('assistant', '● ' + prefix + ' ONE'); const l2 = msg('assistant', '● ' + prefix + ' TWO');
+  const r2 = s.MuxThreads.mergeHistory([l1, C], [l2, C], { keep: 2000, keepChars: 1000000, nextId: () => 'j' + Math.random() });
+  const texts2 = Array.from(r2.msgs, m => m.text);
+  assert.ok(texts2.some(t => /ONE/.test(t)) && texts2.some(t => /TWO/.test(t)), 'long shared-prefix messages both survive');
+});
+
+test('HAR-56 clipped-fragment skip requires explicit clipping metadata', () => {
+  const s = harness();
+  const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
+  const genuine = { role: 'text', lead: '', text: 'A genuine unled paragraph that must never be dropped by clipping logic.' };
+  const r = s.MuxThreads.mergeHistory([A, C], [genuine, A, C], { keep: 2000, keepChars: 1000000, nextId: () => 'k' + Math.random() });
+  assert.ok(Array.from(r.msgs, m => m.text).some(t => /genuine unled paragraph/.test(t)), 'unled genuine text is preserved');
+  const clipped = { role: 'text', lead: '', text: 'old tail … 9 earlier lines hidden', clipped: true };
+  const base = s.accumulate(liveScreen(0));
+  const raw = liveScreen(0);
+  assert.equal(raw[0].clipped, true, 'real captured fragment has explicit clipped metadata');
+  const r2 = s.MuxThreads.mergeHistory(base, raw.slice(1), { keep: 2000, keepChars: 1000000, nextId: () => 'l' + Math.random() });
+  assert.equal(r2.msgs.length, base.length, 'a proven clipped fragment scrolled off does not append duplicates');
+});
+
+test('HAR-56 reconcileHistory handles server-ahead/local-older and server-older/local-newer without duplicates', () => {
+  const s = harness();
+  const mk = (role, text) => msg(role, text);
+  const B = mk('assistant', '● B'), C = mk('assistant', '● C'), D = mk('assistant', '● D'), A = mk('assistant', '● A');
+  const older = s.MuxThreads.reconcileHistory([B, C, D], [A, B, C], { nextId: () => 'r' + Math.random() });
+  assert.deepEqual(Array.from(older.msgs, m => m.text), ['● A', '● B', '● C', '● D'], 'local older prefix is prepended to server history');
+  const newer = s.MuxThreads.reconcileHistory([A, B, C], [B, C, D], { nextId: () => 'r' + Math.random() });
+  assert.deepEqual(Array.from(newer.msgs, m => m.text), ['● A', '● B', '● C', '● D'], 'local newer continuation is appended to server history');
+  const contains = s.MuxThreads.reconcileHistory([A, B, C, D], [B, C], { nextId: () => 'r' + Math.random() });
+  assert.deepEqual(Array.from(contains.msgs, m => m.text), ['● A', '● B', '● C', '● D'], 'local slice never duplicates server history');
+});
+
+test('HAR-56 repeated genuine turns are retained (no global dedupe)', () => {
+  const s = harness();
+  const live = [msg('assistant', '● same'), msg('user', '❯ same'), msg('assistant', '● same')];
+  const out = s.accumulate(live);
+  assert.equal(out.length, 3, 'three genuinely repeated turns stay three');
+});
+
+test('HAR-56 header-only thinking transitions to its body in place at the tail', () => {
+  const s = harness();
+  const A = msg('assistant', '● A');
+  const header = { role: 'thought', lead: '∴', text: '∴ Thinking… 1s · ~12 tokens' };
+  const body = { role: 'thought', lead: '∴', text: '∴ Thinking… 2s · ~45 tokens\n\nLet me check the fixture.' };
+  const first = s.accumulate([A, header]);
+  const out = s.accumulate([A, body]);
+  assert.equal(out.length, first.length, 'the header-only thought becomes its body without duplicating the screen');
+  assert.equal(out.filter(m => /Let me check the fixture/.test(m.text)).length, 1);
+});
+
+test('HAR-56 top-clipped containment never overwrites a fuller recorded message', () => {
+  const s = harness();
+  const full = { role: 'text', lead: '', text: 'First recorded line of the message. This is the clipped tail fragment.' };
+  const clippedTail = { role: 'text', lead: '', text: 'This is the clipped tail fragment.' };
+  const r = s.MuxThreads.mergeHistory([full], [clippedTail], { keep: 2000, keepChars: 1000000, nextId: () => 'm' + Math.random() });
+  assert.equal(r.msgs.length, 1);
+  assert.equal(r.msgs[0].text, full.text, 'the fuller recorded text survives a clipped tail update');
+});
+
+test('HAR-56 Pass 2 skips a proven clipped leading fragment and appends only the new turn', () => {
+  const s = harness();
+  const A = msg('assistant', '● A message'); const C = msg('assistant', '● C message');
+  const live = [{ role: 'text', lead: '', text: '… 4 earlier lines hidden', clipped: true }, A, C, msg('assistant', '● New D')];
+  const r = s.MuxThreads.mergeHistory([A, C], live, { keep: 2000, keepChars: 1000000, nextId: () => 'p' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.deepEqual(texts, ['● A message', '● C message', '● New D']);
+  assert.equal(r.liveStart, 1, 'the clipped head was skipped by Pass 2');
+});
+
+test('HAR-56 progress counters normalize and short user turns do not prefix-collapse', () => {
+  const s = harness();
+  assert.equal(s.MuxThreads.canonicalKey(msg('assistant', '● Running 1 bash command…')),
+    s.MuxThreads.canonicalKey(msg('assistant', '● Ran 3 bash commands…')));
+  assert.equal(s.MuxThreads.canonicalKey(msg('assistant', '● Reading 2 files…')),
+    s.MuxThreads.canonicalKey(msg('assistant', '● Read 2 files…')));
+  const A = msg('assistant', '● A message');
+  const r = s.MuxThreads.mergeHistory([A, msg('user', '❯ Fix 2')], [A, msg('user', '❯ Fix 20')],
+    { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.ok(texts.includes('❯ Fix 2') && texts.includes('❯ Fix 20'), 'short user turns stay distinct');
+});
+
+test('HAR-56 quoted telemetry in a message body survives mergeHistory', () => {
+  const s = harness();
+  const body = '● Please explain 12 in · 13 out · context 1k/2k (50%)';
+  const m = msg('assistant', body);
+  const r = s.MuxThreads.mergeHistory([m], [m], { keep: 2000, keepChars: 1000000, nextId: () => 'q' + Math.random() });
+  assert.equal(r.msgs.length, 1);
+  assert.equal(r.msgs[0].text, body, 'mergeHistory does not strip quoted telemetry from a real message');
+});

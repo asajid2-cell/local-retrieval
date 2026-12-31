@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-30-har53-kb-inset-r2';</script>
+<script>window.__muxBuild='2026-12-30-har56-live-dedupe-r1';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -1680,9 +1680,11 @@ function accumulateThreads(live, accKey){
   // conversation, so a suffix of the record is aligned with a prefix/run of the current screen; matching
   // tolerates streaming growth and volatile status/thought counters, and drops transient spinner chrome
   // before it can become history. Stable ids survive in-place updates so the DOM diff keeps open details.
-  const merged=(window.MuxThreads && MuxThreads.mergeHistory)
-    ? MuxThreads.mergeHistory(st.msgs, live, { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) })
-    : null;
+  if(!(window.MuxThreads && MuxThreads.mergeHistory)){
+    console.error('threads: MuxThreads.mergeHistory missing (segmenter build mismatch); refusing to merge live frames');
+    return st.msgs.length ? st.msgs : live;
+  }
+  const merged=MuxThreads.mergeHistory(st.msgs, live, { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) });
   if(merged && Array.isArray(merged.msgs)) st.msgs=merged.msgs;
   if(!st.msgs.length) return live;
   // The list is bounded by mergeHistory; collapse/group remain render-only labels over the clean record.
@@ -1707,18 +1709,20 @@ function hydrateThreadHistory(accKey, leafKey){
     // observations build a clean v2 record; the old record is archived server-side and Transcript remains
     // the complete conversation archive.
     if(!(Number(d.schemaVersion)>=2)) return;
-    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || d.leaves.find(l=>l.key==='') || null;
+    // Never import an unknown-leaf bucket into a named leaf: match the exact leaf key only.
+    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || null;
     if(!leaf || !Array.isArray(leaf.messages) || !leaf.messages.length) return;
     const st=threadAccum[accKey] || (threadAccum[accKey]={msgs:[]});
     const cleanIncoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
-    // Server history is the older record; whatever this page observed is a newer tail, merged with the same
-    // shared rule instead of blindly prepending a second copy of the same turns.
-    if(window.MuxThreads && MuxThreads.mergeHistory){
-      const merged=MuxThreads.mergeHistory(cleanIncoming, st.msgs||[], { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) });
-      st.msgs=merged.msgs||st.msgs||[];
-    } else {
-      st.msgs=cleanIncoming.concat(st.msgs||[]);
+    if(!(window.MuxThreads && MuxThreads.reconcileHistory)){
+      console.error('threads: MuxThreads.reconcileHistory missing (segmenter build mismatch); refusing to hydrate');
+      return;
     }
+    // Server history is authoritative, but the page may have observed older or newer turns independently.
+    // Reconcile with a proven overlap in either direction instead of blindly prepending both lists.
+    const rec=MuxThreads.reconcileHistory(cleanIncoming, st.msgs||[], { nextId:()=> (st.nextId = (st.nextId|0)+1) });
+    st.msgs=rec.msgs||st.msgs||[];
+    if(rec.orphans && rec.orphans.length) st.hydrationOrphans=rec.orphans;
     // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
     if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
   }).catch(()=>{ threadHydrated[accKey]='done'; });

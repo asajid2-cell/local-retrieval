@@ -15,6 +15,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 if (typeof global.window === 'undefined') global.window = global;
 require('./public/threads.js');
@@ -49,6 +50,41 @@ function createThreadStore(stateDir) {
 
   function fileFor(name) { return path.join(dir, safeName(name) + '.json'); }
 
+  function legacyArchiveFiles(name) {
+    const prefix = safeName(name) + '.legacy-v1';
+    try {
+      return fs.readdirSync(dir).filter(f => f.startsWith(prefix) && f.endsWith('.json')).sort();
+    } catch { return []; }
+  }
+
+  // Archive a v1 file with a collision-safe identity and verify the durable copy before the active file is
+  // replaced. Any failure throws; callers must leave the original file untouched (fail closed).
+  function archiveLegacy(name, rawText) {
+    const file = fileFor(name);
+    const base = file.replace(/\.json$/, '.legacy-v1.json');
+    let target = base;
+    if (fs.existsSync(target)) {
+      if (fs.readFileSync(target, 'utf8') === rawText) return target;
+      const hash = crypto.createHash('sha256').update(rawText).digest('hex').slice(0, 12);
+      target = file.replace(/\.json$/, '.legacy-v1-' + hash + '.json');
+      if (fs.existsSync(target)) {
+        if (fs.readFileSync(target, 'utf8') === rawText) return target;
+        target = file.replace(/\.json$/, '.legacy-v1-' + hash + '-' + Date.now() + '.json');
+      }
+    }
+    const tmp = target + '.tmp-' + process.pid;
+    try {
+      fs.writeFileSync(tmp, rawText, 'utf8');
+      fs.renameSync(tmp, target);
+    } catch (error) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      throw error;
+    }
+    const check = fs.readFileSync(target, 'utf8');
+    if (check !== rawText) throw new Error('legacy archive verification failed');
+    return target;
+  }
+
   function load(name) {
     let entry = sessions.get(name);
     if (entry && entry.loaded) return entry;
@@ -56,17 +92,26 @@ function createThreadStore(stateDir) {
     let migrated = false;
     const file = fileFor(name);
     try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!fs.existsSync(file)) {
+        entry.loaded = true;
+        sessions.set(name, entry);
+        return entry;
+      }
+      const rawText = fs.readFileSync(file, 'utf8');
+      const raw = JSON.parse(rawText);
       const legacy = !(Number(raw && raw.schemaVersion) >= SCHEMA_VERSION);
-      if (legacy && fs.existsSync(file)) {
+      if (legacy) {
         // Old v1 stores were polluted by whole-screen duplicate appends and lack provenance to separate
-        // legitimate repeated turns safely. Archive the raw record read-only, and start a clean v2 active
-        // history from fresh observations (Transcript remains the full authoritative archive).
-        const legacyFile = file.replace(/\.json$/, '.legacy-v1.json');
-        if (!fs.existsSync(legacyFile)) {
-          try { fs.copyFileSync(file, legacyFile); } catch {}
+        // legitimate repeated turns safely. Archive the raw record read-only and verify it before starting
+        // a clean v2 active history from fresh observations. If the archive cannot be verified, fail closed:
+        // keep the original file untouched and do not write a v2 replacement.
+        try {
+          entry.legacyFile = archiveLegacy(name, rawText);
+          migrated = true;
+        } catch (error) {
+          entry.legacyError = error && error.message ? error.message : String(error);
+          console.error('[threads] legacy archive failed for ' + name + ': ' + entry.legacyError);
         }
-        migrated = true;
       } else if (raw && raw.leaves && typeof raw.leaves === 'object') {
         for (const [key, leaf] of Object.entries(raw.leaves)) {
           if (!leaf || !Array.isArray(leaf.msgs)) continue;
@@ -79,7 +124,9 @@ function createThreadStore(stateDir) {
           entry.leaves.set(key, { msgs, nextId: maxId });
         }
       }
-    } catch {}
+    } catch (error) {
+      entry.loadError = error && error.message ? error.message : String(error);
+    }
     entry.loaded = true;
     sessions.set(name, entry);
     if (migrated) {
@@ -146,6 +193,7 @@ function createThreadStore(stateDir) {
     if (!live.length) return false;
     const key = activeLeafKey(screen.chrome);
     const entry = load(name);
+    if (entry.legacyError) return false;   // fail closed: never write over an unarchived v1 file
     let leaf = entry.leaves.get(key);
     if (!leaf) { leaf = { msgs: [], nextId: 0 }; entry.leaves.set(key, leaf); }
     if (!merge(leaf, live)) return false;
@@ -159,7 +207,30 @@ function createThreadStore(stateDir) {
     for (const [key, leaf] of entry.leaves) {
       leaves.push({ key, messages: leaf.msgs.map(m => ({ id: m.id, role: m.role, lead: m.lead || '', text: m.text, kind: m.kind || 'text' })) });
     }
-    return { name, build: MuxThreads.BUILD, schemaVersion: SCHEMA_VERSION, leaves };
+    const archived = legacyArchiveFiles(name);
+    return {
+      name, build: MuxThreads.BUILD,
+      schemaVersion: entry.legacyError ? 1 : SCHEMA_VERSION,
+      legacyArchived: archived.length > 0,
+      legacyError: entry.legacyError || undefined,
+      leaves,
+    };
+  }
+
+  function legacy(name) {
+    const files = legacyArchiveFiles(name);
+    if (!files.length) return null;
+    return {
+      name,
+      archived: true,
+      note: 'Read-only v1 archive preserved because the old store contained repeated repaint snapshots. '
+        + 'Active Live history starts clean; Transcript is the full authoritative conversation archive.',
+      records: files.map(f => {
+        let data = null;
+        try { data = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch {}
+        return { file: f, data };
+      }),
+    };
   }
 
   function reset(name) {
@@ -179,7 +250,7 @@ function createThreadStore(stateDir) {
     return { sessions: sessions.size, bytes };
   }
 
-  return { observe, list, reset, persist, stats };
+  return { observe, list, legacy, reset, persist, stats };
 }
 
 module.exports = { createThreadStore, MuxThreads };

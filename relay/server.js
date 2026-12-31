@@ -1334,6 +1334,15 @@ app.get('/api/threads/:name', (req, res) => {
   res.json(threadStore.list(name));
 });
 
+// Read-only access path for a v1 record archived during the HAR-56 clean migration.
+app.get('/api/threads/:name/legacy', (req, res) => {
+  const name = strictMuxName(req.params.name);
+  if (!name) return res.status(400).json({ error: 'invalid session name' });
+  const body = threadStore.legacy(name);
+  if (!body) return res.status(404).json({ error: 'no legacy archive for this session' });
+  res.json(body);
+});
+
 // FLEET GLANCE: one request answers "what is every session doing right now" — every /api/sessions row
 // plus a hard-bounded tail snippet. Snippets ride the same muxd tail command as the per-session
 // preview, so they are terminal truth (muxd signs them; the trusted-origin client verifies the sig we

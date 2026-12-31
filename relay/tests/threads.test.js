@@ -537,4 +537,33 @@ test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and trans
   const activeThought = { role: 'thought', text: '∴ Thinking… 4s · ~422 tokens\n\nVerified: zip matches.' };
   const tickThought = { role: 'thought', text: '∴ Thinking… 6s · ~510 tokens\n\nVerified: zip matches.' };
   assert.equal(T.canonicalKey(activeThought), T.canonicalKey(tickThought), 'thought timer/token counters do not change identity');
+  assert.equal(screen.messages[0].clipped, true, 'the captured top fragment carries explicit clipped metadata');
+  const unled = T.inspectScreen([row('  A genuine unled paragraph with no clipping marker.', false, 0)], 'normal');
+  assert.ok(!unled.messages[0].clipped, 'role text without a clipping marker is not marked clipped');
+});
+
+test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a real message', () => {
+  const T = load();
+  const rows = [
+    row('⏺ Here is the telemetry you asked about:', false, 0),
+    row('  Please explain 12 in · 13 out · context 1k/2k (50%)', false, 1),
+    row('', false, 2),
+    row('⏺ Second answer:', false, 3),
+    row('  Please explain 12 in · 13 out · context 1k/2k (50%)', false, 4),
+  ];
+  const screen = T.inspectScreen(rows, 'normal');
+  const text = screen.messages.map(m => m.text).join('\n');
+  assert.equal((text.match(/Please explain 12 in · 13 out · context 1k\/2k \(50%\)/g) || []).length, 2,
+    'quoted telemetry in message bodies survives the bottom chrome gate');
+  assert.equal(T.isGatewayFooterRow('  Please explain 12 in · 13 out · context 1k/2k (50%)'), false,
+    'the telemetry regex is anchored to the chrome-row shape, not an unanchored substring');
+  assert.equal(T.isGatewayFooterRow('gh    3    1.3k in · 453 out · context 242.9k/450k (54%) · 207.1k left'), true);
+});
+
+test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {
+  const T = load();
+  const prefix = 'x'.repeat(130);
+  const a = { role: 'assistant', text: '● ' + prefix + ' ALPHA ending' };
+  const b = { role: 'assistant', text: '● ' + prefix + ' BETA ending' };
+  assert.notEqual(T.canonicalKey(a), T.canonicalKey(b), 'messages sharing a long prefix remain distinct');
 });

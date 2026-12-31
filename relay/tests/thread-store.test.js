@@ -218,4 +218,28 @@ test('HAR-56 relay store: polluted v1 record is archived read-only and active hi
   const reloaded = createThreadStore(dir);
   const after = (reloaded.list('tab-legacy').leaves || []).flatMap(l => l.messages);
   assert.equal(after.length, clean.length, 'clean record survives a restart');
+  const legacy = store.legacy('tab-legacy');
+  assert.equal(legacy && legacy.archived, true, 'legacy archive has a read-only access path');
+  assert.ok(legacy.records.some(r => r.file === 'tab-legacy.legacy-v1.json' && r.data), 'legacy endpoint data is preserved');
+});
+
+test('HAR-56 relay store: archive failure fails closed and never overwrites the only v1 copy', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-legacy-fail-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  const file = path.join(threadsDir, 'tab-fail.json');
+  fs.writeFileSync(file, raw);
+  // Force the archive target to be a directory so the backup cannot be created.
+  fs.mkdirSync(path.join(threadsDir, 'tab-fail.legacy-v1.json'));
+  const store = createThreadStore(dir);
+  const listed = store.list('tab-fail');
+  assert.equal(listed.schemaVersion, 1, 'unarchived legacy store is not advertised as clean v2');
+  assert.ok(listed.legacyError, 'the archive failure is surfaced');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'original v1 file is untouched after failed archive');
+  assert.equal(store.observe('tab-fail', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols), false,
+    'observations fail closed while the archive cannot be verified');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'no write replaces the original after failed archive');
 });
