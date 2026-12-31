@@ -323,6 +323,12 @@ test('HAR-56 revisionMatch rejects same-heading different bodies and preserves b
   const texts = Array.from(r.msgs, m => m.text);
   assert.ok(texts.includes('● Summary\nOld result'), 'the old substantive body survives');
   assert.ok(texts.includes('● Summary\nNew result'), 'the new substantive body is preserved');
+  const allow = msg('assistant', '● Summary\nAllow Alice');
+  const deny = msg('assistant', '● Summary\nDo not allow Alice');
+  const rd = s.MuxThreads.mergeHistory([allow], [deny], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const dt = Array.from(rd.msgs, m => m.text);
+  assert.ok(dt.includes('● Summary\nAllow Alice') && dt.includes('● Summary\nDo not allow Alice'),
+    'an inserted negation is a rewrite, not a streaming revision');
   const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
   const interior = s.MuxThreads.mergeHistory([A, oldMsg, C], [A, newMsg, C], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
   const it = Array.from(interior.msgs, m => m.text);
@@ -343,6 +349,10 @@ test('HAR-56 reconcileHistory keeps the fuller body and local id for streaming o
     'server fuller body is retained when local is shorter');
   const incompatible = s.MuxThreads.reconcileHistory([A, msg('assistant', '● Old reply')], [A, msg('assistant', '● Different reply')], { nextId: () => 'n' + Math.random() });
   assert.ok(incompatible.orphans.length > 0, 'incompatible local history is preserved as orphans rather than lost');
+  const user20 = msg('user', '❯ Fix 20'); const user2 = msg('user', '❯ Fix 2');
+  const ru = s.MuxThreads.reconcileHistory([A, user20], [A, user2], { nextId: () => 'n' + Math.random() });
+  assert.ok(ru.msgs.some(m => /Fix 20/.test(m.text)), 'server user turn is preserved');
+  assert.ok(ru.orphans.some(m => /Fix 2/.test(m.text)), 'short local user turn is not prefix-collapsed into the server user turn');
 });
 
 test('HAR-56 animated ASCII-star TUI spinners and leaf/fleet footer rows do not flood live history', () => {

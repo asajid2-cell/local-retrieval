@@ -537,6 +537,12 @@ test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and trans
     'middle-dot animated TUI spinner is a status row');
   assert.equal(T.classify('* Note: plain markdown bullet').kind, 'body',
     'ordinary markdown bullet without an immediate activity ellipsis stays body');
+  assert.equal(T.classify('* Note… this is a substantive warning').kind, 'body',
+    'markdown warning with ellipsis is not spinner chrome');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Note… this is a substantive warning' }), false,
+    'substantive markdown warning is never transient spinner content');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Working…\n\n42' }), false,
+    'numeric-only continuation content immediately under a spinner is preserved');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '* Pontificating…     28      74 0' }), true,
     'animated TUI spinner with redraw counter remnants is transient');
   assert.equal(T.isTransientSpinner({ role: 'status', text: '✶ Pontificating…    41    6 1\n\n\n\n\n\n0' }), true,

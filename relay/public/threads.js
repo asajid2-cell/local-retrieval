@@ -43,9 +43,11 @@
   var SPINNER_GLYPH_RE = /^[\s]*[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+\S/;
   var SPINNER = /^\s*(?:[\u2722\u2727\u2733\u2735\u2736\u273a\u273b\u273c\u273d\u2217\u2800-\u28ff\u25dc-\u25df\u25f4-\u25f7\u25d0-\u25d3]\s+.*(?:\u2026|\.\.\.|\((?:esc|ctrl\+c)\s+to\s+interrupt\b)|.*\((?:esc|ctrl\+c)\s+to\s+interrupt\b)/i;
   // Some live TUI frames animate the activity word behind an ASCII star or middle dot, e.g.
-  // "* Pontificating…     28  74 0". Require the capitalized single activity word ending in an ellipsis
-  // so an ordinary markdown bullet ("* Note…") is not reclassified as chrome.
-  var SPINNER_DOT_RE = /^\s*[*\u00b7]\s+[A-Z][A-Za-z-]*(?:\u2026|\.\.\.)/;
+  // "* Pontificating…     28  74 0" or "* Waddling… thinking with high effort 938 in · …". Require the
+  // capitalized single activity word ending in an ellipsis AND an independent activity-chrome tail
+  // (numeric counters/telemetry/thinking hint/end-of-line), so a markdown warning ("* Note… this is
+  // substantive") is never reclassified as spinner chrome.
+  var SPINNER_DOT_RE = /^\s*[*\u00b7]\s+[A-Z][A-Za-z-]*(?:\u2026|\.\.\.)(?:\s*$|\s*[\d\s()·.*✶✢✽✳✻✺∗…]+$|\s*.*(?:\b\d+\s+in\s*·|thinking with|tok\/s|\b\d+(?:\.\d+)?[kKmM]?\s+tokens\b|\btotal\b|\(\d+s\b))/;
   function isSpinnerLine(text) {
     var t = String(text || '');
     return SPINNER.test(t) || SPINNER_DOT_RE.test(t);
@@ -361,15 +363,15 @@
     var lines = String(m.text || '').split('\n');
     var head = lines[0] || '';
     if (!isSpinnerLine(head) && !/\((?:esc|ctrl\+c)\s+to\s+interrupt/i.test(head)) return false;
-    // A spinner frame may carry no substantive body. Ornament-only fragments (counters/blank padding
-    // emitted while a TUI redraws its activity line) are not content; a genuine line under the spinner
-    // (for example a peer message) still vetoes dropping it.
+    // A spinner frame may carry no substantive body. Redraw counter remnants separated by a multi-row
+    // blank gap are chrome; a genuine continuation line (including numeric-only content immediately
+    // under the spinner) still vetoes dropping it.
+    var blankRun = 0;
     for (var i = 1; i < lines.length; i++) {
       var line = lines[i];
-      if (!line.trim()) continue;
-      if (isGatewayFooterRow(line)) continue;
-      if (isTelemetryRemainder(line)) continue;
-      if (/^[\s\d()·*✶✢✽✳✻✺∗∗…]+$/.test(line)) continue;
+      if (!line.trim()) { blankRun++; continue; }
+      if (isGatewayFooterRow(line) || isTelemetryRemainder(line)) { blankRun = 0; continue; }
+      if (blankRun >= 2 && /^[\s\d()·*✶✢✽✳✻✺∗∗…]+$/.test(line)) { blankRun = 0; continue; }
       return false;
     }
     return true;
@@ -883,17 +885,6 @@
     return collapseWs(stripLeadGlyph(String((m && m.text) || '')
       .replace(/(?:…|\.\.\.)?\s*\d+\s+earlier lines hidden/ig, '')));
   }
-  // A clipped leading fragment may only be skipped when a recently recorded fuller message already
-  // contains it. Otherwise it is new (possibly partial) content and must stay visible.
-  function fragmentRecorded(frag, rec) {
-    if (!frag || frag.length < 16) return false;
-    var start = Math.max(0, rec.length - 12);
-    for (var i = start; i < rec.length; i++) {
-      var full = collapseWs(stripLeadGlyph(String((rec[i] && rec[i].text) || '')));
-      if (full.indexOf(frag) >= 0) return true;
-    }
-    return false;
-  }
   function slotMatches(recMsg, liveMsg, opts) {
     if (!recMsg || !liveMsg) return false;
     var rr = recMsg.role || 'text', lr = liveMsg.role || 'text';
@@ -948,9 +939,9 @@
     return collapseWs(stripLeadGlyph(nl < 0 ? t : t.slice(0, nl)));
   }
   // In-place streaming revision: same role and same opening line, with the rest of the frame matching
-  // exactly. This preserves the established streaming-reply contract (a body grows/changes in the same
-  // turn) without allowing an arbitrary same-role interior substitution (a different opening line never
-  // qualifies).
+  // exactly. Continuity is proven at LINE granularity: every existing non-empty body line must survive
+  // unchanged and in order, and at least one new line must be added. A same-heading rewrite that inserts
+  // a negation inside a line ("Allow Alice" -> "Do not allow Alice") does not qualify.
   function revisionMatch(recMsg, liveMsg) {
     if (!recMsg || !liveMsg) return false;
     var rr = recMsg.role || 'text', lr = liveMsg.role || 'text';
@@ -958,18 +949,14 @@
     if (rr !== 'assistant' && rr !== 'tool') return false;
     var fl = firstLineKey(recMsg);
     if (!fl || fl !== firstLineKey(liveMsg)) return false;
-    var oldLines = String(recMsg.text || '').split('\n');
-    var newLines = String(liveMsg.text || '').split('\n');
-    var oldBody = collapseWs(oldLines.slice(1).join(' '));
-    var newBody = collapseWs(newLines.slice(1).join(' '));
-    if (!oldBody || newBody.length <= oldBody.length) return false;
-    // Continuity proof: every existing body word must survive in order in the new body (a pure
-    // insertion/growth). A different body that replaces or drops words is not a streaming revision.
-    var ow = oldBody.toLowerCase().split(/\s+/).filter(Boolean);
-    var nw = newBody.toLowerCase().split(/\s+/).filter(Boolean);
+    var oldLines = String(recMsg.text || '').split('\n').slice(1).map(collapseWs).filter(Boolean);
+    var newLines = String(liveMsg.text || '').split('\n').slice(1).map(collapseWs).filter(Boolean);
+    if (!oldLines.length || newLines.length <= oldLines.length) return false;
     var j = 0;
-    for (var i = 0; i < nw.length && j < ow.length; i++) if (nw[i] === ow[j]) j++;
-    return j === ow.length;
+    for (var i = 0; i < newLines.length && j < oldLines.length; i++) {
+      if (newLines[i] === oldLines[j]) j++;
+    }
+    return j === oldLines.length;
   }
   function isSpinnerDebris(m) {
     if (!m) return false;
@@ -1072,7 +1059,7 @@
         var growIdx = -1, okG = true;
         for (var ig = 0; ig < kg; ig++) {
           if (slotMatches(base[R - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === kg - 1 })) continue;
-          if (growIdx < 0 && (growthMatch(base[R - kg + ig], live[ig]) || revisionMatch(base[R - kg + ig], live[ig]))) {
+          if (growIdx < 0 && (growthMatch(base[R - kg + ig], live[ig]) || (kg >= 2 && revisionMatch(base[R - kg + ig], live[ig])))) {
             growIdx = ig; continue;
           }
           okG = false; break;
@@ -1081,10 +1068,14 @@
       }
     }
     // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
-    // proven to belong to an already-recorded fuller message.
-    if (!found.k && M >= 2 && isClippedFragment(live[0])
-        && fragmentRecorded(clippedFragmentText(live[0]), base)) {
+    // proven to belong to the specific recorded message immediately before the aligned overlap.
+    if (!found.k && M >= 2 && isClippedFragment(live[0])) {
+      var fragText = clippedFragmentText(live[0]);
       for (var k2 = Math.min(R, M - 1); k2 >= 1; k2--) {
+        var prevIdx = R - k2 - 1;
+        if (prevIdx < 0) continue;
+        var prevNorm = collapseWs(stripLeadGlyph(String((base[prevIdx] && base[prevIdx].text) || '')));
+        if (!fragText || fragText.length < 16 || prevNorm.indexOf(fragText) < 0) continue;
         var ok2 = true;
         for (var i2 = 0; i2 < k2; i2++) {
           if (!slotMatches(base[R - k2 + i2], live[1 + i2], { isHead: i2 === 0, isTail: i2 === k2 - 1 })) { ok2 = false; break; }
@@ -1149,8 +1140,10 @@
     }
     function compatiblePair(a, b) {
       if (strictPair(a, b)) return true;
+      var ra = a.role || 'text', rb = b.role || 'text';
+      if (ra === 'user' || ra === 'peer' || rb === 'user' || rb === 'peer') return false;
       if (fragmentContainedIn(a, b) || fragmentContainedIn(b, a)) return true;
-      if ((a.role || 'text') !== (b.role || 'text')) return false;
+      if (ra !== rb) return false;
       var ta = textForMatch(a), tb = textForMatch(b);
       if (ta && tb) {
         if (tb.indexOf(ta) === 0 || ta.indexOf(tb) === 0) return true;

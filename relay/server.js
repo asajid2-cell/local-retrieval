@@ -60,7 +60,13 @@ function forgetObserver(name) {
 }
 function observeThreadsSoon(name, cols) {
   if (!screenModel.available() || !name) return;
-  if (threadObserveTimers.has(name)) return;
+  const now = Date.now();
+  const prev = threadObserveTimers.get(name);
+  const firstAt = (prev && prev._firstAt) || now;
+  if (prev) clearTimeout(prev);
+  // Trailing debounce bounded at 2s: a repaint burst is observed once it goes quiet (settled screen), while
+  // sustained output still gets periodic observations instead of starving forever.
+  const delay = Math.max(0, Math.min(800, 2000 - (now - firstAt)));
   const timer = setTimeout(() => {
     threadObserveTimers.delete(name);
     screenModel.drain(name, alive => {
@@ -69,7 +75,8 @@ function observeThreadsSoon(name, cols) {
         console.error('[threads] observe failed for ' + name + ': ' + (error && error.message));
       }
     });
-  }, 800);
+  }, delay);
+  timer._firstAt = firstAt;
   if (timer.unref) timer.unref();
   threadObserveTimers.set(name, timer);
 }

@@ -1699,17 +1699,29 @@ function accumulateThreads(live, accKey){
 // drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
 const threadHydrated={};
 const threadBucketEpoch={};
-function renderHydrationOrphans(host, st){
+const threadOrphanOpen={};
+const threadOrphanSig={};
+function renderHydrationOrphans(host, st, accKey){
   if(!host) return;
-  host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
   const or=st && st.hydrationOrphans;
-  if(!or || !or.length) return;
+  if(!or || !or.length){
+    host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
+    delete threadOrphanSig[accKey];
+    return;
+  }
+  const sig=or.length+'|'+or.map(m=>String(m.id||'')+':'+String(m.text||'').length).join(',');
+  if(host.querySelector('.th-orphans') && threadOrphanSig[accKey]===sig) return;
+  threadOrphanSig[accKey]=sig;
+  host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
   const det=document.createElement('details'); det.className='th-orphans';
+  if(threadOrphanOpen[accKey]) det.open=true;
+  det.addEventListener('toggle',()=>{ threadOrphanOpen[accKey]=det.open; });
   const sum=document.createElement('summary');
-  sum.textContent='Earlier local history not in server record ('+or.length+' messages)';
+  sum.textContent='Earlier local history not in server record ('+or.length+' messages; kept in this page only — reload discards unmatched local turns)';
   det.appendChild(sum);
   const body=document.createElement('div'); body.className='th-orphans-body';
-  for(const m of or.slice(-50)){
+  body.style.maxHeight='260px'; body.style.overflow='auto';
+  for(const m of or){
     const p=document.createElement('div'); p.className='th-orphan-msg'; p.textContent=String(m.text||'');
     body.appendChild(p);
   }
@@ -1717,13 +1729,18 @@ function renderHydrationOrphans(host, st){
   host.insertBefore(det, host.firstChild);
 }
 function hydrateThreadHistory(accKey, leafKey){
-  if(!current || threadHydrated[accKey]) return;
-  threadHydrated[accKey]='pending';
-  const sessionName=current;
+  if(!current) return;
   const bucketEpoch=threadBucketEpoch[accKey]||0;
+  const prev=threadHydrated[accKey];
+  if(prev && prev.epoch===bucketEpoch && (prev.state==='pending' || prev.state==='done')) return;
+  threadHydrated[accKey]={ state:'pending', epoch:bucketEpoch };
+  const sessionName=current;
   fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>r.ok?r.json():null).then(d=>{
-    threadHydrated[accKey]='done';
-    if((threadBucketEpoch[accKey]||0)!==bucketEpoch) return;   // stale bucket incarnation
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch){
+      if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+      return;   // stale bucket incarnation: never mark the new incarnation done
+    }
+    threadHydrated[accKey]={ state:'done', epoch:bucketEpoch };
     if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
     // Legacy v1 stores are polluted by repeated whole-screen appends; never hydrate them. Fresh live
     // observations build a clean v2 record; the old record is archived server-side and Transcript remains
@@ -1747,7 +1764,9 @@ function hydrateThreadHistory(accKey, leafKey){
     if(rec.orphans && rec.orphans.length) st.hydrationOrphans=rec.orphans;
     // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
     if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
-  }).catch(()=>{ threadHydrated[accKey]='done'; });
+  }).catch(()=>{
+    if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+  });
 }
 
 // ---- the conversation surface's own controls -------------------------------------------------------
@@ -2615,7 +2634,7 @@ function renderThreads(force){
     cached.push(node);
   }
   threadNodes[accKey]=cached;
-  renderHydrationOrphans(host, threadAccum[accKey]);
+  renderHydrationOrphans(host, threadAccum[accKey], accKey);
   if(win.end<msgs.length){
     const more=msgs.length-win.end;
     const maxStart=Math.max(0,msgs.length-THREAD_WINDOW);
@@ -2828,25 +2847,31 @@ function threadSafeToRender(){
 // rebuild directly; the render hook stays as a second source for cursor/repaint-driven changes.
 let threadsRenderTimer=0;
 let threadsLastSignalAt=0;
+let threadsFirstSignalAt=0;
 function threadsTermIdle(){
   try{ return !termWriting && !termWriteQueue.length; }catch(e){ return true; }
 }
 function scheduleThreadsRender(){
   if(!threadSafeToRender()) return;
-  // Debounce, not throttle: a TUI repaint arrives as a burst of chunks, and sampling 120ms after the
-  // FIRST chunk catches a half-drawn frame (partial spinner/leafbar fragments). Reset the timer on each
-  // signal so the observed frame is the settled screen after the burst goes quiet.
-  threadsLastSignalAt=Date.now();
+  // Trailing debounce, bounded so a sustained stream still paints: wait for the burst to go quiet and
+  // for xterm's write queue to drain, but never defer a sample more than 600ms past the first signal.
+  const now=Date.now();
+  threadsLastSignalAt=now;
+  if(!threadsFirstSignalAt) threadsFirstSignalAt=now;
   if(threadsRenderTimer) clearTimeout(threadsRenderTimer);
+  const elapsed=now-threadsFirstSignalAt;
+  const delay=Math.max(0, Math.min(180, 600-elapsed));
   const tick=()=>{
     if(chatSurfaceActive() && !threadsTermIdle()){
-      threadsRenderTimer=setTimeout(tick, 80);   // xterm still parsing the burst; wait for queue drain
+      threadsRenderTimer=setTimeout(tick, 50);   // xterm still parsing the burst; wait for queue drain
       return;
     }
     threadsRenderTimer=0;
+    threadsFirstSignalAt=0;
+    threadsLastSignalAt=0;
     renderThreads(false);
   };
-  threadsRenderTimer=setTimeout(tick, 180);
+  threadsRenderTimer=setTimeout(tick, delay);
 }
 // The composer is not a second input channel: it hands text to the SAME path the terminal uses (term.paste
 // -> onData -> send), so the lease checks, mouse-report stripping and signing all still apply. Sending is
