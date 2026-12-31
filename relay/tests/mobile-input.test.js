@@ -541,8 +541,10 @@ test('a panned visual viewport is re-anchored with scrollTo, not by moving the a
   assert.match(wanted, /isMobile\s*\(/, `${impact}: re-anchor is mobile-only`);
   assert.match(wanted, /\.scale/, `${impact}: a pinch (zoom) is the user's and is never re-anchored`);
   assert.match(wanted, /viewportPanned\s*\(/, `${impact}: only a panned viewport is re-anchored (same offsetTop/scrollY test as the inset)`);
-  assert.match(wanted, /sheetSection\s*!==\s*'type'/, `${impact}: re-anchor is scoped to the Type sheet`);
-  assert.match(wanted, /activeElement\s*!==\s*t/, `${impact}: re-anchor is scoped to the focused prompt bar`);
+  assert.match(wanted, /sheetSection\s*===\s*'type'/, `${impact}: re-anchor covers the Type sheet`);
+  assert.match(wanted, /activeElement\s*===\s*\$\(\s*'#sheettext'\s*\)/, `${impact}: re-anchor covers the focused Type prompt bar`);
+  assert.match(wanted, /mobileView\s*===\s*'threads'/, `${impact}: re-anchor covers the mobile Threads view`);
+  assert.match(wanted, /activeElement\s*===\s*\$\(\s*'#threadinput'\s*\)/, `${impact}: re-anchor covers the focused Threads composer`);
   assert.doesNotMatch(wanted, /kb-open/, `${impact}: the re-anchor must not wait for kb-open (the pan is Safari's either way)`);
   for (const [name, code] of [['applyViewport', apply], ['reanchorVisualViewport', ra], ['reanchorWanted', wanted]]) {
     assert.doesNotMatch(code, /marginTop|style\.top\b|transform|paddingBottom/,
