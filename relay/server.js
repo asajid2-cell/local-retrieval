@@ -60,7 +60,13 @@ function forgetObserver(name) {
 }
 function observeThreadsSoon(name, cols) {
   if (!screenModel.available() || !name) return;
-  if (threadObserveTimers.has(name)) return;
+  const now = Date.now();
+  const prev = threadObserveTimers.get(name);
+  const firstAt = (prev && prev._firstAt) || now;
+  if (prev) clearTimeout(prev);
+  // Trailing debounce bounded at 2s: a repaint burst is observed once it goes quiet (settled screen), while
+  // sustained output still gets periodic observations instead of starving forever.
+  const delay = Math.max(0, Math.min(800, 2000 - (now - firstAt)));
   const timer = setTimeout(() => {
     threadObserveTimers.delete(name);
     screenModel.drain(name, alive => {
@@ -69,7 +75,8 @@ function observeThreadsSoon(name, cols) {
         console.error('[threads] observe failed for ' + name + ': ' + (error && error.message));
       }
     });
-  }, 800);
+  }, delay);
+  timer._firstAt = firstAt;
   if (timer.unref) timer.unref();
   threadObserveTimers.set(name, timer);
 }
@@ -1332,6 +1339,15 @@ app.get('/api/threads/:name', (req, res) => {
   const name = strictMuxName(req.params.name);
   if (!name) return res.status(400).json({ error: 'invalid session name' });
   res.json(threadStore.list(name));
+});
+
+// Read-only access path for a v1 record archived during the HAR-56 clean migration.
+app.get('/api/threads/:name/legacy', (req, res) => {
+  const name = strictMuxName(req.params.name);
+  if (!name) return res.status(400).json({ error: 'invalid session name' });
+  const body = threadStore.legacy(name);
+  if (!body) return res.status(404).json({ error: 'no legacy archive for this session' });
+  res.json(body);
 });
 
 // FLEET GLANCE: one request answers "what is every session doing right now" — every /api/sessions row

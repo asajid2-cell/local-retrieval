@@ -134,3 +134,388 @@ test('the record is per session, and a switch starts a new one', () => {
   const a = s.accumulate([msg('assistant', 'only in A')]);
   assert.deepEqual(Array.from(a, m => m.text), ['only in A']);
 });
+
+// HAR-56 reopened regression: the real live screen has mutable spinner/status + thought token counters and
+// gateway footer rows. Replaying the captured 51-row screen across ticks must keep one history, not append
+// the whole visible block per repaint.
+const LIVE_CAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+function liveScreen(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  for (const r of rows) {
+    if (/Nebulizing/.test(r.text)) {
+      r.text = r.text.replace(/\(\d+s\b/, '(' + (49 + tick) + 's').replace(/↓\s*[\d.]+k tokens/, '↓ ' + (2.2 + tick / 10).toFixed(1) + 'k tokens');
+    }
+    if (/Thinking… 4s/.test(r.text)) {
+      r.text = r.text.replace(/4s · ~422 tokens/, (4 + tick) + 's · ~' + (422 + tick * 3) + ' tokens');
+    }
+    if (/in\s*·\s*280 out\s*·\s*context/.test(r.text)) {
+      r.text = r.text.replace(/712 in · 280 out/, (712 + tick) + ' in · ' + (280 + tick) + ' out');
+    }
+  }
+  return sInspect(rows);
+}
+function sInspect(rows) {
+  const sandbox = { window: {} };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'threads.js'), 'utf8'), sandbox);
+  return sandbox.window.MuxThreads.inspectScreen(rows, 'normal', LIVE_CAP.cols).messages;
+}
+
+test('HAR-56 live capture: 50 repaint ticks do not duplicate the visible screen block', () => {
+  const s = harness();
+  const first = s.accumulate(liveScreen(0));
+  const firstIds = Array.from(first, m => m.id);
+  assert.ok(first.length >= 6 && first.length <= 12, `expected the captured screen to segment into a tight block, got ${first.length}`);
+  for (let tick = 1; tick <= 50; tick++) {
+    const next = s.accumulate(liveScreen(tick));
+    assert.equal(next.length, first.length, `tick ${tick} must not append a duplicate block`);
+    assert.deepEqual(Array.from(next, m => m.id), firstIds, `tick ${tick} must keep stable message ids`);
+    assert.equal(next.filter(m => /Nebulizing/.test(m.text)).length, 0, 'transient spinner stays chrome, not a bubble');
+  }
+  assert.equal(s.threadAccum['tab-test'].msgs.length, first.length, 'raw accumulation stays bounded to the visible turns');
+});
+
+test('HAR-56 live capture: a clipped top fragment scrolled off still aligns and only appends the new turn', () => {
+  const s = harness();
+  const base = s.accumulate(liveScreen(0));
+  const raw = liveScreen(0);
+  assert.match(raw[0].text, /earlier lines hidden/, 'fixture starts with a clipped top context fragment');
+  const nextLive = raw.slice(1).concat([{ role: 'assistant', lead: '●', text: '● Fresh reply after the scroll', kind: 'text' }]);
+  const next = s.accumulate(nextLive);
+  assert.equal(next.length, base.length + 1, 'the scroll clips the newest prefix but appends only the genuinely new message');
+  assert.equal(next.filter(m => /Fresh reply after the scroll/.test(m.text)).length, 1);
+  assert.ok(next.some(m => /In handover/.test(m.text)), 'the fuller recorded top context is preserved');
+});
+
+test('HAR-56 live capture: reflowed whitespace from a narrower viewport aligns without duplicates', () => {
+  const s = harness();
+  const base = s.accumulate(liveScreen(0));
+  const raw = liveScreen(0).map(m => Object.assign({}, m));
+  for (const m of raw) {
+    if (m.role === 'tool' || m.role === 'thought') m.text = m.text.replace(/\n/g, '\n   ').replace(/ {2,}/g, ' ');
+  }
+  const next = s.accumulate(raw);
+  assert.equal(next.length, base.length, 'wrap-width differences must not append a second copy');
+  assert.deepEqual(Array.from(next, m => m.id), Array.from(base, m => m.id));
+});
+
+test('hydration merge leaves one shared tail and appends only newer local turns', () => {
+  const s = harness();
+  const server = [
+    msg('user', 'older one'), msg('assistant', 'older two'), msg('assistant', 'shared tail'),
+  ];
+  const local = [msg('assistant', 'shared tail'), msg('assistant', 'newer tail')];
+  const r = s.MuxThreads.mergeHistory(server, local, { keep: 2000, keepChars: 1000000, nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(r.msgs, m => m.text), ['older one', 'older two', 'shared tail', 'newer tail']);
+});
+
+test('HAR-56 no silent overwrite: interior same-role edits and long shared prefixes preserve both turns', () => {
+  const s = harness();
+  const A = msg('assistant', '● A message'); const C = msg('assistant', '● C message');
+  const r1 = s.MuxThreads.mergeHistory([A, msg('user', '❯ old question'), C], [A, msg('user', '❯ new question'), C], { keep: 2000, keepChars: 1000000, nextId: () => 'i' + Math.random() });
+  const texts = Array.from(r1.msgs, m => m.text);
+  assert.ok(texts.includes('❯ old question'), 'the old question is never overwritten by a fuzzy interior match');
+  assert.ok(texts.includes('❯ new question'), 'the new question is appended');
+  const prefix = 'y'.repeat(140);
+  const l1 = msg('assistant', '● ' + prefix + ' ONE'); const l2 = msg('assistant', '● ' + prefix + ' TWO');
+  const r2 = s.MuxThreads.mergeHistory([l1, C], [l2, C], { keep: 2000, keepChars: 1000000, nextId: () => 'j' + Math.random() });
+  const texts2 = Array.from(r2.msgs, m => m.text);
+  assert.ok(texts2.some(t => /ONE/.test(t)) && texts2.some(t => /TWO/.test(t)), 'long shared-prefix messages both survive');
+});
+
+test('HAR-56 clipped-fragment skip requires explicit clipping metadata', () => {
+  const s = harness();
+  const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
+  const genuine = { role: 'text', lead: '', text: 'A genuine unled paragraph that must never be dropped by clipping logic.' };
+  const r = s.MuxThreads.mergeHistory([A, C], [genuine, A, C], { keep: 2000, keepChars: 1000000, nextId: () => 'k' + Math.random() });
+  assert.ok(Array.from(r.msgs, m => m.text).some(t => /genuine unled paragraph/.test(t)), 'unled genuine text is preserved');
+  const clipped = { role: 'text', lead: '', text: 'old tail … 9 earlier lines hidden', clipped: true };
+  const base = s.accumulate(liveScreen(0));
+  const raw = liveScreen(0);
+  assert.equal(raw[0].clipped, true, 'real captured fragment has explicit clipped metadata');
+  const r2 = s.MuxThreads.mergeHistory(base, raw.slice(1), { keep: 2000, keepChars: 1000000, nextId: () => 'l' + Math.random() });
+  assert.equal(r2.msgs.length, base.length, 'a proven clipped fragment scrolled off does not append duplicates');
+});
+
+test('HAR-56 reconcileHistory handles server-ahead/local-older and server-older/local-newer without duplicates', () => {
+  const s = harness();
+  const mk = (role, text) => msg(role, text);
+  const B = mk('assistant', '● B'), C = mk('assistant', '● C'), D = mk('assistant', '● D'), A = mk('assistant', '● A');
+  const older = s.MuxThreads.reconcileHistory([B, C, D], [A, B, C], { nextId: () => 'r' + Math.random() });
+  assert.deepEqual(Array.from(older.msgs, m => m.text), ['● A', '● B', '● C', '● D'], 'local older prefix is prepended to server history');
+  const newer = s.MuxThreads.reconcileHistory([A, B, C], [B, C, D], { nextId: () => 'r' + Math.random() });
+  assert.deepEqual(Array.from(newer.msgs, m => m.text), ['● A', '● B', '● C', '● D'], 'local newer continuation is appended to server history');
+  const contains = s.MuxThreads.reconcileHistory([A, B, C, D], [B, C], { nextId: () => 'r' + Math.random() });
+  assert.deepEqual(Array.from(contains.msgs, m => m.text), ['● A', '● B', '● C', '● D'], 'local slice never duplicates server history');
+});
+
+test('HAR-56 repeated genuine turns are retained (no global dedupe)', () => {
+  const s = harness();
+  const live = [msg('assistant', '● same'), msg('user', '❯ same'), msg('assistant', '● same')];
+  const out = s.accumulate(live);
+  assert.equal(out.length, 3, 'three genuinely repeated turns stay three');
+});
+
+test('HAR-56 header-only thinking transitions to its body in place at the tail', () => {
+  const s = harness();
+  const A = msg('assistant', '● A');
+  const header = { role: 'thought', lead: '∴', text: '∴ Thinking… 1s · ~12 tokens' };
+  const body = { role: 'thought', lead: '∴', text: '∴ Thinking… 2s · ~45 tokens\n\nLet me check the fixture.' };
+  const first = s.accumulate([A, header]);
+  const out = s.accumulate([A, body]);
+  assert.equal(out.length, first.length, 'the header-only thought becomes its body without duplicating the screen');
+  assert.equal(out.filter(m => /Let me check the fixture/.test(m.text)).length, 1);
+});
+
+test('HAR-56 top-clipped containment never overwrites a fuller recorded message', () => {
+  const s = harness();
+  const full = { role: 'text', lead: '', text: 'First recorded line of the message. This is the clipped tail fragment.' };
+  const clippedTail = { role: 'text', lead: '', text: 'This is the clipped tail fragment.' };
+  const r = s.MuxThreads.mergeHistory([full], [clippedTail], { keep: 2000, keepChars: 1000000, nextId: () => 'm' + Math.random() });
+  assert.equal(r.msgs.length, 1);
+  assert.equal(r.msgs[0].text, full.text, 'the fuller recorded text survives a clipped tail update');
+});
+
+test('HAR-56 Pass 2 skips a proven clipped leading fragment and appends only the new turn', () => {
+  const s = harness();
+  const A = msg('assistant', '● A message'); const C = msg('assistant', '● C message');
+  const fuller = msg('assistant', '● Earlier full message containing the CLIPPED-TAIL-SUBSTANTIVE text in the record');
+  const live = [{ role: 'text', lead: '', text: 'CLIPPED-TAIL-SUBSTANTIVE text … 4 earlier lines hidden', clipped: true }, A, C, msg('assistant', '● New D')];
+  const r = s.MuxThreads.mergeHistory([fuller, A, C], live, { keep: 2000, keepChars: 1000000, nextId: () => 'p' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.ok(texts.includes('● A message') && texts.includes('● C message') && texts.includes('● New D'));
+  assert.equal(texts.filter(t => /CLIPPED-TAIL-SUBSTANTIVE/.test(t)).length, 1, 'the recorded fuller message is not duplicated');
+  assert.equal(r.liveStart, 1, 'the proven clipped head was skipped by Pass 2');
+  // A clipped fragment NOT contained in the record is new partial content and must stay visible.
+  const unseen = s.MuxThreads.mergeHistory([A, C], [{ role: 'text', lead: '', text: 'Unseen substantive clipped fragment … 2 earlier lines hidden', clipped: true }, A, C],
+    { keep: 2000, keepChars: 1000000, nextId: () => 'p' + Math.random() });
+  assert.ok(Array.from(unseen.msgs, m => m.text).some(t => /Unseen substantive clipped fragment/.test(t)),
+    'an unrecorded clipped fragment is preserved visibly');
+});
+
+test('HAR-56 progress counters normalize and short user turns do not prefix-collapse', () => {
+  const s = harness();
+  assert.equal(s.MuxThreads.canonicalKey(msg('assistant', '● Running 1 bash command…')),
+    s.MuxThreads.canonicalKey(msg('assistant', '● Ran 3 bash commands…')));
+  assert.equal(s.MuxThreads.canonicalKey(msg('assistant', '● Reading 2 files…')),
+    s.MuxThreads.canonicalKey(msg('assistant', '● Read 2 files…')));
+  const A = msg('assistant', '● A message');
+  const r = s.MuxThreads.mergeHistory([A, msg('user', '❯ Fix 2')], [A, msg('user', '❯ Fix 20')],
+    { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.ok(texts.includes('❯ Fix 2') && texts.includes('❯ Fix 20'), 'short user turns stay distinct');
+});
+
+test('HAR-56 quoted telemetry in a message body survives mergeHistory', () => {
+  const s = harness();
+  const body = '● Please explain 12 in · 13 out · context 1k/2k (50%)';
+  const m = msg('assistant', body);
+  const r = s.MuxThreads.mergeHistory([m], [m], { keep: 2000, keepChars: 1000000, nextId: () => 'q' + Math.random() });
+  assert.equal(r.msgs.length, 1);
+  assert.equal(r.msgs[0].text, body, 'mergeHistory does not strip quoted telemetry from a real message');
+});
+
+test('HAR-56 revisionMatch rejects same-heading different bodies and preserves both turns', () => {
+  const s = harness();
+  const oldMsg = msg('assistant', '● Summary\nOld result');
+  const newMsg = msg('assistant', '● Summary\nNew result');
+  const r = s.MuxThreads.mergeHistory([oldMsg], [newMsg], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.ok(texts.includes('● Summary\nOld result'), 'the old substantive body survives');
+  assert.ok(texts.includes('● Summary\nNew result'), 'the new substantive body is preserved');
+  const allow = msg('assistant', '● Summary\nAllow Alice');
+  const deny = msg('assistant', '● Summary\nDo not allow Alice');
+  const rd = s.MuxThreads.mergeHistory([allow], [deny], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const dt = Array.from(rd.msgs, m => m.text);
+  assert.ok(dt.includes('● Summary\nAllow Alice') && dt.includes('● Summary\nDo not allow Alice'),
+    'an inserted negation is a rewrite, not a streaming revision');
+  const insertedLine = msg('assistant', '● Summary\nDo not:\nAllow Alice');
+  const ri = s.MuxThreads.mergeHistory([allow], [insertedLine], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const rt = Array.from(ri.msgs, m => m.text);
+  assert.ok(rt.includes('● Summary\nAllow Alice') && rt.includes('● Summary\nDo not:\nAllow Alice'),
+    'a non-prefix line insertion is preserved as two turns');
+  const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
+  const interior = s.MuxThreads.mergeHistory([A, oldMsg, C], [A, newMsg, C], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const it = Array.from(interior.msgs, m => m.text);
+  assert.ok(it.includes('● Summary\nOld result') && it.includes('● Summary\nNew result'),
+    'an interior reply with a changed body is not silently overwritten');
+});
+
+test('HAR-56 reconcileHistory keeps the fuller body and local id for streaming overlaps', () => {
+  const s = harness();
+  const A = msg('assistant', '● A'); A.id = 's1';
+  const short = msg('assistant', '● Long reply'); short.id = 's2';
+  const longer = msg('assistant', '● Long reply with new content'); longer.id = 77;
+  const r = s.MuxThreads.reconcileHistory([A, short], [A, longer], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(r.msgs, m => m.text), ['● A', '● Long reply with new content']);
+  assert.equal(r.msgs[1].id, 77, 'the fuller local body and rendered local id are retained');
+  const reverse = s.MuxThreads.reconcileHistory([A, longer], [A, short], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(reverse.msgs, m => m.text), ['● A', '● Long reply with new content'],
+    'server fuller body is retained when local is shorter');
+  const incompatible = s.MuxThreads.reconcileHistory([A, msg('assistant', '● Old reply')], [A, msg('assistant', '● Different reply')], { nextId: () => 'n' + Math.random() });
+  assert.ok(incompatible.orphans.length > 0, 'incompatible local history is preserved as orphans rather than lost');
+  const user20 = msg('user', '❯ Fix 20'); const user2 = msg('user', '❯ Fix 2');
+  const ru = s.MuxThreads.reconcileHistory([A, user20], [A, user2], { nextId: () => 'n' + Math.random() });
+  assert.ok(ru.msgs.some(m => /Fix 20/.test(m.text)), 'server user turn is preserved');
+  assert.ok(ru.orphans.some(m => /Fix 2/.test(m.text)), 'short local user turn is not prefix-collapsed into the server user turn');
+});
+
+test('HAR-56 animated ASCII-star TUI spinners and leaf/fleet footer rows do not flood live history', () => {
+  const s = harness();
+  const head = [msg('assistant', '● Earlier answer'), msg('peer', '→ Peer reply from Leaf 21: real content')];
+  let cur = head.slice();
+  for (let tick = 0; tick < 20; tick++) {
+    const spin = { role: 'status', text: '* Pontificating…     ' + (28 + tick) + '      ' + (74 + tick) + ' ' + tick };
+    const rows = [
+      { i: 0, text: '⏺ Earlier answer', wrapped: false },
+      { i: 1, text: '→ Peer reply from Leaf 21: real content', wrapped: false },
+      { i: 2, text: '', wrapped: false }, { i: 3, text: '', wrapped: false }, { i: 4, text: '', wrapped: false },
+      { i: 5, text: spin.text, wrapped: false },
+      { i: 6, text: '', wrapped: false }, { i: 7, text: '', wrapped: false }, { i: 8, text: '', wrapped: false },
+      { i: 9, text: '    headarch    7 archive-server · … 13 babyboy · working    ' + (9 + tick), wrapped: false },
+    ];
+    const sc = s.MuxThreads.inspectScreen(rows, 'normal', 209);
+    assert.ok(!sc.messages.some(m => /archive-server|babyboy/.test(m.text)),
+      `tick ${tick}: live leaf/fleet footer row is chrome, not a message`);
+    const live = sc.messages;
+    const r = s.MuxThreads.mergeHistory(cur, live, { keep: 2000, keepChars: 1000000, nextId: () => 'z' + tick + Math.random() });
+    cur = Array.from(r.msgs);
+    assert.equal(cur.length, head.length, `tick ${tick} stays one tight turn list`);
+  }
+});
+
+test('HAR-56 unmarked top clipping keeps the recorded thought and genuine unled paragraphs', () => {
+  const s = harness();
+  const thought = msg('thought', '∴ Thinking… 2s · ~10 tokens\n\nZip sha256 matches 8c6f3f5b and the rest of the reasoning body');
+  const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
+  const clippedTail = { role: 'text', lead: '', text: 'Zip sha256 matches 8c6f3f5b and the rest of the reasoning body' };
+  const rec = [A, thought, C].map((m, i) => Object.assign({ id: 'x' + i }, m));
+  const r = s.MuxThreads.mergeHistory(rec, [clippedTail, C], { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  assert.equal(r.msgs.length, 3, 'the clipped unled head aligns to the recorded thought without duplicating the screen');
+  assert.ok(r.msgs.some(m => m.role === 'thought' && m.text.includes('Zip sha256 matches 8c6f3f5b')),
+    'the fuller recorded thought text survives (not overwritten by the clipped fragment)');
+  const rec2 = [{ id: 's0', role: 'text', lead: '', text: 'a genuinely new top paragraph not present in the record' }, A, C];
+  const r2 = s.MuxThreads.mergeHistory(rec2, [A, C], { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  assert.ok(r2.msgs.some(m => /genuinely new top paragraph/.test(m.text)), 'the recorded genuine unled paragraph is preserved');
+  const shortThought = Object.assign({ id: 1 }, msg('thought', '∴ Thinking… 2s · ~12 tokens\n\nZip sha256 matches 8c6f3f5b and the rest'));
+  const grownTail = { role: 'text', lead: '', text: 'Zip sha256 matches 8c6f3f5b and the rest of the streamed reasoning continues here' };
+  const rg = s.MuxThreads.mergeHistory([shortThought, C], [grownTail, C], { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  assert.equal(rg.msgs.length, 2, 'grown unled head aligns to the thought whose header scrolled off');
+  assert.ok(rg.msgs[0].role === 'thought' && /^∴ Thinking…/.test(rg.msgs[0].text) && /continues here/.test(rg.msgs[0].text),
+    'recorded thought header/role is preserved while the streamed body grows');
+  assert.equal(s.MuxThreads.mergeHistory([], [msg('text', '✶    1')], { keep: 2000, keepChars: 1000000, nextId: () => 'd' }).msgs.length, 0,
+    'Unicode spinner-glyph/counter debris never becomes a message');
+  assert.equal(s.MuxThreads.mergeHistory([], [msg('text', '·    6'), msg('text', '*    3    4')], { keep: 2000, keepChars: 1000000, nextId: () => 'd' }).msgs.length, 2,
+    'ASCII markdown bullet-like lines are preserved rather than destructively dropped');
+});
+
+test('HAR-56 distinct tool outputs and distinct progress families do not overwrite each other', () => {
+  const s = harness();
+  const fail = msg('tool', '⎿  $ npm test\nFAIL'); const pass = msg('tool', '⎿  $ npm test\nPASS');
+  const r = s.MuxThreads.mergeHistory([Object.assign({ id: 1 }, fail)], [pass], { keep: 2000, keepChars: 1000000, nextId: () => 't' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.ok(texts.some(t => /FAIL/.test(t)) && texts.some(t => /PASS/.test(t)), 'same command with different bodies preserves both');
+  const read = msg('assistant', '● Read 2 files'); const run = msg('assistant', '● Running 1 bash command…');
+  const r2 = s.MuxThreads.mergeHistory([Object.assign({ id: 1 }, read)], [run], { keep: 2000, keepChars: 1000000, nextId: () => 't' + Math.random() });
+  assert.ok(r2.msgs.some(m => /Read 2 files/.test(m.text)) && r2.msgs.some(m => /Running 1 bash/.test(m.text)),
+    'Read and Running progress families remain distinct turns');
+  const ran = msg('assistant', '● Ran 3 bash commands');
+  const r3 = s.MuxThreads.mergeHistory([Object.assign({ id: 1 }, run)], [ran], { keep: 2000, keepChars: 1000000, nextId: () => 't' + Math.random() });
+  assert.equal(r3.msgs.length, 1, 'Running -> Ran in the same family updates in place');
+  assert.match(r3.msgs[0].text, /Ran 3 bash commands/);
+  const userPolicy = msg('user', '❯ Please review the policy');
+  const unledLonger = { role: 'text', lead: '', text: 'Please review the policy and delete the draft' };
+  const ru = s.MuxThreads.mergeHistory([Object.assign({ id: 1 }, userPolicy)], [unledLonger], { keep: 2000, keepChars: 1000000, nextId: () => 'u' + Math.random() });
+  assert.ok(ru.msgs.some(m => /Please review the policy$/.test(m.text)) && ru.msgs.some(m => /delete the draft/.test(m.text)),
+    'unled longer content is preserved instead of being discarded by a user-message containment match');
+  const arithmetic = s.MuxThreads.mergeHistory([], [msg('text', '2 * 3')], { keep: 2000, keepChars: 1000000, nextId: () => 'a' });
+  assert.equal(arithmetic.msgs.length, 1, 'an arithmetic expression is not spinner debris');
+  const mdList = s.MuxThreads.mergeHistory([], [msg('text', '* 1\n* 2\n* 3'), msg('assistant', '● * Note… the total cost is $500'), msg('text', '* 42')], { keep: 2000, keepChars: 1000000, nextId: () => 'm' });
+  assert.equal(mdList.msgs.length, 3, 'markdown numeric list, single * 42 bullet, and markdown total sentence survive intact');
+});
+
+test('HAR-56 reconcileHistory aligns a clipped local head with a newer local turn and keeps longer local tail', () => {
+  const s = harness();
+  const M0 = Object.assign(msg('thought', '∴ Thinking…\n\nThe full server M0 body with authoritative details'), { id: 's0' });
+  const M1 = Object.assign(msg('assistant', '● M1'), { id: 's1' });
+  const M2 = Object.assign(msg('assistant', '● M2'), { id: 's2' });
+  const clipped = { id: 10, role: 'text', lead: '', text: 'authoritative details … 2 earlier lines hidden', clipped: true };
+  const M3 = Object.assign(msg('assistant', '● M3 new turn'), { id: 13 });
+  const r = s.MuxThreads.reconcileHistory([M0, M1, M2], [clipped, Object.assign({ id: 11 }, msg('assistant', '● M1')), Object.assign({ id: 12 }, msg('assistant', '● M2')), M3], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(r.msgs, m => m.text), [M0.text, '● M1', '● M2', '● M3 new turn']);
+  assert.equal(r.orphans.length, 0, 'clipped local head is aligned, not orphaned');
+  assert.equal(r.msgs[0].id, 10, 'local rendered id preserved on the aligned head');
+  assert.equal(r.msgs[3].id, 13, 'newer local turn keeps its id');
+  const short = Object.assign(msg('assistant', '● Tail'), { id: 's1' });
+  const longer = Object.assign(msg('assistant', '● Tail streaming onward with new words'), { id: 77 });
+  const r2 = s.MuxThreads.reconcileHistory([Object.assign({ id: 's0' }, msg('assistant', '● A')), short], [Object.assign({ id: 5 }, msg('assistant', '● A')), longer], { nextId: () => 'n' + Math.random() });
+  assert.match(r2.msgs[1].text, /streaming onward/, 'longer local streaming tail is not truncated by an older server tail');
+  assert.equal(r2.msgs[1].id, 77);
+  const complete = Object.assign(msg('assistant', '● The alphabet is long enough'), { id: 's0' });
+  const clippedLocal = { id: 99, role: 'text', lead: '', text: 'The alphabet is long enough … 999 earlier lines hidden', clipped: true };
+  const rc = s.MuxThreads.reconcileHistory([complete], [clippedLocal], { nextId: () => 'n' + Math.random() });
+  assert.equal(rc.msgs[0].text, '● The alphabet is long enough', 'clipped-head hydration keeps the complete server message, not the clipped marker text');
+  assert.equal(rc.msgs[0].role, 'assistant');
+  assert.equal(rc.msgs[0].id, 99, 'local rendered id is retained separately');
+  const completeIntro = Object.assign(msg('assistant', '● Intro: The alphabet is long enough'), { id: 's0' });
+  const unmarked = { id: 98, role: 'text', lead: '', text: 'The alphabet is long enough' };
+  const ru2 = s.MuxThreads.reconcileHistory([completeIntro], [unmarked], { nextId: () => 'n' + Math.random() });
+  assert.equal(ru2.msgs[0].text, '● Intro: The alphabet is long enough', 'unmarked clipped head keeps the complete server message (including Intro and role)');
+  assert.equal(ru2.msgs[0].role, 'assistant');
+  assert.equal(ru2.msgs[0].id, 98);
+  // Mid-session phone opening: server S0..S49, local visible tail [clipped S42, S43..S49, S50].
+  const server50 = [];
+  for (let i = 0; i < 50; i++) server50.push(Object.assign(msg(i % 3 === 0 ? 'thought' : 'assistant', '● S' + i + ' body text long enough for matching'), { id: 's' + i }));
+  server50[42] = Object.assign(msg('assistant', '● S42 complete authoritative message body'), { id: 's42' });
+  const localTail = [{ id: 942, role: 'text', lead: '', text: 'authoritative message body … 4 earlier lines hidden', clipped: true }];
+  for (let i = 43; i < 50; i++) localTail.push(Object.assign({ id: 900 + i }, msg(i % 3 === 0 ? 'thought' : 'assistant', '● S' + i + ' body text long enough for matching')));
+  localTail.push(Object.assign(msg('assistant', '● S50 newer streaming turn'), { id: 950 }));
+  const rm = s.MuxThreads.reconcileHistory(server50, localTail, { nextId: () => 'n' + Math.random() });
+  assert.equal(rm.msgs.length, 51, 'mid-session clipped head aligns to S42 and appends the newer local S50');
+  assert.equal(rm.msgs[42].text, '● S42 complete authoritative message body', 'complete S42 text is retained over the clipped marker');
+  assert.equal(rm.msgs[42].id, 942, 'local rendered id preserved at S42');
+  assert.equal(rm.msgs[50].text, '● S50 newer streaming turn');
+  assert.equal(rm.msgs[50].id, 950);
+  assert.equal(rm.orphans.length, 0);
+  const unmarkedTail = [Object.assign({ id: 942 }, { role: 'text', lead: '', text: 'complete authoritative message body' })].concat(localTail.slice(1));
+  const rum = s.MuxThreads.reconcileHistory(server50, unmarkedTail, { nextId: () => 'n' + Math.random() });
+  assert.equal(rum.msgs.length, 51, 'unmarked clipped head also aligns mid-session');
+  assert.equal(rum.msgs[42].text, '● S42 complete authoritative message body');
+  // Reverse direction: server carries the clipped marker, local carries the complete assistant text.
+  const clippedServer = Object.assign({ id: 's0', clipped: true }, msg('text', 'The alphabet is long enough … 4 earlier lines hidden'));
+  const completeLocal = Object.assign({ id: 77 }, msg('assistant', '● The alphabet is long enough'));
+  const rr = s.MuxThreads.reconcileHistory([clippedServer], [completeLocal], { nextId: () => 'n' + Math.random() });
+  assert.equal(rr.msgs[0].text, '● The alphabet is long enough', 'complete local source wins over clipped server text');
+  assert.equal(rr.msgs[0].role, 'assistant');
+  assert.equal(rr.msgs[0].id, 77);
+  assert.equal(rr.orphans.length, 0);
+  // Multi-message reverse clipped head: server[0] clipped, server[1] matches local[1].
+  const sharedS = Object.assign(msg('assistant', '● Shared later turn'), { id: 's1' });
+  const sharedL = Object.assign(msg('assistant', '● Shared later turn'), { id: 78 });
+  const rrm = s.MuxThreads.reconcileHistory([clippedServer, sharedS], [completeLocal, sharedL], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(rrm.msgs, m => m.text), ['● The alphabet is long enough', '● Shared later turn'], 'multi-message reverse clipped head reconciles without duplicating');
+  assert.equal(rrm.msgs[0].id, 77, 'complete local head id preserved');
+  assert.equal(rrm.msgs[1].id, 78, 'matching later local turn keeps its id');
+  assert.equal(rrm.orphans.length, 0);
+  // Local clipped head with an actively streaming tail while server holds an older tail body.
+  const s49old = Object.assign(msg('assistant', '● S49 older tail body'), { id: 's49' });
+  const s50 = server50.slice(0, 49).concat([s49old]);
+  const locStream = [localTail[0]];
+  for (let i = 43; i < 49; i++) locStream.push(Object.assign({ id: 900 + i }, msg(i % 3 === 0 ? 'thought' : 'assistant', '● S' + i + ' body text long enough for matching')));
+  locStream.push(Object.assign(msg('assistant', '● S49 older tail body streaming onward'), { id: 949 }));
+  const rs = s.MuxThreads.reconcileHistory(s50, locStream, { nextId: () => 'n' + Math.random() });
+  assert.equal(rs.msgs.length, 50, 'clipped local head with streaming tail keeps server length');
+  assert.match(rs.msgs[49].text, /streaming onward/, 'local streaming tail wins over server older tail');
+  assert.equal(rs.msgs[49].id, 949);
+  assert.equal(rs.orphans.length, 0);
+  // Equal normalized text prefers the typed/led message over an unled text fragment.
+  const unledSrv = Object.assign(msg('text', 'The alphabet is long enough'), { id: 'u0' });
+  const ledLoc = Object.assign(msg('assistant', '● The alphabet is long enough'), { id: 80 });
+  const rt = s.MuxThreads.reconcileHistory([unledSrv], [ledLoc], { nextId: () => 'n' + Math.random() });
+  assert.equal(rt.msgs[0].role, 'assistant');
+  assert.equal(rt.msgs[0].text, '● The alphabet is long enough');
+  assert.equal(rt.msgs[0].id, 80);
+  const rt2 = s.MuxThreads.reconcileHistory([Object.assign(msg('assistant', '● Equal typed body'), { id: 't0' })], [Object.assign(msg('text', 'Equal typed body'), { id: 81 })], { nextId: () => 'n' + Math.random() });
+  assert.equal(rt2.msgs[0].role, 'assistant', 'typed server survives an equal unled local duplicate');
+  assert.equal(rt2.msgs[0].id, 81);
+});

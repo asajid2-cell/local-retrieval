@@ -22,9 +22,9 @@ function screen(replyExtra = '') {
     '⏺ Paired and drove the set.',
     '',
     '  What the set did:',
-    ...(replyExtra ? ['  ' + replyExtra] : []),
     '',
     '  Two fixes, gated and deployed:',
+    ...(replyExtra ? ['  ' + replyExtra] : []),
     '',
     '✻ Cooked for 46m 39s',
     '❯ ',
@@ -145,7 +145,148 @@ test('the phone shows stored history its own buffer no longer has', async t => {
     const el = document.getElementById('threads');
     if (!el) return null;
     const hit = Array.from(el.querySelectorAll('.th-msg')).find(n => n.textContent.includes('happened while nobody watched'));
-    return hit ? hit.textContent.trim().slice(0, 80) : null;
+    return hit ? hit.textContent.trim().slice(0, 240) : null;
   }), 'stored turn rendered in Threads');
   assert.match(label, /happened while nobody wat/);
+});
+
+const LIVE_CAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+
+function liveRows(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  for (const r of rows) {
+    if (/Nebulizing/.test(r.text)) {
+      r.text = r.text.replace(/\(\d+s\b/, '(' + (49 + tick) + 's').replace(/↓\s*[\d.]+k tokens/, '↓ ' + (2.2 + tick / 10).toFixed(1) + 'k tokens');
+    }
+    if (/Thinking… 4s/.test(r.text)) {
+      r.text = r.text.replace(/4s · ~422 tokens/, (4 + tick) + 's · ~' + (422 + tick * 3) + ' tokens');
+    }
+    if (/in\s*·\s*280 out\s*·\s*context/.test(r.text)) {
+      r.text = r.text.replace(/712 in · 280 out/, (712 + tick) + ' in · ' + (280 + tick) + ' out');
+    }
+  }
+  return rows;
+}
+
+test('HAR-56 relay store: actual live screen ticks stay one tight history, no footer/spinner duplicates', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-live-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const store = createThreadStore(dir);
+  t.after(() => store.reset('tab-live'));
+  let firstCount = null;
+  let firstIds = null;
+  for (let tick = 0; tick <= 40; tick++) {
+    store.observe('tab-live', { type: 'normal', rows: liveRows(tick) }, LIVE_CAP.cols);
+    const msgs = (store.list('tab-live').leaves || []).flatMap(l => l.messages);
+    if (firstCount === null) { firstCount = msgs.length; firstIds = msgs.map(m => m.id); }
+    assert.equal(msgs.length, firstCount, `tick ${tick} must not append a duplicate block`);
+    assert.deepEqual(msgs.map(m => m.id), firstIds, `tick ${tick} must keep stable ids`);
+  }
+  const body = store.list('tab-live');
+  assert.equal(body.schemaVersion, 2);
+  const msgs = (body.leaves || []).flatMap(l => l.messages);
+  assert.ok(msgs.length >= 6 && msgs.length <= 12, `captured live screen must be one tight block, got ${msgs.length}`);
+  assert.equal(msgs.filter(m => /Nebulizing…/.test(m.text)).length, 0, 'transient spinner is not stored');
+  assert.ok(!msgs.some(m => /\bin\s*·\s*\d+(?:\.\d+)?k?\s+out\s*·\s*context\s+\d/.test(m.text)), 'gateway footer is not stored');
+  assert.equal(new Set(msgs.map(m => m.id)).size, msgs.length, 'ids are unique');
+  assert.equal(msgs.filter(m => m.role === 'peer' && /Peer request from Leaf 34/.test(m.text)).length, 1,
+    'the peer header is a single peer message, not swallowed');
+});
+
+test('HAR-56 relay store: polluted v1 record is archived read-only and active history starts clean', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-legacy-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  fs.writeFileSync(path.join(threadsDir, 'tab-legacy.json'), raw);
+  const store = createThreadStore(dir);
+  const listed = store.list('tab-legacy');
+  assert.equal(listed.schemaVersion, 2);
+  assert.equal((listed.leaves || []).flatMap(l => l.messages).length, 0, 'legacy polluted messages are never hydrated as clean history');
+  const backup = path.join(threadsDir, 'tab-legacy.legacy-v1.json');
+  assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'raw v1 record is archived byte-for-byte for audit');
+  // Fresh observations reconstruct the active record cleanly.
+  store.observe('tab-legacy', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols);
+  const clean = (store.list('tab-legacy').leaves || []).flatMap(l => l.messages);
+  assert.ok(clean.length >= 6 && clean.length <= 12, 'fresh active history holds only clean current turns');
+  assert.ok(fs.existsSync(backup) && fs.readFileSync(backup, 'utf8') === raw, 'backup remains untouched');
+  store.persist('tab-legacy');
+  // A fresh process reads the clean v2 active record, not the legacy raw.
+  const reloaded = createThreadStore(dir);
+  const after = (reloaded.list('tab-legacy').leaves || []).flatMap(l => l.messages);
+  assert.equal(after.length, clean.length, 'clean record survives a restart');
+  const legacy = store.legacy('tab-legacy');
+  assert.equal(legacy && legacy.archived, true, 'legacy archive has a read-only access path');
+  assert.ok(legacy.records.some(r => r.file === 'tab-legacy.legacy-v1.json' && r.data), 'legacy endpoint data is preserved');
+});
+
+test('HAR-56 relay store: archive failure fails closed and never overwrites the only v1 copy', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-legacy-fail-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  const file = path.join(threadsDir, 'tab-fail.json');
+  fs.writeFileSync(file, raw);
+  // Force the archive target to be a directory so the backup cannot be created.
+  fs.mkdirSync(path.join(threadsDir, 'tab-fail.legacy-v1.json'));
+  const store = createThreadStore(dir);
+  const listed = store.list('tab-fail');
+  assert.equal(listed.schemaVersion, 1, 'unarchived legacy store is not advertised as clean v2');
+  assert.ok(listed.legacyError, 'the archive failure is surfaced');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'original v1 file is untouched after failed archive');
+  assert.equal(store.observe('tab-fail', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols), false,
+    'observations fail closed while the archive cannot be verified');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'no write replaces the original after failed archive');
+});
+
+test('HAR-56 relay store: read/parse failure fails closed and retries safely after the file is valid', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-load-fail-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const file = path.join(threadsDir, 'tab-readfail.json');
+  fs.writeFileSync(file, '{not valid json');
+  const store = createThreadStore(dir);
+  const bad = store.list('tab-readfail');
+  assert.equal(bad.schemaVersion, 1, 'an unreadable file is not advertised as clean v2');
+  assert.ok(bad.loadError, 'the read/parse failure is surfaced');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{not valid json', 'original file is untouched');
+  assert.equal(store.observe('tab-readfail', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols), false,
+    'observations fail closed while the load error stands');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{not valid json', 'no write overwrites the unreadable original');
+  // File becomes valid (e.g. a transient lock cleared): next load retries safely, archives, and starts clean.
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  fs.writeFileSync(file, raw);
+  const recovered = store.list('tab-readfail');
+  assert.equal(recovered.schemaVersion, 2, 'retry after a valid read migrates cleanly');
+  assert.ok(fs.existsSync(path.join(threadsDir, 'tab-readfail.legacy-v1.json')), 'valid legacy record is archived');
+  assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-readfail.legacy-v1.json'), 'utf8'), raw);
+});
+
+test('HAR-56 relay store: an existing unreadable path (EISDIR) fails closed and retries after repair', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-eisdir-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const file = path.join(threadsDir, 'tab-dir.json');
+  fs.mkdirSync(file);   // readFileSync throws EISDIR on an existing path
+  const store = createThreadStore(dir);
+  const bad = store.list('tab-dir');
+  assert.equal(bad.schemaVersion, 1);
+  assert.ok(bad.loadError, 'an unreadable existing path surfaces loadError');
+  assert.equal(store.observe('tab-dir', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols), false,
+    'observations fail closed while the existing path cannot be read');
+  fs.rmdirSync(file);
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  fs.writeFileSync(file, raw);
+  const recovered = store.list('tab-dir');
+  assert.equal(recovered.schemaVersion, 2, 'repairing the path allows a safe retry/migration');
+  assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-dir.legacy-v1.json'), 'utf8'), raw);
 });

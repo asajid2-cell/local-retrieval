@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-31-har53-live-geometry-r3';</script>
+<script>window.__muxBuild='2026-12-31-har56-live-dedupe-r2';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -1675,51 +1675,21 @@ function accumulateThreads(live, accKey){
   const name=accKey || current||'';
   if(!name) return live;
   const st=threadAccum[name] || (threadAccum[name]={ msgs:[] });
-  const rec=st.msgs;
-  // The screen shows a TAIL of the conversation, so the merge is an ALIGNMENT, not a lookup: find the
-  // longest run at the end of the record that is also the start of what is on screen. That is the overlap,
-  // and it is what makes a streaming reply (same first line, longer body) update in place instead of
-  // appending a second copy - and what keeps two turns that merely OPEN the same way distinct.
-  const key=m=>threadsKey(m);
-  let overlap=0;
-  for(let k=Math.min(rec.length, live.length); k>0; k--){
-    let ok=true;
-    for(let i=0;i<k;i++){
-      if(key(rec[rec.length-k+i])!==key(live[i])){ ok=false; break; }
-    }
-    if(ok){ overlap=k; break; }
+  if(!st.msgs) st.msgs=[];
+  // The merge rule lives in MuxThreads (shared with the relay store): the visible screen is a tail of the
+  // conversation, so a suffix of the record is aligned with a prefix/run of the current screen; matching
+  // tolerates streaming growth and volatile status/thought counters, and drops transient spinner chrome
+  // before it can become history. Stable ids survive in-place updates so the DOM diff keeps open details.
+  if(!(window.MuxThreads && MuxThreads.mergeHistory)){
+    console.error('threads: MuxThreads.mergeHistory missing (segmenter build mismatch); refusing to merge live frames');
+    return st.msgs.length ? st.msgs : live;
   }
-  // A live message that is new is appended; one that is part of the overlap refreshes the recorded copy,
-  // because the screen is the newer truth for a turn that is still being written.
-  for(let i=0;i<overlap;i++){
-    const r=rec[rec.length-overlap+i];
-    r.text=live[i].text;
-    r.kind=live[i].kind||r.kind;
-  }
-  for(let i=overlap;i<live.length;i++){
-    const m=live[i];
-    if(!m || !String(m.text||'').trim()) continue;
-    // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id
-    // survives a text update, so an open thought block stays open while the message below it streams.
-    rec.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
-  }
-  // Trim from the front against a message count and a character budget, so a long session stays bounded.
-  let total=0;
-  for(const m of rec) total+=m.text.length;
-  let cut=0;
-  while(cut<rec.length && (rec.length-cut>THREADS_KEEP || total>THREADS_KEEP_CHARS)){
-    total-=rec[cut].text.length; cut++;
-  }
-  if(cut) st.msgs=rec.slice(cut);
+  const merged=MuxThreads.mergeHistory(st.msgs, live, { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) });
+  if(merged && Array.isArray(merged.msgs)) st.msgs=merged.msgs;
   if(!st.msgs.length) return live;
-  // Transient spinner ticks are the SAME activity with a different glyph. Left in, every tick is a new
-  // message by key, so a long run appended a stack of dead "working…" bubbles and the list grew by one
-  // per repaint. Collapse them before they are recorded, not after they are drawn.
+  // The list is bounded by mergeHistory; collapse/group remain render-only labels over the clean record.
   const collapsed=(window.MuxThreads && MuxThreads.collapseTransient) ? MuxThreads.collapseTransient(st.msgs) : st.msgs;
-  // The labels are recomputed over the WHOLE record, so a run that began before the screen scrolled still
-  // labels once and a continuation still reads as a continuation.
   const out=(window.MuxThreads && MuxThreads.grouped) ? MuxThreads.grouped(collapsed) : collapsed;
-  // grouped() builds fresh objects; carry the id across so the renderer can key by it.
   for(let i=0;i<out.length;i++) if(collapsed[i]) out[i].id=collapsed[i].id;
   return out;
 }
@@ -1728,27 +1698,101 @@ function accumulateThreads(live, accKey){
 // in FRONT of whatever this page already recorded: the alignment merge below then folds the two instead of
 // drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
 const threadHydrated={};
+const threadBucketEpoch={};
+const threadHydrationRetry={};
+const threadOrphanOpen={};
+const threadOrphanSig={};
+function renderHydrationOrphans(host, st, accKey){
+  if(!host) return;
+  const or=st && st.hydrationOrphans;
+  if(!or || !or.length){
+    host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
+    delete threadOrphanSig[accKey];
+    return;
+  }
+  const sig=or.length+'|'+or.map(m=>String(m.id||'')+':'+String(m.text||'').length).join(',');
+  if(host.querySelector('.th-orphans') && threadOrphanSig[accKey]===sig) return;
+  threadOrphanSig[accKey]=sig;
+  host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
+  const det=document.createElement('details'); det.className='th-orphans';
+  if(threadOrphanOpen[accKey]) det.open=true;
+  det.addEventListener('toggle',()=>{ threadOrphanOpen[accKey]=det.open; });
+  const sum=document.createElement('summary');
+  sum.textContent='Earlier local history not in server record ('+or.length+' messages; kept in this page only — reload discards unmatched local turns)';
+  det.appendChild(sum);
+  const body=document.createElement('div'); body.className='th-orphans-body';
+  body.style.maxHeight='260px'; body.style.overflow='auto';
+  for(const m of or){
+    const p=document.createElement('div'); p.className='th-orphan-msg'; p.textContent=String(m.text||'');
+    body.appendChild(p);
+  }
+  det.appendChild(body);
+  host.insertBefore(det, host.firstChild);
+}
 function hydrateThreadHistory(accKey, leafKey){
-  if(!current || threadHydrated[accKey]) return;
-  threadHydrated[accKey]='pending';
-  fetch(base+'/api/threads/'+encodeURIComponent(current)).then(r=>r.ok?r.json():null).then(d=>{
-    threadHydrated[accKey]='done';
-    if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
-    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || d.leaves.find(l=>l.key==='') || null;
+  if(!current) return;
+  const bucketEpoch=threadBucketEpoch[accKey]||0;
+  const prev=threadHydrated[accKey];
+  if(prev && prev.epoch===bucketEpoch && (prev.state==='pending' || prev.state==='done')) return;
+  const rsNow=threadHydrationRetry[accKey];
+  if(rsNow && rsNow.epoch===bucketEpoch){
+    if(rsNow.nextRetryAt && Date.now()<rsNow.nextRetryAt) return;
+    if(rsNow.timer){ clearTimeout(rsNow.timer); rsNow.timer=null; }
+  }
+  threadHydrated[accKey]={ state:'pending', epoch:bucketEpoch };
+  const sessionName=current;
+  function retryHydrationSoon(){
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch) return;   // stale-epoch failure: never touch the new state
+    if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+    const rs=threadHydrationRetry[accKey];
+    const attempt=(rs && rs.epoch===bucketEpoch) ? rs.attempt : 0;
+    if(rs && rs.epoch===bucketEpoch && rs.timer) clearTimeout(rs.timer);
+    const delay=Math.min(30000, 400*Math.pow(2, Math.min(attempt, 10)));
+    const nextRetryAt=Date.now()+delay;
+    const timer=setTimeout(()=>{
+      const cur=threadHydrationRetry[accKey];
+      if(cur && cur.epoch===bucketEpoch){ cur.timer=null; cur.nextRetryAt=0; }
+      try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){}
+    }, delay);
+    threadHydrationRetry[accKey]={ epoch:bucketEpoch, attempt:attempt+1, nextRetryAt, timer };
+  }
+  fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>{
+    if(!r.ok) throw new Error('threads hydration HTTP '+r.status);
+    return r.json();
+  }).then(d=>{
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch){
+      if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+      return;   // stale bucket incarnation: never mark the new incarnation done
+    }
+    if(!d || !Array.isArray(d.leaves) || !(Number(d.schemaVersion)>=2)){
+      // Temporary server loadError/legacyError or old schema: do not mark done; retry after repair.
+      retryHydrationSoon();
+      return;
+    }
+    const rsDone=threadHydrationRetry[accKey];
+    if(rsDone && rsDone.epoch===bucketEpoch && rsDone.timer) clearTimeout(rsDone.timer);
+    delete threadHydrationRetry[accKey];
+    threadHydrated[accKey]={ state:'done', epoch:bucketEpoch };
+    if(!d.leaves.length) return;
+    // Never import an unknown-leaf bucket into a named leaf: match the exact leaf key only.
+    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || null;
     if(!leaf || !Array.isArray(leaf.messages) || !leaf.messages.length) return;
     const st=threadAccum[accKey] || (threadAccum[accKey]={msgs:[]});
-    const incoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
-    const rec=st.msgs||[];
-    // Longest run at the END of the stored history that is also the START of what this page recorded.
-    let overlap=0;
-    for(let k=Math.min(incoming.length, rec.length); k>0; k--){
-      let ok=true;
-      for(let i=0;i<k;i++){ if(threadsKey(incoming[incoming.length-k+i])!==threadsKey(rec[i])){ ok=false; break; } }
-      if(ok){ overlap=k; break; }
+    const cleanIncoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
+    if(!(window.MuxThreads && MuxThreads.reconcileHistory)){
+      console.error('threads: MuxThreads.reconcileHistory missing (segmenter build mismatch); refusing to hydrate');
+      return;
     }
-    st.msgs=incoming.concat(rec.slice(overlap));
-    renderThreads(true);
-  }).catch(()=>{ threadHydrated[accKey]='done'; });
+    // Server history is authoritative, but the page may have observed older or newer turns independently.
+    // Reconcile with a proven overlap in either direction instead of blindly prepending both lists.
+    const rec=MuxThreads.reconcileHistory(cleanIncoming, st.msgs||[], { nextId:()=> (st.nextId = (st.nextId|0)+1) });
+    let reconciled=rec.msgs||st.msgs||[];
+    if(MuxThreads.mergeHistory) reconciled=MuxThreads.mergeHistory(reconciled, [], { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) }).msgs||reconciled;
+    st.msgs=reconciled;
+    if(rec.orphans && rec.orphans.length) st.hydrationOrphans=rec.orphans;
+    // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
+    if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
+  }).catch(()=>{ retryHydrationSoon(); });
 }
 
 // ---- the conversation surface's own controls -------------------------------------------------------
@@ -2137,6 +2181,7 @@ function setChatMode(mode){
 }
 function onChatSessionChange(prev, next){
   if(prev===next) return;
+  for(const k in threadBucketEpoch) threadBucketEpoch[k]=(threadBucketEpoch[k]||0)+1;
   threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
   transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig='';
   if(!chatSurfaceActive()) return;
@@ -2327,7 +2372,7 @@ function renderSlashTray(chrome){
 
 // NOTE: the assistant label is resolved at render time, not here - `current` is declared later in the
 // script, and reading it during initialisation threw a TDZ error that took the whole page down.
-const WHO={user:'You',status:'status',tool:'result',toolcall:'work',thought:'thinking',text:''};
+const WHO={user:'You',peer:'peer',status:'status',tool:'result',toolcall:'work',thought:'thinking',text:''};
 function threadNodeFor(m){
   const wrap=document.createElement('div');
   wrap.className='th-msg '+(m.role||'text');
@@ -2458,6 +2503,17 @@ function renderThreads(force){
   if(!chatSurfaceActive()) return;
   if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; transcriptRenderSig=''; return; }
   if(chatMode==='live' && threadResetPending) return;
+  if(chatMode==='live' && !threadsTermIdle()){
+    if(force) threadsForcePending=true;
+    scheduleThreadsRender();
+    return;
+  }
+  // Never snapshot a burst mid-repaint, even on a forced view switch: wait for the debounce to settle.
+  if(chatMode==='live' && threadsLastSignalAt && Date.now()-threadsLastSignalAt < 150){
+    if(force) threadsForcePending=true;
+    scheduleThreadsRender();
+    return;
+  }
   if(chatMode==='transcript'){
     renderThreadNav(current, null);
     renderTuiControls({});
@@ -2492,6 +2548,7 @@ function renderThreads(force){
   const accKey=current+'#'+leafKey;
   if(threadLeafKey!==leafKey || threadsRenderedFor!==accKey){
     threadLeafKey=leafKey; threadsRenderedFor=accKey;
+    threadBucketEpoch[accKey]=(threadBucketEpoch[accKey]||0)+1;
     host.innerHTML='';
     threadNodes[accKey]=[];
     threadsLastSig='';
@@ -2605,6 +2662,7 @@ function renderThreads(force){
     cached.push(node);
   }
   threadNodes[accKey]=cached;
+  renderHydrationOrphans(host, threadAccum[accKey], accKey);
   if(win.end<msgs.length){
     const more=msgs.length-win.end;
     const maxStart=Math.max(0,msgs.length-THREAD_WINDOW);
@@ -2816,10 +2874,35 @@ function threadSafeToRender(){
 // forced renderThreads(true) drew it correctly.) Output arrival is the real signal, so it schedules the
 // rebuild directly; the render hook stays as a second source for cursor/repaint-driven changes.
 let threadsRenderTimer=0;
+let threadsLastSignalAt=0;
+let threadsFirstSignalAt=0;
+let threadsForcePending=false;
+function threadsTermIdle(){
+  try{ return !termWriting && !termWriteQueue.length; }catch(e){ return true; }
+}
 function scheduleThreadsRender(){
   if(!threadSafeToRender()) return;
-  if(threadsRenderTimer) return;                 // a burst of output is one rebuild, not one per frame
-  threadsRenderTimer=setTimeout(()=>{ threadsRenderTimer=0; renderThreads(false); }, 120);
+  // Trailing debounce, bounded so a sustained stream still paints: wait for the burst to go quiet and
+  // for xterm's write queue to drain, but never defer a sample more than 600ms past the first signal.
+  const now=Date.now();
+  threadsLastSignalAt=now;
+  if(!threadsFirstSignalAt) threadsFirstSignalAt=now;
+  if(threadsRenderTimer) clearTimeout(threadsRenderTimer);
+  const elapsed=now-threadsFirstSignalAt;
+  const delay=Math.max(0, Math.min(180, 600-elapsed));
+  const tick=()=>{
+    if(chatSurfaceActive() && !threadsTermIdle()){
+      threadsRenderTimer=setTimeout(tick, 50);   // xterm still parsing the burst; wait for queue drain
+      return;
+    }
+    threadsRenderTimer=0;
+    threadsFirstSignalAt=0;
+    threadsLastSignalAt=0;
+    const f=threadsForcePending;
+    threadsForcePending=false;
+    renderThreads(f);
+  };
+  threadsRenderTimer=setTimeout(tick, delay);
 }
 // The composer is not a second input channel: it hands text to the SAME path the terminal uses (term.paste
 // -> onData -> send), so the lease checks, mouse-report stripping and signing all still apply. Sending is
@@ -3618,7 +3701,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-31-har53-live-geometry-r3';
+window.__muxBuild = window.__muxBuild || '2026-12-31-har56-live-dedupe-r2';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -6713,9 +6796,10 @@ function explainScrollAffordance(){
 try{ term.buffer.onBufferChange(()=>applyScrollAffordance()); }catch(e){}
 try{ term.onRender(()=>applyScrollAffordance()); }catch(e){}
 // The thread view is a REPAINT of the same buffer, so it follows the terminal's own render cadence rather
-// than polling. It is a no-op unless the phone is actually on that view, and renderThreads() collapses a
-// rebuild by signature, so a burst of writes costs one DOM pass, not one per frame.
-try{ term.onRender(()=>{ if(threadSafeToRender()) renderThreads(false); }); }catch(e){}
+// than polling. A TUI repaints cell-by-cell across several terminal parse chunks; snapshotting on every
+// render catches half-drawn frames ("Pontificat  g…" spinner fragments) and records them as turns. Use the
+// same debounce as output arrival so the observed frame is the settled screen.
+try{ term.onRender(()=>{ if(threadSafeToRender()) scheduleThreadsRender(); }); }catch(e){}
 term.onScroll(()=>{
   if(!viewportRestoreApplying && (!terminalWriteActive || !atBottom())) noteUserScroll();
   if(atBottom()){ newLines=0; showJump(); }
