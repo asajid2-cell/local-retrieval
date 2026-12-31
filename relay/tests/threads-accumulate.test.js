@@ -489,4 +489,33 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   assert.equal(rr.msgs[0].role, 'assistant');
   assert.equal(rr.msgs[0].id, 77);
   assert.equal(rr.orphans.length, 0);
+  // Multi-message reverse clipped head: server[0] clipped, server[1] matches local[1].
+  const sharedS = Object.assign(msg('assistant', '● Shared later turn'), { id: 's1' });
+  const sharedL = Object.assign(msg('assistant', '● Shared later turn'), { id: 78 });
+  const rrm = s.MuxThreads.reconcileHistory([clippedServer, sharedS], [completeLocal, sharedL], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(rrm.msgs, m => m.text), ['● The alphabet is long enough', '● Shared later turn'], 'multi-message reverse clipped head reconciles without duplicating');
+  assert.equal(rrm.msgs[0].id, 77, 'complete local head id preserved');
+  assert.equal(rrm.msgs[1].id, 78, 'matching later local turn keeps its id');
+  assert.equal(rrm.orphans.length, 0);
+  // Local clipped head with an actively streaming tail while server holds an older tail body.
+  const s49old = Object.assign(msg('assistant', '● S49 older tail body'), { id: 's49' });
+  const s50 = server50.slice(0, 49).concat([s49old]);
+  const locStream = [localTail[0]];
+  for (let i = 43; i < 49; i++) locStream.push(Object.assign({ id: 900 + i }, msg(i % 3 === 0 ? 'thought' : 'assistant', '● S' + i + ' body text long enough for matching')));
+  locStream.push(Object.assign(msg('assistant', '● S49 older tail body streaming onward'), { id: 949 }));
+  const rs = s.MuxThreads.reconcileHistory(s50, locStream, { nextId: () => 'n' + Math.random() });
+  assert.equal(rs.msgs.length, 50, 'clipped local head with streaming tail keeps server length');
+  assert.match(rs.msgs[49].text, /streaming onward/, 'local streaming tail wins over server older tail');
+  assert.equal(rs.msgs[49].id, 949);
+  assert.equal(rs.orphans.length, 0);
+  // Equal normalized text prefers the typed/led message over an unled text fragment.
+  const unledSrv = Object.assign(msg('text', 'The alphabet is long enough'), { id: 'u0' });
+  const ledLoc = Object.assign(msg('assistant', '● The alphabet is long enough'), { id: 80 });
+  const rt = s.MuxThreads.reconcileHistory([unledSrv], [ledLoc], { nextId: () => 'n' + Math.random() });
+  assert.equal(rt.msgs[0].role, 'assistant');
+  assert.equal(rt.msgs[0].text, '● The alphabet is long enough');
+  assert.equal(rt.msgs[0].id, 80);
+  const rt2 = s.MuxThreads.reconcileHistory([Object.assign(msg('assistant', '● Equal typed body'), { id: 't0' })], [Object.assign(msg('text', 'Equal typed body'), { id: 81 })], { nextId: () => 'n' + Math.random() });
+  assert.equal(rt2.msgs[0].role, 'assistant', 'typed server survives an equal unled local duplicate');
+  assert.equal(rt2.msgs[0].id, 81);
 });

@@ -1699,6 +1699,7 @@ function accumulateThreads(live, accKey){
 // drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
 const threadHydrated={};
 const threadBucketEpoch={};
+const threadHydrationRetry={};
 const threadOrphanOpen={};
 const threadOrphanSig={};
 function renderHydrationOrphans(host, st, accKey){
@@ -1737,7 +1738,11 @@ function hydrateThreadHistory(accKey, leafKey){
   const sessionName=current;
   function retryHydrationSoon(){
     if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
-    setTimeout(()=>{ try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){} }, 400);
+    const rs=threadHydrationRetry[accKey];
+    const attempt=(rs && rs.epoch===bucketEpoch) ? rs.attempt : 0;
+    threadHydrationRetry[accKey]={ epoch:bucketEpoch, attempt:attempt+1 };
+    const delay=Math.min(30000, 400*Math.pow(2, attempt));
+    setTimeout(()=>{ try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){} }, delay);
   }
   fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>{
     if(!r.ok) throw new Error('threads hydration HTTP '+r.status);
@@ -1752,6 +1757,7 @@ function hydrateThreadHistory(accKey, leafKey){
       retryHydrationSoon();
       return;
     }
+    delete threadHydrationRetry[accKey];
     threadHydrated[accKey]={ state:'done', epoch:bucketEpoch };
     if(!d.leaves.length) return;
     // Never import an unknown-leaf bucket into a named leaf: match the exact leaf key only.

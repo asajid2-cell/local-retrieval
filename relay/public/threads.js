@@ -1166,13 +1166,18 @@
       var sClip = isClippedFragment(srv), lClip = isClippedFragment(loc);
       var sNorm = sClip ? clippedFragmentText(srv) : collapseWs(stripLeadGlyph(st));
       var lNorm = lClip ? clippedFragmentText(loc) : collapseWs(stripLeadGlyph(lt));
+      function typed(m) { return ((m.role || 'text') !== 'text') || !!m.lead; }
       var pick;
       // Clipping preference comes first: a complete source wins over a clipped one when it contains the
       // clipped side's known substantive text, regardless of raw length or equal normalized fragments.
       if (sClip && !lClip) {
-        pick = (!lNorm || !sNorm || lNorm.indexOf(sNorm) >= 0) ? loc : (lt.length >= st.length ? loc : srv);
+        pick = (!sNorm || (lNorm && lNorm.indexOf(sNorm) >= 0)) ? loc : (lt.length >= st.length ? loc : srv);
       } else if (lClip && !sClip) {
-        pick = (!sNorm || !lNorm || sNorm.indexOf(lNorm) >= 0) ? srv : (lt.length >= st.length ? loc : srv);
+        pick = (!lNorm || (sNorm && sNorm.indexOf(lNorm) >= 0)) ? srv : (lt.length >= st.length ? loc : srv);
+      } else if (sNorm && lNorm && sNorm === lNorm) {
+        if (typed(loc) && !typed(srv)) pick = loc;
+        else if (typed(srv) && !typed(loc)) pick = srv;
+        else pick = lt.length >= st.length ? loc : srv;
       } else if (sNorm && lNorm && sNorm.indexOf(lNorm) >= 0) {
         pick = srv;
       } else if (sNorm && lNorm && lNorm.indexOf(sNorm) >= 0) {
@@ -1201,7 +1206,10 @@
         if (upto < 2 && loc.length > 1) continue;
         var ok = true;
         for (var i = 1; i < upto; i++) {
-          if (!strictPair(srv[start + i], loc[i])) { ok = false; break; }
+          if (strictPair(srv[start + i], loc[i])) continue;
+          var trueTail = i === upto - 1 && start + i === srv.length - 1 && i === loc.length - 1;
+          if (trueTail && compatiblePair(srv[start + i], loc[i])) continue;
+          ok = false; break;
         }
         if (!ok) continue;
         var out = srv.slice();
@@ -1212,6 +1220,40 @@
           out.push({ id: lm.id != null ? lm.id : nextId(), role: lm.role || 'text', lead: lm.lead || '', text: String(lm.text || ''), kind: lm.kind || 'text' });
         }
         return { msgs: out, orphans: [], overlap: upto, direction: 'local-clipped-newer' };
+      }
+      return null;
+    }
+    // Symmetric case: server[0] is a clipped fragment of some local[start] (e.g. relay restarted from a
+    // scrolled screen while the page still holds the complete turn). Preserve older local prefix, merge
+    // the overlap, and append whichever side continues.
+    function serverClippedHeadAlign(srv, loc) {
+      if (!loc.length || !srv.length) return null;
+      var s0 = srv[0];
+      for (var start = 0; start < loc.length; start++) {
+        var fragOk = isClippedFragment(s0) ? fragmentContainedIn(s0, loc[start]) : unmarkedFragmentContainedIn(s0, loc[start]);
+        if (!fragOk) continue;
+        var avail = loc.length - start;
+        var upto = Math.min(srv.length, avail);
+        if (upto < 2 && srv.length > 1) continue;
+        var ok = true;
+        for (var i = 1; i < upto; i++) {
+          if (strictPair(srv[i], loc[start + i])) continue;
+          var trueTail = i === upto - 1 && i === srv.length - 1 && start + i === loc.length - 1;
+          if (trueTail && compatiblePair(srv[i], loc[start + i])) continue;
+          ok = false; break;
+        }
+        if (!ok) continue;
+        var out = loc.slice(0, start);
+        for (var j = 0; j < upto; j++) out.push(mergePair(srv[j], loc[start + j]));
+        for (var k = upto; k < srv.length; k++) {
+          var sm = srv[k];
+          out.push({ id: sm.id != null ? sm.id : nextId(), role: sm.role || 'text', lead: sm.lead || '', text: String(sm.text || ''), kind: sm.kind || 'text' });
+        }
+        for (var m = start + upto; m < loc.length; m++) {
+          var lm = loc[m];
+          out.push({ id: lm.id != null ? lm.id : nextId(), role: lm.role || 'text', lead: lm.lead || '', text: String(lm.text || ''), kind: lm.kind || 'text' });
+        }
+        return { msgs: out, orphans: [], overlap: upto, direction: 'server-clipped-head' };
       }
       return null;
     }
@@ -1227,6 +1269,8 @@
     // slice pair so a fuller local streaming body is retained and rendered local IDs are preserved.
     var clipped = clippedHeadAlign(server, local);
     if (clipped) return clipped;
+    var revClipped = serverClippedHeadAlign(server, local);
+    if (revClipped) return revClipped;
     if (local.length <= server.length) {
       for (var st = server.length - local.length; st >= 0; st--) {
         if (seqAt(server, st, local, 0, local.length, true)) {
