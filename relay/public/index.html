@@ -5075,8 +5075,8 @@ let _reanchorRaf = 0, _reanchorTimer = 0, _reanchorTries = 0;
 // Measured on the iPhone 14 Pro after the Threads composer re-anchor reset: ot 0, vv.height 358 and
 // innerHeight 358 (the keyboard was still on screen; innerHeight recovered to 695 only later, with no
 // visualViewport event). With the inset measured against that sample the keyboard read as 0 and kb-open
-// flipped off while the keyboard was up. So while a presentation is active (kb-open is on) the baseline
-// stays the resting layout height, and a resting innerHeight is never learned while kb-open is on.
+// flipped off while the keyboard was up. So a keyboard-presenting sample (see keyboardInset) measures
+// against the resting layout height, and a resting innerHeight is never learned while kb-open is on.
 // INITIAL BASELINE: a reload while the OS keyboard is still up (measured on the 14 Pro) evaluates this
 // script with innerHeight already shrunk to the visible height (358) while the layout viewport
 // (documentElement.clientHeight) still reads 695 - so the starting baseline takes the larger of the two.
@@ -5103,8 +5103,18 @@ function keyboardInset(vv){
   if(!vv || !(vv.height>0)) return 0;
   const vs=vv.scale>0 ? vv.scale : 1;
   const kbActive=document.documentElement.classList.contains('kb-open');
-  const base=((viewportPanned(vv) || kbActive) && _vvBaseH>0 && _vvBaseW===(window.innerWidth||0))
-    ? Math.max(window.innerHeight||0, _vvBaseH)   // a pan - or a keyboard presentation - that shrinks innerHeight must not read as no keyboard
+  const layoutH=document.documentElement.clientHeight||0;
+  // A SAMPLE IS KEYBOARD-PRESENTING when the visible height (in layout px) is more than the 140px threshold
+  // below the LAYOUT viewport height - documentElement.clientHeight, which the OS keyboard does not shrink
+  // (measured 695 while the keyboard was up on the 14 Pro) - or the viewport is panned, or a presentation is
+  // already active. A genuine window resize shrinks clientHeight together with innerHeight, so it is not
+  // mistaken for a keyboard. While presenting, the baseline is the resting layout height, never a
+  // keyboard-shrunk innerHeight: iOS 26.5 shrinks innerHeight by the pan (446 = 699 - 253), iOS 26.4.2
+  // reports it shrunk to the visible height (358) even unpanned - on the first unpanned keyboard resize,
+  // right after a re-anchor reset, and on a reload with the keyboard still up.
+  const presenting=viewportPanned(vv) || kbActive || (layoutH>0 && vv.height*vs + 140 < layoutH);
+  const base=(presenting && _vvBaseH>0 && _vvBaseW===(window.innerWidth||0))
+    ? Math.max(window.innerHeight||0, _vvBaseH)   // a presentation that shrinks innerHeight must not read as no keyboard
     : (window.innerHeight||0);
   return Math.max(0, Math.round(base - vv.height*vs));
 }
