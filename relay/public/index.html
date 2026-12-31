@@ -354,24 +354,29 @@
   html.kb-open #actionsheet .shkeys { display:none; }
   /* With the key rows gone the sheet shrinks to its composer, so the terminal gets the difference back. */
   html.kb-open #actionsheet { height:auto; max-height:none; }
-  /* MOUSE PAD. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf the carousel
-     scrolled past. The pad turns the whole screen into a relative trackpad over the SAME grid, and hides
-     every piece of chrome that would steal a gesture or a row. The exit chip lives INSIDE the surface but
-     above it (its own touch target), so the mode can never trap a user; state is memory-only, and every
-     view or session switch drops it (see setPadMode callers). */
+  /* MOUSE PAD + SCROLL MODE. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf
+     the carousel scrolled past. Mouse mode turns the whole screen into a relative trackpad over the SAME
+     grid; Scroll mode splits it Steam-Deck style (left half = dedicated scroll wheel, right half = the same
+     mouse pad), and both hide every piece of chrome that would steal a gesture or a row. The exit chip lives
+     INSIDE the surface but above it (its own touch target), so a mode can never trap a user; state is
+     memory-only, and every view or session switch drops it (see setPointerMode callers). */
   #app.padmode .brand, #app.padmode .top-actions, #app.padmode #tabwrap,
   #app.padmode #status, #app.padmode #keybar, #app.padmode #quickkeys,
   #app.padmode #mobileNav, #app.padmode #empty, #app.padmode #jumplive,
-  #app.padmode #scrollstate, #app.padmode #narrowgrid, #app.padmode #paused { display:none !important; }
-  #app.padmode { grid-template-rows:minmax(0,1fr) !important; grid-template-areas:"term" !important; }
+  #app.padmode #scrollstate, #app.padmode #narrowgrid, #app.padmode #paused,
+  #app.scrollmode .brand, #app.scrollmode .top-actions, #app.scrollmode #tabwrap,
+  #app.scrollmode #status, #app.scrollmode #keybar, #app.scrollmode #quickkeys,
+  #app.scrollmode #mobileNav, #app.scrollmode #empty, #app.scrollmode #jumplive,
+  #app.scrollmode #scrollstate, #app.scrollmode #narrowgrid, #app.scrollmode #paused { display:none !important; }
+  #app.padmode, #app.scrollmode { grid-template-rows:minmax(0,1fr) !important; grid-template-areas:"term" !important; }
   /* pinch-zoom only: the pane must not pan under the pad, but the page stays zoomable (a blanket
      no-gestures value here is the one thing the mobile regression suite forbids). */
-  #term.padmode { touch-action:pinch-zoom; }
+  #term.padmode, #term.scrollmode { touch-action:pinch-zoom; }
   #padui {
     position:fixed; inset:0; z-index:60; display:none;
     touch-action:pinch-zoom; -webkit-user-select:none; user-select:none;
   }
-  #app.padmode #padui { display:block; }
+  #app.padmode #padui, #app.scrollmode #padui { display:block; }
   #padcross {
     position:absolute; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%;
     border:2px solid var(--rose); box-shadow:0 0 0 1px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.35);
@@ -391,12 +396,32 @@
     background:rgba(0,0,0,.72); color:var(--txt); font:600 16px/1 ui-monospace,monospace;
     touch-action:manipulation;
   }
+  /* The direct Mouse <-> Scroll switch: one tap flips the pad overlay between the two modes, so toggling
+     never needs a round trip through the keyboard sheet. Same touch target rules as the other chips. */
+  #padswap {
+    position:absolute; top:10px; right:62px; height:44px; min-width:44px; padding:0 12px; z-index:2;
+    display:grid; place-items:center; border-radius:22px; border:1px solid var(--line);
+    background:rgba(0,0,0,.72); color:var(--txt); font:600 12px/1 ui-monospace,monospace;
+    touch-action:manipulation;
+  }
   #padchip {
-    position:absolute; left:10px; top:10px; z-index:1; max-width:calc(100% - 68px);
+    position:absolute; left:10px; top:10px; z-index:1; max-width:calc(100% - 160px);
     padding:7px 9px; border-radius:8px; border:1px solid var(--warn);
     background:rgba(0,0,0,.78); color:var(--warn); font:600 12px/1.35 ui-monospace,monospace;
   }
   #padchip[hidden] { display:none; }
+  /* SCROLL MODE split guide: a quiet 50% divider with one label per half. pointer-events:none so the guide
+     never eats a gesture, and low contrast so the terminal stays readable underneath it. */
+  #padsplit { position:absolute; inset:0; display:none; pointer-events:none; }
+  #padui.scrollui #padsplit { display:block; }
+  #padsplit .splitline { position:absolute; left:50%; top:0; bottom:0; width:1px; background:rgba(255,255,255,.16); }
+  #padsplit .sidelabel {
+    position:absolute; top:50%; transform:translateY(-50%); width:50%; text-align:center;
+    font:600 12px/1.6 ui-monospace,monospace; letter-spacing:.12em; color:rgba(255,255,255,.30);
+    white-space:pre-line;
+  }
+  #padsplit .sleft { left:0; }
+  #padsplit .sright { left:50%; }
   #padhint {
     position:absolute; left:50%; bottom:12px; transform:translateX(-50%); z-index:1;
     padding:5px 9px; border-radius:999px; background:rgba(0,0,0,.6); color:var(--muted);
@@ -1278,6 +1303,8 @@
       <section class="shpanel" data-sheet-panel="pointer" aria-label="Pointer">
         <p class="shhint">The whole screen becomes a trackpad: drag to aim the crosshair, tap to click, two fingers to scroll at the pointer, three fingers to scroll this device.</p>
         <button type="button" id="sheetpointergo" class="shexpand">Open the mouse pad</button>
+        <p class="shhint">Scroll mode splits the screen Steam Deck style: the LEFT half is a dedicated scroll wheel (drag there to scroll the active surface fast, accelerating with drag speed) while the RIGHT half stays the mouse (drag to aim, tap to click).</p>
+        <button type="button" id="sheetscrollgo" class="shexpand">Open Scroll mode</button>
         <p class="shhint" id="pointerhint">The pad hides this sheet while it is on; its ⌨ chip brings the sheet back.</p>
       </section>
     </div>
@@ -1289,8 +1316,16 @@
   <div id="padui" role="application" aria-label="Mouse pad" hidden>
     <button type="button" id="padexit" aria-label="Exit mouse pad">✕</button>
     <button type="button" id="padkb" aria-label="Back to the keyboard" title="Back to the keyboard">⌨</button>
+    <button type="button" id="padswap" aria-label="Switch to Scroll mode" title="Switch mode">scroll</button>
     <div id="padchip" role="status" hidden></div>
     <div id="padcross" aria-hidden="true"></div>
+    <div id="padsplit" aria-hidden="true">
+      <div class="splitline"></div>
+      <div class="sidelabel sleft">▲
+SCROLL
+▼</div>
+      <div class="sidelabel sright">POINTER</div>
+    </div>
     <div id="padhint" aria-hidden="true">drag to move · tap to click · two fingers to scroll</div>
   </div>
 
@@ -1513,7 +1548,7 @@ function setMobileView(view, persist=true){
   if(!MOBILE_VIEWS.includes(view)) view='terminal';
   // The pad and the sheet are both Terminal-view surfaces. Leaving the view drops them, so the user can
   // never end up on another view with a terminal-sized overlay still swallowing every gesture.
-  if(padMode && view!==mobileView) setPadMode(false);
+  if((padMode || scrollMode) && view!==mobileView) setPointerMode(false);
   if(sheetSection!==null && view!==mobileView) sheetClose(false);
   const wasTerminalHidden = mobileView==='sessions' || mobileView==='fleet';
   mobileView=view;
@@ -3999,9 +4034,25 @@ let selectMode = false;            // when ON, the terminal FREEZES so text can 
 // MOUSE PAD (phone). Never persisted: a reload, a view switch or a session switch drops it. padPoint is a
 // VIEWPORT point (not a cell): the cell is asked of the shipped mapping at gesture time, so pan and zoom
 // can never leave a stale coordinate behind.
+// SCROLL MODE (HAR-55) is the second pad policy on the SAME overlay: left half = dedicated scroll wheel,
+// right half = the mouse pad. padMode and scrollMode are mutually exclusive mirrors of one mode value
+// (setPointerMode); every reader below stays valid.
 let padMode = false;
+let scrollMode = false;
 let padPoint = { x: 0, y: 0 };
-const padGest = { active:false, two:false, three:false, onExit:false, dist:0, t0:0, lastX:0, lastY:0, accY:0 };
+const padGest = { active:false, two:false, three:false, noClick:false, anchor:false, dist:0, t0:0, lastX:0, lastY:0, accY:0, ids:[] };
+let padRefitTimer = 0;
+// Scroll-mode gesture state. A touch's half is LATCHED at touchstart (touchSides) so a drag that crosses the
+// divider never flips sides mid-gesture. scrollGest is the left-thumb wheel: its own accumulator, a ~80 ms
+// velocity window for speed-based acceleration, and a re-anchor flag for orientation/resize mid-drag.
+const touchSides = new Map();      // touch.identifier -> 'left' | 'right'
+const chipIds = new Set();         // touch.identifier of fingers that landed on a control chip
+const surfIds = new Set();         // touch.identifier of ADMITTED surface fingers (both modes): a finger that began outside the overlay never enters gesture math
+const scrollGest = { leftId:null, lastY:0, lastT:0, accY:0, samples:[], prevDir:0, anchor:true, route:'' };
+function resetScrollGest(keepSides){
+  scrollGest.leftId=null; scrollGest.accY=0; scrollGest.samples=[]; scrollGest.prevDir=0; scrollGest.anchor=true; scrollGest.route='';
+  if(!keepSides){ touchSides.clear(); chipIds.clear(); surfIds.clear(); }
+}
 let _frozenBuf = [];               // output that arrived while frozen, buffered so the highlight survives; flushed on unfreeze
 let _frozenBytes = 0;
 let _frozenLost = false;
@@ -5125,91 +5176,250 @@ function padUpdateChip(){
   let text='';
   if(s.leaked) text='Pointer input is paused: this session echoed a click back. Exit and reopen the terminal.';
   else if(!s.clickable) text='This app has not armed pointer input. Scrolling stays on this device.';
-  else if(!s.armed) text='Owner-proof mode: taps send; two-finger scroll stays on this device.';
+  else if(!s.armed) text=scrollMode ? 'Owner-proof mode: taps send; the scroll pane stays on this device.' : 'Owner-proof mode: taps send; two-finger scroll stays on this device.';
   if(padChipShown===text) return;
   padChipShown=text;
   el.hidden=!text;
   if(text) el.textContent=text;
 }
-function setPadMode(on){
-  on=!!on;
-  if(on && !isMobile()) return false;              // the pad is a phone surface; the sheet's Pointer section is where it starts
-  if(on && padMode) return true;
-  if(on && sheetSection!==null) sheetClose(false);  // one popup ever: the pad takes the screen from the sheet
-  if(on && mobileView!=='terminal') setMobileView('terminal');
-  padMode=on;
+function padHintText(){
+  const h=document.getElementById('padhint');
+  if(h) h.textContent = scrollMode ? 'left: scroll · right: drag to move · tap to click' : 'drag to move · tap to click · two fingers to scroll';
+  const sw=document.getElementById('padswap');
+  if(sw){
+    sw.textContent = scrollMode ? 'mouse' : 'scroll';
+    sw.setAttribute('aria-label', scrollMode ? 'Switch to Mouse mode' : 'Switch to Scroll mode');
+  }
+  const ex=document.getElementById('padexit');
+  if(ex) ex.setAttribute('aria-label', scrollMode ? 'Exit scroll mode' : 'Exit mouse pad');
+  const u=document.getElementById('padui');
+  if(u) u.setAttribute('aria-label', scrollMode ? 'Scroll pad' : 'Mouse pad');
+}
+function resetPadGestures(keepSides){
+  padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false; padGest.accY=0; padGest.ids=[];
+  resetScrollGest(keepSides);
+}
+// Where the crosshair starts. Mouse mode centres it on the visible grid; Scroll mode starts it in the RIGHT
+// half (the pointer side of the split) so the initial pointer is never parked under the scroll wheel.
+function padHomePoint(r){
+  if(!r) return { x:innerWidth/2, y:innerHeight/2 };
+  if(scrollMode){
+    const mid=innerWidth/2;
+    const l=Math.max(r.left, mid);
+    return { x: l < r.right ? (l+r.right)/2 : (r.left+r.right)/2, y:(r.top+r.bottom)/2 };
+  }
+  return { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 };
+}
+// THE ONE POINTER-MODE SWITCH. mode: false | 'mouse' | 'scroll'. padMode/scrollMode are its mirrors; both
+// modes share the overlay, the chips and the crosshair, and remain mutually exclusive with each other and
+// with the keyboard sheet (one popup ever). Memory-only, like the pad always was.
+function setPointerMode(mode){
+  mode = (mode==='mouse' || mode==='scroll') ? mode : false;
+  if(mode && !isMobile()) return false;            // the pad is a phone surface; the sheet's Pointer section is where it starts
+  if(mode==='mouse' && padMode) return true;
+  if(mode==='scroll' && scrollMode) return true;
+  const prev = padMode ? 'mouse' : (scrollMode ? 'scroll' : false);
+  if(mode && sheetSection!==null) sheetClose(false);  // one popup ever: the pad takes the screen from the sheet
+  if(mode && mobileView!=='terminal') setMobileView('terminal');
+  padMode = mode==='mouse';
+  scrollMode = mode==='scroll';
   const app=$('#app'), termEl=$('#term'), ui=$('#padui');
-  if(app) app.classList.toggle('padmode', on);
-  if(termEl) termEl.classList.toggle('padmode', on);
-  if(ui) ui.hidden=!on;
-  padGest.active=false; padGest.two=false; padGest.three=false; padGest.onExit=false; padGest.accY=0;
-  if(on){
-    const r=padVisibleRect();
-    padPoint = r ? { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 } : { x:innerWidth/2, y:innerHeight/2 };
+  if(app){ app.classList.toggle('padmode', padMode); app.classList.toggle('scrollmode', scrollMode); }
+  if(termEl){ termEl.classList.toggle('padmode', padMode); termEl.classList.toggle('scrollmode', scrollMode); }
+  if(ui){ ui.hidden=!mode; ui.classList.toggle('scrollui', scrollMode); }
+  resetPadGestures();
+  padChipShown=null;
+  padHintText();
+  if(mode){
+    padPoint = padHomePoint(padVisibleRect());
     padDraw(); padUpdateChip();
-    // One layout turn after the chrome leaves, re-fit the pane to the reclaimed screen and re-centre.
-    setTimeout(()=>{
-      if(!padMode) return;
+    clearTimeout(padRefitTimer);
+    // One layout turn after the chrome leaves: the layout settle (viewport refit + terminal surface heal) runs
+    // for an entry AND for a same-overlay Mouse<->Scroll swap, even when the swap lands inside the entry's
+    // 60 ms window. Only the recentre is fenced: it belongs to an ENTRY, never to a swap, and it never yanks a
+    // pointer the user already moved.
+    const entry = prev===false;
+    const home = entry ? { x:padPoint.x, y:padPoint.y } : null;
+    const entryMode = mode;
+    padRefitTimer=setTimeout(()=>{
+      padRefitTimer=0;
+      if(!padMode && !scrollMode) return;
       try{ applyViewport(); doFit(); healTerminalSurface('padmode'); }catch(e){}
-      const rr=padVisibleRect();
-      if(rr) padPoint={ x:(rr.left+rr.right)/2, y:(rr.top+rr.bottom)/2 };
-      padPoint=padClamp(padPoint); padDraw(); padUpdateChip();
+      if(home && ((entryMode==='scroll')===scrollMode) && padPoint.x===home.x && padPoint.y===home.y)
+        padPoint=padClamp(padHomePoint(padVisibleRect()));
+      padDraw(); padUpdateChip();
     }, 60);
-  } else {
+  } else if(prev){
+    clearTimeout(padRefitTimer); padRefitTimer=0;
     try{ term.focus({preventScroll:true}); }catch(e){}
-    flash('Mouse pad off');
+    flash(prev==='scroll' ? 'Scroll mode off' : 'Mouse pad off');
   }
   return true;
+}
+function setPadMode(on){ return setPointerMode(on ? 'mouse' : false); }
+function setScrollMode(on){ return setPointerMode(on ? 'scroll' : false); }
+// SCROLL-MODE WHEEL SINK. lines is SIGNED notches: positive = scroll UP (finger dragged down), the same
+// polarity as the pad's two-finger scroll and the desktop wheel. Every emission re-checks the route, so a
+// DECRST/disarm, a buffer change, or a tripped leak latch mid-drag can never send stale reports into a shell.
+function scrollLinesPerNotch(){
+  const ch=(cellMetrics().h)||18;
+  return Math.max(1, Math.floor(WHEEL_NOTCH_PX/ch));   // same lines/notch the desktop local wheel moves
+}
+function scrollRoute(){
+  let leaked=false; try{ leaked=!!(mouseGuard.leakBlocked && mouseGuard.leakBlocked()); }catch(e){}
+  let alt=false; try{ alt = term.buffer.active.type==='alternate'; }catch(e){}
+  if(leaked) return alt ? 'leaked-alt' : 'leaked-local';
+  if(appTakesMouse()) return 'armed';
+  return alt ? 'alt' : 'local';
+}
+// Watch the wheel route across session output (DECSET/DECRST, alt-buffer switches, the leak latch) so a
+// sub-notch remainder or velocity window earned on one route is discarded the moment the route changes -
+// before the next delta is integrated. Called from noteSessionOutput and from the left-wheel move.
+function noteScrollRoute(){
+  const r=scrollRoute();
+  if(scrollGest.route && scrollGest.route!==r){ scrollGest.accY=0; scrollGest.samples=[]; scrollGest.prevDir=0; }
+  scrollGest.route=r;
+}
+function scrollEmit(lines){
+  if(!lines) return;
+  const px=-lines*WHEEL_NOTCH_PX;                      // finger down = read up; negative -> button 64 / PageUp
+  const route=scrollRoute();
+  if(route==='armed'){
+    // The app owns the wheel. If sendOwnerWheel declines (no cell under the crosshair) stop here: NEVER fall
+    // through to page keys on an app that is reading the mouse.
+    sendOwnerWheel(px, padPoint.x, padPoint.y, true);
+    markActive(); return;
+  }
+  if(route==='leaked-alt'){ markActive(); return; }      // pointer input paused; alt buffer has no local scrollback
+  if(route==='leaked-local' || route==='local'){
+    noteUserScroll();
+    try{ term.scrollLines(-(lines*scrollLinesPerNotch())); }catch(e){}
+    markActive(); return;
+  }
+  scrollAlternate(px);                                   // unarmed pager: rate-limited page keys, as on the pane
+  markActive();
 }
 (function(){
   const ui=document.getElementById('padui');
   if(!ui) return;
   const exitBtn=document.getElementById('padexit');
-  if(exitBtn) exitBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); });
+  if(exitBtn) exitBtn.addEventListener('click', e=>{ e.preventDefault(); setPointerMode(false); });
   // The hand-off back to the one keyboard sheet. ✕ stays a plain exit (the pad tests pin that); this is the
   // second, explicitly-labelled way back into the same surface the Pointer section launched the pad from.
   const kbBtn=document.getElementById('padkb');
-  if(kbBtn) kbBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); sheetShow('pointer'); });
+  if(kbBtn) kbBtn.addEventListener('click', e=>{ e.preventDefault(); setPointerMode(false); sheetShow('pointer'); });
+  // Direct Mouse <-> Scroll switch; visible in both modes.
+  const swapBtn=document.getElementById('padswap');
+  if(swapBtn) swapBtn.addEventListener('click', e=>{ e.preventDefault(); setPointerMode(padMode ? 'scroll' : 'mouse'); });
   // Hardware Escape is the second exit, and it must reach us before xterm turns it into a key for the app.
   document.addEventListener('keydown', e=>{
-    if(padMode && e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); setPadMode(false); }
+    if((padMode || scrollMode) && e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); setPointerMode(false); }
   }, true);
 
   const avgY=ts=>{ let s=0; for(const t of ts) s+=t.clientY; return s/ts.length; };
   const avgX=ts=>{ let s=0; for(const t of ts) s+=t.clientX; return s/ts.length; };
+  const nowMs=()=> (window.performance && performance.now) ? performance.now() : Date.now();
+  const isLeft=t=>touchSides.get(t.identifier)==='left';
+  const isRight=t=>touchSides.get(t.identifier)==='right';
+  const CHIP_SEL='#padexit,#padkb,#padswap';
+  // iOS Safari can hand a Text node as Touch.target (a chip's label text); unwrap it to its element first.
+  const elemOf=n=>(n && n.nodeType===3) ? n.parentElement : n;
+  const chipTarget=el=>{ const n=elemOf(el); return !!(n && n.closest && n.closest(CHIP_SEL)); };
+  // Per-TOUCH chip ownership: a finger that landed on a control chip never becomes a surface gesture, and a
+  // surface finger is never mistaken for a chip tap. Real Touch objects carry their own target; synthetic
+  // events without one fall back to the event target.
+  const isChipTouch=(t,evt)=>{ const tg=(t && t.target != null) ? t.target : (evt && evt.target); return chipTarget(tg); };
+  // Touches that STARTED in THIS event. Real events list them in changedTouches — that list is the
+  // authoritative new lifetime: a reused identifier gets its old half/chip mapping cleared before it is
+  // re-classified. Synthetic tests that carry only `touches` fall back to ids not currently admitted or
+  // chip-owned. A finger that began outside the overlay is never admitted.
+  const freshIds=(e,ts)=>{
+    const ch=Array.from(e.changedTouches||[]);
+    if(ch.length) return ch;
+    return ts.filter(t=>!surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+  };
+  // LATCH each new touch's half from the overlay's own rect midpoint (matches the drawn 50% divider) and keep
+  // it for the life of that touch: a drag that crosses the divider never changes side mid-gesture.
+  const latchSides=ts=>{
+    const r=ui.getBoundingClientRect();
+    const midX=r.left + r.width/2;
+    for(const t of Array.from(ts||[])) if(!touchSides.has(t.identifier)) touchSides.set(t.identifier, t.clientX < midX ? 'left' : 'right');
+  };
+  // A size/orientation change mid-drag RE-ANCHORS instead of dropping the drag: the left wheel re-anchors on
+  // its next move (scrollGest.anchor), and the right drag keeps its state with a fresh baseline and click
+  // suppressed (padGest.anchor). Changing baseline can never emit a jump or a click.
+  const reanchor=()=>{
+    resetScrollGest(true);
+    if(padGest.active){ padGest.anchor=true; padGest.accY=0; padGest.dist=9999; padGest.noClick=true; }
+  };
+  window.addEventListener('resize', ()=>{ if(padMode || scrollMode) reanchor(); });
+  window.addEventListener('orientationchange', ()=>{ if(padMode || scrollMode) reanchor(); });
+  // iOS Safari often omits touchend/touchcancel when backgrounded: drop all touch identity then, so a reused
+  // identifier can never route to a stale half.
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.hidden && (padMode || scrollMode)){ padGest.anchor=false; resetPadGestures(false); }
+  });
 
-  ui.addEventListener('touchstart', e=>{
-    if(!padMode) return;
-    const t=e.target;
-    // The exit chip and the keyboard chip own their own taps. Do NOT preventDefault here, or the
-    // synthesized click never lands and the user is trapped by the very control that exists to release them.
-    if(t && t.closest && (t.closest('#padexit') || t.closest('#padkb'))){ padGest.onExit=true; return; }
-    padGest.onExit=false;
-    e.preventDefault(); e.stopPropagation();
-    padUpdateChip();
-    const ts=e.touches||[];
+  // ---- the mouse-pad gesture core, shared by Mouse mode (all surface touches) and Scroll mode's RIGHT half ----
+  function padStart(ts){
+    padGest.ids = ts.map(t=>t.identifier);
+    padGest.anchor=false;
     if(ts.length>=2){
-      padGest.active=true; padGest.two=true; padGest.accY=0;
+      padGest.active=true; padGest.two=true; padGest.three=false; padGest.noClick=true; padGest.accY=0;
       padGest.lastX=avgX(ts); padGest.lastY=avgY(ts);
       return;
     }
     if(ts.length===1){
-      padGest.active=true; padGest.two=false; padGest.dist=0; padGest.t0=Date.now();
+      padGest.active=true; padGest.two=false; padGest.three=false; padGest.noClick=false;
+      padGest.dist=0; padGest.t0=Date.now();
       padGest.lastX=ts[0].clientX; padGest.lastY=ts[0].clientY;
     }
-  }, {passive:false, capture:true});
-
-  ui.addEventListener('touchmove', e=>{
-    if(!padMode || !padGest.active || padGest.onExit) return;
-    e.preventDefault(); e.stopPropagation();
-    const ts=e.touches||[];
+  }
+  // A RIGHT-side finger release (shared by both modes). Called only when a tracked pointer id actually lifted.
+  function padEnd(right){
+    const was=padGest.active, two=padGest.two, three=padGest.three, dist=padGest.dist, dt=Date.now()-padGest.t0, noClick=padGest.noClick;
+    if(right.length===0){
+      padGest.ids=[]; padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+      // A press that moved is a drag; one that did not is a click. Multi-finger scrolls and suppressed
+      // releases (after any multi-touch) never click.
+      if(was && !two && !three && !noClick && dist<8 && dt<300){
+        const cell=padPointCell();
+        if(cell){ clickPtyCell(cell.row, cell.col, '', false, ownerClickPane()); padUpdateChip(); }
+      }
+      return;
+    }
+    if(right.length===1){
+      // A multi-touch release leaving ONE finger: it resumes as a pointer drag from where it is, and its own
+      // release can never click (tap suppression survives the count change).
+      padGest.ids=right.map(t=>t.identifier);
+      padGest.active=true; padGest.two=false; padGest.three=false; padGest.noClick=true;
+      padGest.anchor=false; padGest.accY=0; padGest.lastX=right[0].clientX; padGest.lastY=right[0].clientY;
+      return;
+    }
+    // 2+ fingers remain (e.g. 3->2): re-baseline the centroid and accumulator so the lifted finger's
+    // position cannot cause a jump; click stays suppressed for the rest of the gesture.
+    padGest.ids=right.map(t=>t.identifier);
+    padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0;
+    padGest.lastX=avgX(right); padGest.lastY=avgY(right);
+    if(right.length>=3){ padGest.three=true; padGest.two=true; }
+    else { padGest.two=true; padGest.three=false; }
+  }
+  function padMove(ts){
+    if(padGest.anchor){
+      // Resize/orientation/visibility re-anchor: adopt the surviving fingers' position, move nothing, and
+      // never let the resumed drag end as a click.
+      padGest.anchor=false;
+      padGest.lastX=avgX(ts); padGest.lastY=avgY(ts); padGest.accY=0;
+      padGest.dist=9999; padGest.noClick=true;
+      return;
+    }
     if(padGest.three || ts.length>=3){
       // THREE FINGERS = this device's own scrollback, ALWAYS. Two fingers belong to the app (the wheel
       // report it asked for), but an app that takes the mouse is free to ignore the wheel - and then a
       // phone has no way to reach rows below the pane, or a button at the bottom of its screen. This is
       // the touch equivalent of shift+wheel on a real pane: a capability beside the app's wheel, never a
       // mode the user has to find. It writes nothing into the app's stdin.
-      padGest.three=true;
+      padGest.three=true; padGest.noClick=true;
       const y3=avgY(ts), dy3=y3-padGest.lastY;
       padGest.lastY=y3;
       if(!dy3) return;
@@ -5223,7 +5433,7 @@ function setPadMode(on){
       return;
     }
     if(padGest.two || ts.length>=2){
-      padGest.two=true;
+      padGest.two=true; padGest.noClick=true;
       const y=avgY(ts), dy=y-padGest.lastY;
       padGest.lastY=y;
       if(!dy) return;
@@ -5249,27 +5459,243 @@ function setPadMode(on){
     const gain=2.5;                            // thumb travel is small; the crosshair needs the reach
     padPoint=padClamp({ x:padPoint.x+dx*gain, y:padPoint.y+dy*gain });
     padDraw();
+  }
+
+  // ---- the Scroll-mode LEFT-half wheel: continuous, velocity-accelerated, latched to the first left touch ----
+  function leftAnchor(primary){
+    const g=scrollGest;
+    g.leftId=primary.identifier; g.lastY=primary.clientY; g.lastT=nowMs();
+    g.accY=0; g.samples=[{ t:g.lastT, y:primary.clientY }]; g.prevDir=0; g.anchor=false;
+    try{ g.route=scrollRoute(); }catch(e){}
+  }
+  function leftMove(left){
+    const g=scrollGest;
+    let primary=left.find(t=>t.identifier===g.leftId);
+    if(!primary){ leftAnchor(left[0]); return; }      // primary lifted (another left thumb remains): re-anchor
+    if(g.anchor){ leftAnchor(primary); return; }      // resize/orientation mid-drag: start from here, no jump
+    const y=primary.clientY, dy=y-g.lastY;
+    const now=nowMs();
+    g.lastY=y; g.lastT=now;
+    if(!dy) return;
+    // Route-change guard BEFORE integrating: partial wheel debt or velocity earned on one route (local vs
+    // armed vs pager vs leak-latched) must never be spent after the route changes mid-drag.
+    noteScrollRoute();
+    const dir=dy>0 ? 1 : -1;
+    if(g.prevDir && dir!==g.prevDir){ g.accY=0; g.samples=[]; }   // reversal: reset BEFORE measuring velocity
+    g.prevDir=dir;
+    // velocity over the last ~80 ms (px/ms); elapsed floor keeps coalesced frames stable. After a reset the
+    // window holds only this sample, so a reversal or route change always restarts at baseline gain (1.5x).
+    g.samples.push({ t:now, y:y });
+    while(g.samples.length>2 && now - g.samples[0].t > 80) g.samples.shift();
+    const a=g.samples[0], b=g.samples[g.samples.length-1];
+    const span=Math.max(16, b.t - a.t);
+    const v=Math.abs(b.y - a.y) / span;
+    const gain=Math.min(4.5, Math.max(1.5, 1.5 + v*0.6));
+    g.accY += dy * gain;
+    let lines=Math.trunc(g.accY / WHEEL_NOTCH_PX);
+    if(!lines) return;
+    if(lines>8) lines=8; else if(lines<-8) lines=-8;          // bounded per event
+    g.accY -= lines*WHEEL_NOTCH_PX;
+    if(Math.abs(g.accY) >= WHEEL_NOTCH_PX) g.accY=0;          // a stalled frame never banks a backlog
+    scrollEmit(lines);
+  }
+  function leftEnd(left){
+    const g=scrollGest;
+    if(!left.length){ resetScrollGest(true); return; }
+    if(!left.some(t=>t.identifier===g.leftId)) leftAnchor(left[0]);
+  }
+  // A tracked pad finger that vanished from e.touches WITHOUT an explicit release (the OS dropped its event):
+  // forget it and re-baseline any surviving finger with clicks suppressed. Only a pointer listed in
+  // changedTouches can complete a tap, and an unexplained disappearance never counts as a release.
+  const reconcilePad=(list, dropIds)=>{
+    if(!padGest.active) return false;
+    const ids=padGest.ids;
+    const missing=dropIds || ids.filter(id=>!list.some(t=>t.identifier===id));
+    const gone=ids.filter(id=>missing.includes(id));
+    if(!gone.length) return false;
+    const keep=ids.filter(id=>!gone.includes(id));
+    const surv=list.filter(t=>keep.includes(t.identifier));
+    padGest.ids=keep;
+    if(!keep.length || !surv.length){
+      padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+      padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      return true;
+    }
+    padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0; padGest.dist=9999;
+    padGest.two=keep.length>=2; padGest.three=keep.length>=3;
+    padGest.lastX=avgX(surv); padGest.lastY=avgY(surv);
+    return true;
+  };
+  const pruneIdentity=live=>{
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+  };
+
+  ui.addEventListener('touchstart', e=>{
+    if(!padMode && !scrollMode) return;
+    const ts=Array.from(e.touches||[]);
+    const live=new Set(ts.map(t=>t.identifier));
+    // Prune identity left behind by a missed touchend (e.g. iOS backgrounding): any tracked id no longer in
+    // e.touches is stale, so a reused identifier can never inherit an old half, admission or chip flag.
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+    // A tracked pointer that vanished without a touchend must leave padGest too: otherwise its later
+    // "release" would read as a click. Surviving pad fingers stay tracked, re-baselined with click suppressed.
+    let padTouched=false;
+    if(padGest.active){
+      for(const id of [...padGest.ids]) if(!live.has(id)){ padGest.ids=padGest.ids.filter(x=>x!==id); padTouched=true; }
+    }
+    // Fingers that STARTED in this event are fresh lifetimes: clear any stale mapping for the identifier,
+    // then classify it once from the touch's own target (real Touch.target, else the event target) as
+    // chip-owned or an admitted surface finger. Fingers already held keep their existing classification.
+    const fresh=freshIds(e, ts);
+    for(const t of fresh){
+      const id=t.identifier;
+      touchSides.delete(id); chipIds.delete(id); surfIds.delete(id);
+      if(padGest.active && padGest.ids.includes(id)){ padGest.ids=padGest.ids.filter(x=>x!==id); padTouched=true; }
+      if(scrollGest.leftId===id) scrollGest.leftId=null;
+    }
+    if(padGest.active && padTouched){
+      if(!padGest.ids.length){
+        padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+        padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      } else {
+        const surv=ts.filter(t=>padGest.ids.includes(t.identifier));
+        padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0; padGest.dist=9999;
+        padGest.lastX=avgX(surv); padGest.lastY=avgY(surv);
+        padGest.two=padGest.ids.length>=2; padGest.three=padGest.ids.length>=3;
+      }
+    }
+    for(const t of fresh) if(isChipTouch(t, e)) chipIds.add(t.identifier); else surfIds.add(t.identifier);
+    // Work only with admitted, non-chip surface touches from here on. A finger that began outside the
+    // overlay, or one landing on a chip, never enters gesture math in either mode.
+    const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    if(!surf.length) return;                  // chip-only press: let the browser synthesize the chip click
+    const freshChip=fresh.some(t=>chipIds.has(t.identifier));
+    if(!freshChip){ e.preventDefault(); e.stopPropagation(); }   // a chip finger landing beside a surface finger keeps its click
+    padUpdateChip();
+    if(scrollMode){
+      latchSides(surf.filter(t=>!touchSides.has(t.identifier)));
+      const left=surf.filter(isLeft), right=surf.filter(isRight);
+      if(left.length){
+        const g=scrollGest;
+        const primary=left.find(t2=>t2.identifier===g.leftId) || left[0];
+        if(primary.identifier!==g.leftId || g.anchor) leftAnchor(primary);
+      }
+      // Start/refresh the right-half mouse gesture only when a RIGHT finger is what just arrived; a left
+      // finger (or a chip finger) landing while the right thumb is dragging must not reset the drag.
+      if(right.length){
+        const freshRight = right.some(t2=>fresh.some(t=>t.identifier===t2.identifier));
+        if(freshRight || !padGest.active) padStart(right);
+      }
+      return;
+    }
+    const freshSurf = surf.some(t2=>fresh.some(t=>t.identifier===t2.identifier));
+    if(freshSurf || !padGest.active) padStart(surf);
+  }, {passive:false, capture:true});
+
+  ui.addEventListener('touchmove', e=>{
+    if(!padMode && !scrollMode) return;
+    const ts=Array.from(e.touches||[]);
+    const live=new Set(ts.map(t=>t.identifier));
+    // Reconcile an unexplained vanished pointer BEFORE reading deltas: the survivor re-baselines (dy=0 this
+    // event) with clicks suppressed instead of computing from a stale centroid.
+    pruneIdentity(live);
+    const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    if(!surf.length){ reconcilePad([]); return; }
+    if(!scrollMode && !padGest.active) return;
+    if(scrollMode && !padGest.active && !surf.some(isLeft)) return;
+    e.preventDefault(); e.stopPropagation();
+    if(scrollMode){
+      const left=surf.filter(isLeft), right=surf.filter(isRight);
+      if(left.length) leftMove(left);
+      if(padGest.active){
+        reconcilePad(right);
+        if(right.length && padGest.active) padMove(right);
+      }
+      return;
+    }
+    reconcilePad(surf);
+    if(padGest.active) padMove(surf);
   }, {passive:false, capture:true});
 
   ui.addEventListener('touchend', e=>{
-    if(!padMode) return;
-    if(padGest.onExit){ padGest.onExit=false; return; }
-    e.preventDefault(); e.stopPropagation();
-    const was=padGest.active, two=padGest.two, three=padGest.three, dist=padGest.dist, dt=Date.now()-padGest.t0;
-    padGest.active=false; padGest.two=false; padGest.three=false;
-    if(!was || two || three) return;           // a two- or three-finger gesture is a scroll, never a click
-    if(e.touches && e.touches.length) return;  // a finger is still down
-    // A press that moved is a drag (which just moved the pointer); a press that did not is a click. Same
-    // release-time rule as the desktop gesture, so a thumb's jitter never becomes a click.
-    if(dist<8 && dt<300){
-      const cell=padPointCell();
-      if(cell){
-        clickPtyCell(cell.row, cell.col, '', false, ownerClickPane());
-        padUpdateChip();
-      }
+    if(!padMode && !scrollMode) return;
+    const remainAll=Array.from(e.touches||[]);
+    const live=new Set(remainAll.map(t=>t.identifier));
+    // Chip touches that ended keep their synthesized click: never preventDefault this event for them.
+    let chipEnded=false;
+    for(const id of [...chipIds]) if(!live.has(id)){ chipIds.delete(id); chipEnded=true; }
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+    const chipHere=chipTarget(e.target);
+    if(!(chipEnded || chipHere)){ e.preventDefault(); e.stopPropagation(); }
+    // Surviving fingers counted here are ADMITTED surface touches only: an external finger held before the
+    // overlay opened can never stand in for a press, a release or a click.
+    const remain=remainAll.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    // A lift is EXPLICIT only when changedTouches names it. Synthetic events without changedTouches keep
+    // the legacy inference (a tracked id absent from e.touches counts as ended). A tracked id that
+    // disappeared WITHOUT being named is a lost release: reconcile it with clicks suppressed, never padEnd.
+    const chIds=new Set(Array.from(e.changedTouches||[]).map(t=>t.identifier));
+    const hasCh=chIds.size>0;
+    if(scrollMode){
+      const left=remain.filter(isLeft), right=remain.filter(isRight);
+      leftEnd(left);
+      const prevIds=padGest.ids.slice();
+      const silent=hasCh ? prevIds.filter(id=>!live.has(id) && !chIds.has(id)) : [];
+      if(silent.length) reconcilePad(right, silent);
+      // RIGHT membership transitions only when a right touch actually ended: a left thumb lifting (or a chip
+      // finger lifting) never alters the right gesture, its click, or its multi-touch state.
+      const endedRight=prevIds.some(id=> hasCh ? chIds.has(id) : !right.some(t=>t.identifier===id));
+      if(endedRight) padEnd(right);
+      return;
     }
+    const prevIds=padGest.ids.slice();
+    const silent=hasCh ? prevIds.filter(id=>!live.has(id) && !chIds.has(id)) : [];
+    if(silent.length) reconcilePad(remain, silent);
+    const ended=prevIds.some(id=> hasCh ? chIds.has(id) : !remain.some(t=>t.identifier===id));
+    if(ended) padEnd(remain);
   }, {passive:false, capture:true});
-  ui.addEventListener('touchcancel', ()=>{ padGest.active=false; padGest.two=false; padGest.onExit=false; }, {passive:true});
+  ui.addEventListener('touchcancel', e=>{
+    const ts=Array.from((e && e.touches) || []);
+    const live=new Set(ts.map(t=>t.identifier));
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    // Cancelled fingers leave. Surviving admitted fingers keep their identity and side, but every gesture is
+    // re-anchored on its next move with clicks suppressed: a cancelled thumb never leaves a live gesture
+    // half-reset that a later press could re-arm into a click, and a survivor keeps working without a jump.
+    const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    const reanchorPad=list=>{
+      if(list.length){
+        padGest.ids=list.map(t=>t.identifier);
+        padGest.active=true; padGest.anchor=true; padGest.noClick=true; padGest.accY=0; padGest.dist=9999;
+        padGest.lastX=avgX(list); padGest.lastY=avgY(list);
+        padGest.two=list.length>=2; padGest.three=list.length>=3;
+      } else {
+        padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+        padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      }
+    };
+    if(scrollMode){
+      const left=surf.filter(isLeft), right=surf.filter(isRight);
+      const g=scrollGest;
+      if(left.length){
+        const primary=left.find(t=>t.identifier===g.leftId) || left[0];
+        g.leftId=primary.identifier; g.lastY=primary.clientY; g.lastT=nowMs();
+        g.accY=0; g.samples=[]; g.prevDir=0; g.anchor=true;
+      } else resetScrollGest(true);
+      reanchorPad(right);
+      return;
+    }
+    reanchorPad(surf);
+    if(!surf.length) resetScrollGest(true);
+  }, {passive:true, capture:true});
 })();
 
 // One physical wheel notch is ~100-120 px in every engine, but a trackpad reports the same motion as dozens
@@ -5728,7 +6154,8 @@ function noteSessionOutput(bytes, name){
   if(r.leaked) sendMouseInput(MOUSE_DISABLE_SEQ);
   // The pad's affordance follows the same output stream that moves the arm state: a fresh DECSET can make
   // it usable, and a caught echo must say so at once, not at the next unrelated tap.
-  if(padMode) padUpdateChip();
+  if(padMode || scrollMode) padUpdateChip();
+  noteScrollRoute();
   return r;
 }
 term.onData(d => {
@@ -6273,7 +6700,7 @@ function connect(name, isRetry){
                                      // keeps its mouse modes, a switch to another session does not
   // The pad is bound to the session it was opened on: a switch (not a re-attach) drops it so the overlay
   // cannot carry a stale crosshair onto another app's screen.
-  if(padMode && name!==prevName) setPadMode(false);
+  if((padMode || scrollMode) && name!==prevName) setPointerMode(false);
   if(sheetSection!==null && name!==prevName) sheetClose(false);
   intentional = true;
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
@@ -7377,7 +7804,7 @@ function sheetSetSection(section){
 function sheetShow(section){
   if(!isMobile()) return false;
   if(!['type','keys','scroll','pointer'].includes(section)) section='type';
-  if(padMode) setPadMode(false);                       // one popup ever
+  if(padMode || scrollMode) setPointerMode(false);     // one popup ever
   if(sheetSection===section) return true;
   if(mobileView!=='terminal') setMobileView('terminal');
   const first = sheetSection===null;
@@ -7416,6 +7843,11 @@ function sheetPointer(){
   // layout turn for the new surface.
   sheetClose(false);
   setPadMode(true);
+}
+function sheetScrollGo(){
+  // Same hand-off for Scroll mode (left scroll wheel, right mouse).
+  sheetClose(false);
+  setScrollMode(true);
 }
 function sheetModsRow(row){
   row.innerHTML='';
@@ -7519,6 +7951,7 @@ function wireSheet(){
     if(b.id==='sheetclose' || b.id==='sheetgrab'){ ev.preventDefault(); sheetClose(); return; }
     if(b.dataset.scroll){ ev.preventDefault(); sheetScroll(b.dataset.scroll); return; }
     if(b.id==='sheetpointergo'){ ev.preventDefault(); sheetPointer(); return; }
+    if(b.id==='sheetscrollgo'){ ev.preventDefault(); sheetScrollGo(); return; }
     if(b.id==='sheetsend'){ ev.preventDefault(); Promise.resolve(sheetSend(false)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
     if(b.id==='sheetsendenter'){ ev.preventDefault(); Promise.resolve(sheetSend(true)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
   });
