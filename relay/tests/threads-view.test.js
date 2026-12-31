@@ -242,6 +242,14 @@ function liveAnsi(tick) {
   return '\x1b[2J\x1b[H' + rows.map(r => String(r.text || '')).join('\r\n');
 }
 
+function liveAnsiSustained(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  // Replace the spinner row with a real new turn so progress is visible while output continues.
+  rows[43] = Object.assign({}, rows[43], { text: '⏺ Sustained live reply ' + tick });
+  for (let i = 44; i <= 48; i++) rows[i] = Object.assign({}, rows[i], { text: '' });
+  return '\x1b[2J\x1b[H' + rows.map(r => String(r.text || '')).join('\r\n');
+}
+
 test('HAR-56 live capture: repeated spinner/footer ticks do not flood the phone conversation', async t => {
   if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
   const harness = new RelayHarness();
@@ -287,4 +295,41 @@ test('HAR-56 live capture: repeated spinner/footer ticks do not flood the phone 
   assert.equal(after.texts.filter(x => /Peer request from Leaf 34/.test(x)).length, 1);
   assert.ok(after.scrollHeight > after.clientHeight, 'the live conversation is genuinely scrollable');
   assert.equal(after.loadEarlier, first.loadEarlier, 'Load earlier count is unchanged and truthful');
+});
+
+test('HAR-56 sustained live output still paints within the bounded sampling window', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const row = Object.assign(teedRow(SESSION), { cols: LIVE_CAP.cols, rows: LIVE_CAP.rows.length });
+  const host = await harness.connectHost([row]);
+  t.after(() => host.close());
+  const { context, page } = await openPhone(harness);
+  t.after(async () => { await context.close(); await harness.stop(); });
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === SESSION), 'scrollback request', TEST_TIMEOUT_MS);
+  host.sendScrollback(SESSION, liveAnsi(0));
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(SESSION) && text.includes('live') ? true : null;
+  }, 'live terminal status', TEST_TIMEOUT_MS);
+  await page.click('[data-mobile-view="threads"]');
+  await waitFor(async () => await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length > 0), 'threads open', 5000);
+  await sleep(400);
+
+  let stop = false;
+  const burst = (async () => {
+    for (let tick = 0; tick < 24 && !stop; tick++) {
+      host.sendOutput(SESSION, liveAnsiSustained(tick));
+      await sleep(80);
+    }
+  })();
+  await waitFor(async () => await page.evaluate(() =>
+    [...document.querySelectorAll('#threads .th-body')].some(n => /Sustained live reply/.test(n.textContent))
+  ), 'new turn painted while output continues', 1400);
+  stop = true;
+  await burst;
+  await sleep(400);
+  const count = await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length);
+  assert.ok(count >= 2, 'sustained output paints the new turn without stalling until the burst ends');
 });
