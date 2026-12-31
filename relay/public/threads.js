@@ -740,7 +740,9 @@
       var topChrome = neIdx[chromeCount - 1];
       var pv = topChrome - 1;
       while (pv >= 0 && !String((msgRows[pv] && msgRows[pv].text) || '').trim()) pv--;
-      var fullHeight = msgRows.length >= 20 && topChrome >= msgRows.length - 3;
+      // Full-height bottom widget band needs positive evidence (a multi-row chrome run such as telemetry
+      // + fleet/leafbar); a single adjacent telemetry-shaped line in an answer stays content.
+      var fullHeight = msgRows.length >= 20 && topChrome >= msgRows.length - 3 && chromeCount >= 2;
       var sep = pv < 0 || (topChrome - pv) >= 3 || fullHeight;
       if (sep) for (var di = 0; di < chromeCount; di++) bottomDrop[neIdx[di]] = true;
     }
@@ -955,10 +957,10 @@
       if (!s) continue;
       sawLine = true;
       nonEmpty++;
-      // Debris must START with a spinner glyph; an arithmetic expression like "2 * 3" is content.
-      if (i === 0 && !/^[·*✶✢✽✳✻✺∗∗…\u2722-\u273d]/.test(s)) return false;
-      if (!/^[\s\d()·*✶✢✽✳✻✺∗∗…\u2722-\u273d]+$/.test(s)) return false;
-      if (/[·*✶✢✽✳✻✺∗∗\u2722-\u273d]/.test(s)) sawGlyph = true;
+      // Debris must START with a Unicode spinner glyph; ASCII markdown bullets/arithmetic stay content.
+      if (i === 0 && !/^[✶✢✽✳✻✺∗…\u2722-\u273d]/.test(s)) return false;
+      if (!/^[\s\d()✶✢✽✳✻✺∗…\u2722-\u273d]+$/.test(s)) return false;
+      if (/[✶✢✽✳✻✺∗\u2722-\u273d]/.test(s)) sawGlyph = true;
     }
     return sawLine && sawGlyph && nonEmpty === 1;
   }
@@ -1162,8 +1164,12 @@
     function mergePair(srv, loc) {
       var st = String(srv.text || ''), lt = String(loc.text || '');
       var sClip = isClippedFragment(srv), lClip = isClippedFragment(loc);
+      var sNorm = sClip ? clippedFragmentText(srv) : collapseWs(stripLeadGlyph(st));
+      var lNorm = lClip ? clippedFragmentText(loc) : collapseWs(stripLeadGlyph(lt));
       var pick;
-      if (lClip && !sClip) pick = srv;
+      if (sNorm && lNorm && sNorm.indexOf(lNorm) >= 0) pick = srv;        // server is the complete source
+      else if (sNorm && lNorm && lNorm.indexOf(sNorm) >= 0) pick = loc;   // local is the complete source
+      else if (lClip && !sClip) pick = srv;
       else if (sClip && !lClip) pick = loc;
       else pick = lt.length >= st.length ? loc : srv;
       return Object.assign({}, pick, {

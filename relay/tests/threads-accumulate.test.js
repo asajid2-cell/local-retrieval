@@ -403,8 +403,10 @@ test('HAR-56 unmarked top clipping keeps the recorded thought and genuine unled 
   assert.equal(rg.msgs.length, 2, 'grown unled head aligns to the thought whose header scrolled off');
   assert.ok(rg.msgs[0].role === 'thought' && /^∴ Thinking…/.test(rg.msgs[0].text) && /continues here/.test(rg.msgs[0].text),
     'recorded thought header/role is preserved while the streamed body grows');
-  assert.equal(s.MuxThreads.mergeHistory([], [msg('text', '✶    1'), msg('text', '·    6'), msg('text', '*    3    4')], { keep: 2000, keepChars: 1000000, nextId: () => 'd' }).msgs.length, 0,
-    'isolated spinner-glyph/counter debris never becomes a message');
+  assert.equal(s.MuxThreads.mergeHistory([], [msg('text', '✶    1')], { keep: 2000, keepChars: 1000000, nextId: () => 'd' }).msgs.length, 0,
+    'Unicode spinner-glyph/counter debris never becomes a message');
+  assert.equal(s.MuxThreads.mergeHistory([], [msg('text', '·    6'), msg('text', '*    3    4')], { keep: 2000, keepChars: 1000000, nextId: () => 'd' }).msgs.length, 2,
+    'ASCII markdown bullet-like lines are preserved rather than destructively dropped');
 });
 
 test('HAR-56 distinct tool outputs and distinct progress families do not overwrite each other', () => {
@@ -428,8 +430,8 @@ test('HAR-56 distinct tool outputs and distinct progress families do not overwri
     'unled longer content is preserved instead of being discarded by a user-message containment match');
   const arithmetic = s.MuxThreads.mergeHistory([], [msg('text', '2 * 3')], { keep: 2000, keepChars: 1000000, nextId: () => 'a' });
   assert.equal(arithmetic.msgs.length, 1, 'an arithmetic expression is not spinner debris');
-  const mdList = s.MuxThreads.mergeHistory([], [msg('text', '* 1\n* 2\n* 3'), msg('assistant', '● * Note… the total cost is $500')], { keep: 2000, keepChars: 1000000, nextId: () => 'm' });
-  assert.equal(mdList.msgs.length, 2, 'markdown numeric list and markdown total sentence survive intact');
+  const mdList = s.MuxThreads.mergeHistory([], [msg('text', '* 1\n* 2\n* 3'), msg('assistant', '● * Note… the total cost is $500'), msg('text', '* 42')], { keep: 2000, keepChars: 1000000, nextId: () => 'm' });
+  assert.equal(mdList.msgs.length, 3, 'markdown numeric list, single * 42 bullet, and markdown total sentence survive intact');
 });
 
 test('HAR-56 reconcileHistory aligns a clipped local head with a newer local turn and keeps longer local tail', () => {
@@ -455,9 +457,11 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   assert.equal(rc.msgs[0].text, '● The alphabet is long enough', 'clipped-head hydration keeps the complete server message, not the clipped marker text');
   assert.equal(rc.msgs[0].role, 'assistant');
   assert.equal(rc.msgs[0].id, 99, 'local rendered id is retained separately');
+  const completeIntro = Object.assign(msg('assistant', '● Intro: The alphabet is long enough'), { id: 's0' });
   const unmarked = { id: 98, role: 'text', lead: '', text: 'The alphabet is long enough' };
-  const ru2 = s.MuxThreads.reconcileHistory([complete], [unmarked], { nextId: () => 'n' + Math.random() });
-  assert.equal(ru2.msgs[0].text, '● The alphabet is long enough', 'unmarked clipped head aligns to complete server message');
+  const ru2 = s.MuxThreads.reconcileHistory([completeIntro], [unmarked], { nextId: () => 'n' + Math.random() });
+  assert.equal(ru2.msgs[0].text, '● Intro: The alphabet is long enough', 'unmarked clipped head keeps the complete server message (including Intro and role)');
+  assert.equal(ru2.msgs[0].role, 'assistant');
   assert.equal(ru2.msgs[0].id, 98);
   // Mid-session phone opening: server S0..S49, local visible tail [clipped S42, S43..S49, S50].
   const server50 = [];

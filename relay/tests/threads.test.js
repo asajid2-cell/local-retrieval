@@ -624,18 +624,18 @@ test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a
   assert.equal(T.isGatewayFooterRow('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 42s total'), true);
   assert.equal(T.isGatewayFooterRow('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 1h 05m total'), true);
   const fullRows = [row('⏺ Answer:', false, 0)];
-  for (let i = 1; i < 29; i++) fullRows.push(row('', false, i));
+  for (let i = 1; i < 29; i++) fullRows.push(row('  substantive answer line ' + i, false, i));
   fullRows.push(row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 42s total', false, 29));
   const fullScreen = T.inspectScreen(fullRows, 'normal', 80);
-  assert.ok(!fullScreen.messages.some(m => /context 369k\/450k/.test(m.text)),
-    'full-screen footer with zero blank rows above is still chrome');
+  assert.ok(fullScreen.messages.some(m => /context 369k\/450k/.test(m.text)),
+    'a single adjacent telemetry-shaped line in a tall answer is preserved as quoted content');
   const fullRows2 = [row('⏺ Answer:', false, 0)];
-  for (let i = 1; i < 28; i++) fullRows2.push(row('', false, i));
+  for (let i = 1; i < 28; i++) fullRows2.push(row('  substantive answer line ' + i, false, i));
   fullRows2.push(row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 1h 05m total', false, 28));
   fullRows2.push(row('· working', false, 29));
   const fullScreen2 = T.inspectScreen(fullRows2, 'normal', 80);
   assert.ok(!fullScreen2.messages.some(m => /context 369k\/450k|working/.test(m.text)),
-    'full-screen 2-line footer with zero blank rows above is chrome');
+    'full-screen 2-line footer block adjacent to content is still chrome (multi-row evidence)');
 });
 
 test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {

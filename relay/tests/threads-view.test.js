@@ -333,3 +333,36 @@ test('HAR-56 sustained live output still paints within the bounded sampling wind
   const count = await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length);
   assert.ok(count >= 2, 'sustained output paints the new turn without stalling until the burst ends');
 });
+
+test('HAR-56 hydration retries after a transient HTTP 503 and renders stored history', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const host = await harness.connectHost([teedRow(SESSION)]);
+  t.after(() => host.close());
+  t.after(async () => { await harness.stop(); });
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Stored turn survives a 503 retry\r\n');
+  await waitFor(async () => {
+    const r = await fetch(`http://127.0.0.1:${harness.port}/api/threads/${SESSION}`);
+    if (!r.ok) return null;
+    const body = await r.json();
+    return (body.leaves || []).flatMap(l => l.messages).some(m => /Stored turn survives a 503 retry/.test(m.text)) ? true : null;
+  }, 'stored turn available', 8000);
+
+  const { context, page } = await openPhone(harness);
+  t.after(() => context.close());
+  let hits = 0;
+  await page.route('**/api/threads/**', async route => {
+    hits++;
+    if (hits === 1) await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' });
+    else await route.continue();
+  });
+  await page.click('[data-mobile-view="threads"]');
+  const text = await waitFor(async () => await page.evaluate(() => {
+    const hit = [...document.querySelectorAll('#threads .th-body')].find(n => /Stored turn survives a 503 retry/.test(n.textContent));
+    return hit ? hit.textContent : null;
+  }), 'hydration retried and rendered', 6000);
+  assert.match(text, /Stored turn survives a 503 retry/);
+  assert.ok(hits >= 2, 'the first failed hydration was retried after the 503');
+});
