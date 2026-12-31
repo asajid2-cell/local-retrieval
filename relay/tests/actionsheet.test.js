@@ -477,15 +477,16 @@ async function setKbSpy(page, opts = {}) {
   }, { failReset: !!opts.failReset });
 }
 async function setViewport(page, step) {
-  await page.evaluate(({ innerHeight, height, offsetTop, scale, scrollY }) => {
+  await page.evaluate(({ innerHeight, height, offsetTop, scale, scrollY, clientHeight }) => {
     const vv = window.visualViewport;
     Object.defineProperty(vv, 'height', { value: height, configurable: true });
     Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
     Object.defineProperty(vv, 'scale', { value: scale === undefined ? 1 : scale, configurable: true });
     Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true });
     if (scrollY !== undefined) Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
+    if (clientHeight !== undefined) Object.defineProperty(document.documentElement, 'clientHeight', { value: clientHeight, configurable: true });
     vv.dispatchEvent(new Event('resize'));
-  }, { innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale, scrollY: step.scrollY });
+  }, { innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale, scrollY: step.scrollY, clientHeight: step.clientHeight });
 }
 const kbState = page => page.evaluate(() => {
   const t = document.getElementById('sheettext');
@@ -629,6 +630,195 @@ test('the re-anchor is scoped to the focused Type prompt bar: another section is
   const st = await kbState(page);
   assert.equal(st.kbOpen, true, 'the keyboard is still measured on any mobile sheet section');
   assert.equal(st.scrolls.length, 0, 'a Keys section without a focused prompt bar is never re-anchored');
+});
+
+// iPhone 14 simulator (iOS 26.5) on the r4 build: switching to Threads -> Live and tapping the composer
+// ("Message this session...") raised the OS keyboard (vv.height 362, innerHeight 699) and Safari panned the
+// page down by 337 to reveal the composer at the bottom of the shell (offsetTop/scrollY 337, innerHeight
+// shrinking to 362). The shell stayed anchored at layout y=0 and sized 362px, so #app sat at rect -337..25:
+// the whole shell (topbar, threadnav, conversation) was above the visible window and the composer was
+// clipped at the top edge. The re-anchor was scoped to the Type sheet's prompt bar only, so the Threads
+// composer was never re-anchored. See mobile-input.test.js for the source-shape guard on this scope.
+test('tapping the mobile Threads composer re-anchors the panned page so the shell and composer stay in view', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => { window.__kbSpy.restoreInner = 699; window.__kbSpy.restoreScrollY = 0; });
+  await page.evaluate(() => setMobileView('threads'));
+  await page.locator('#threadinput').tap();
+  assert.equal(await page.evaluate(() => document.activeElement === document.getElementById('threadinput')), true,
+    'the tap focuses the Threads composer');
+  // Keyboard opens unpanned first, then Safari reveals the composer with a pan (the measured r4 geometry).
+  await setViewport(page, { innerHeight: 699, height: 362, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.getElementById('app').style.height), '362px',
+    'the shell is sized to the visible height when the keyboard opens');
+  await setViewport(page, { innerHeight: 362, height: 362, offsetTop: 337, scrollY: 337, clientHeight: 699 });
+  await page.waitForTimeout(500);
+  const st = await page.evaluate(() => {
+    const r = document.getElementById('threadinput').getBoundingClientRect();
+    const a = document.getElementById('app').getBoundingClientRect();
+    const vv = window.visualViewport;
+    return {
+      focused: document.activeElement === document.getElementById('threadinput'),
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+      appH: document.getElementById('app').style.height,
+      appTop: Math.round(a.top), appBottom: Math.round(a.bottom),
+      top: Math.round(r.top), bottom: Math.round(r.bottom), h: Math.round(vv.height),
+      ot: Math.round(vv.offsetTop || 0), sy: Math.round(window.scrollY || 0),
+      scrolls: (window.__kbSpy && window.__kbSpy.scrolls) || [],
+    };
+  });
+  assert.equal(st.focused, true, 'the composer keeps focus through the presentation');
+  assert.equal(st.kbOpen, true, 'the keyboard reads as open');
+  assert.equal(st.ot, 0, 'the Threads composer pan is re-anchored (offsetTop back to 0)');
+  assert.equal(st.sy, 0, 'the page scroll is back at the top');
+  assert.equal(st.appH, '362px', 'the shell is sized to the visible height');
+  assert.ok(st.appTop >= 0 && st.appBottom <= st.h + 1,
+    `the shell must sit inside the visible window, got ${st.appTop}..${st.appBottom} of ${st.h}`);
+  assert.ok(st.top >= 0 && st.bottom <= st.h + 1,
+    `the composer must sit inside the visible viewport [0, ${st.h}], got ${st.top}..${st.bottom}`);
+  assert.equal(st.scrolls.length, 1, 'window.scrollTo(0,0) is called once');
+  assert.deepEqual(st.scrolls[0], [0, 0], 'the re-anchor is window.scrollTo(0,0)');
+});
+
+test('a panned Threads view with no focused composer is not re-anchored', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => setMobileView('threads'));
+  await page.evaluate(() => document.getElementById('threadinput').blur());
+  await setViewport(page, { innerHeight: 699, height: 504, offsetTop: 230, clientHeight: 699 });
+  await page.waitForTimeout(600);
+  const st = await page.evaluate(() => ({
+    focused: document.activeElement === document.getElementById('threadinput'),
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    scrolls: (window.__kbSpy && window.__kbSpy.scrolls) || [],
+  }));
+  assert.equal(st.focused, false, 'nothing in the Threads view holds focus');
+  assert.equal(st.kbOpen, true, 'the keyboard is still measured from the geometry');
+  assert.equal(st.scrolls.length, 0, 'a Threads view without a focused composer is left alone');
+});
+
+test('a pan that lands after the last resize is caught by the Threads composer 320ms focus check', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => setMobileView('threads'));
+  await setViewport(page, { innerHeight: 699, height: 362, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  // Blur, then only offsetTop changes: Safari's delayed pan after the last resize, no 'resize' event.
+  await page.evaluate(() => {
+    document.getElementById('threadinput').blur();
+    Object.defineProperty(window.visualViewport, 'offsetTop', { value: 337, configurable: true });
+  });
+  await page.locator('#threadinput').tap();
+  await page.waitForTimeout(560);
+  const st = await page.evaluate(() => ({
+    focused: document.activeElement === document.getElementById('threadinput'),
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    ot: Math.round(window.visualViewport.offsetTop || 0),
+    scrolls: (window.__kbSpy && window.__kbSpy.scrolls) || [],
+  }));
+  assert.equal(st.focused, true, 'the tap keeps the composer focused');
+  assert.equal(st.kbOpen, true, 'kb-open stays on');
+  assert.equal(st.ot, 0, 'the delayed pan must be re-anchored by the focus check');
+  assert.equal(st.scrolls.length, 1, 'the focus check calls window.scrollTo(0,0) exactly once');
+});
+
+test('a keyboard-shrunk innerHeight after the Threads composer reset does not flip kb-open off (iOS 26.4.2)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => { window.__kbSpy.restoreScrollY = 0; });   // innerHeight stays shrunk, as on the 14 Pro
+  await page.evaluate(() => setMobileView('threads'));
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  await page.locator('#threadinput').tap();
+  // iPhone 14 Pro (iOS 26.4.2) measured geometry: keyboard up (vv.height 358) and Safari panned to 337 while
+  // innerHeight already read the visible height 358 (not 699 - 337); after scrollTo(0,0) the offsetTop
+  // sample reports ot 0 with innerHeight still 358. Measuring the inset against that sample read 0 and
+  // flipped kb-open off while the keyboard was on screen (the nav/status stayed, eating shell height).
+  await setViewport(page, { innerHeight: 358, height: 358, offsetTop: 337, scrollY: 337, clientHeight: 699 });
+  await page.waitForTimeout(500);
+  const state = () => page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    focused: document.activeElement === document.getElementById('threadinput'),
+    appH: document.getElementById('app').style.height,
+    ot: Math.round(window.visualViewport.offsetTop || 0),
+  }));
+  let st = await state();
+  assert.equal(st.kbOpen, true, 'kb-open stays on after the reset sample with a shrunk innerHeight');
+  assert.equal(st.ot, 0, 'the pan is reset');
+  assert.equal(st.appH, '358px', 'the shell stays sized to the visible height');
+  // A later sample while the keyboard is still up (innerHeight 358, ot 0) must not learn 358 as the resting
+  // layout height: that poisoned the baseline and flipped kb-open off on the 14 Pro.
+  await setViewport(page, { innerHeight: 358, height: 358, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(150);
+  st = await state();
+  assert.equal(st.kbOpen, true, 'the shrunk innerHeight is not learned as the resting layout height');
+  assert.equal(st.focused, true, 'focus is kept');
+  // The keyboard dismisses: the viewport returns to the resting height and kb-open turns off.
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  st = await state();
+  assert.equal(st.kbOpen, false, 'a real dismissal still turns kb-open off');
+});
+
+test('the first unpanned keyboard sample with a shrunk innerHeight still reads as a keyboard (iOS 26.4.2)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => setMobileView('threads'));
+  // A resting sample at the 14 Pro layout height (clientHeight 699): no keyboard, baseline learned 699.
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('kb-open')), false,
+    'the resting geometry reads as no keyboard');
+  // The first keyboard sample may arrive already shrunk and unpanned on iOS 26.4.2: innerHeight == vv.height
+  // 358 with offsetTop 0. It must still read as the keyboard (layout viewport 699 - 358), not as a layout
+  // change from 699 to 358.
+  await setViewport(page, { innerHeight: 358, height: 358, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(150);
+  const st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+  }));
+  assert.equal(st.kbOpen, true, 'an unpanned, keyboard-shrunk first sample still reads as a keyboard');
+  assert.equal(st.appH, '358px', 'the shell is sized to the visible height');
+  // Dismissal: back to the resting geometry -> kb-open off.
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('kb-open')), false,
+    'a real dismissal turns kb-open off');
+});
+
+test('a reload with the keyboard still up does not drop kb-open (iOS 26.4.2)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => setMobileView('threads'));
+  // Emulate the page-script start of a reload done while the OS keyboard is still up: innerHeight is already
+  // shrunk to 358 while the layout viewport (clientHeight) reads 695, so the initial baseline is 695 and
+  // kb-open has not been set yet (the measured 14 Pro hole: the shrunk innerHeight poisoned the baseline).
+  await page.evaluate(() => {
+    document.documentElement.classList.remove('kb-open');
+    Object.defineProperty(document.documentElement, 'clientHeight', { value: 695, configurable: true });
+    _vvBaseH = 695;
+  });
+  await setViewport(page, { innerHeight: 358, height: 358, offsetTop: 0 });
+  await page.waitForTimeout(150);
+  const st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+  }));
+  assert.equal(st.kbOpen, true, 'a reload with the keyboard still up reads the keyboard as open');
+  assert.equal(st.appH, '358px', 'the shell is sized to the visible height');
+  // Dismissal at the 695 layout height -> kb-open off.
+  await setViewport(page, { innerHeight: 695, height: 695, offsetTop: 0 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('kb-open')), false,
+    'a real dismissal turns kb-open off');
 });
 
 test('a reset Safari ignores is bounded per keyboard presentation and refills on the next one', async t => {
