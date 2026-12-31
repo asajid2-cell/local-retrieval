@@ -10,7 +10,7 @@ TSTORE=/tmp/thread-store.js.new
 SRC=/tmp/index.html.new
 SRCJS=/tmp/threads.js.new
 DSTDIR=/home/harmonizer/multiplex-app
-STAMP='2026-12-30-har53-kb-inset-r2'
+STAMP='2026-12-31-har53-live-geometry-r3'
 [ -s "$SRV" ] || { echo "staged server.js missing"; exit 3; }
 [ -s "$SM" ] || { echo "staged screen-model.js missing"; exit 3; }
 [ -s "$TSTORE" ] || { echo "staged thread-store.js missing"; exit 3; }

@@ -215,45 +215,55 @@ test('the visual viewport resize handler applies the keyboard-shrunk viewport an
 
 // This clause originally REQUIRED a visualViewport 'scroll' listener calling applyViewport, for the
 // iOS shift. Shipping it froze the terminal: applyViewport re-measures the grid, ordinary page
-// scrolling fires 'scroll', and every scroll became a PTY resize. The contract was wrong, so it is
-// inverted here rather than deleted — the regression must stay pinned.
-test('viewport re-measurement is never wired to visual viewport scrolling', () => {
+// scrolling fires 'scroll', and every scroll became a PTY resize. The contract was wrong, so it was
+// inverted. Reopened HAR-53 refined it: on a live session the keyboard can present with only a pan
+// ('scroll', no 'resize'), so a scroll listener must re-read the keyboard GEOMETRY (updateKeyboardInset
+// + the coalesced re-anchor check) while still never re-measuring the grid.
+test('visual viewport scrolling re-reads the keyboard geometry and never re-measures the grid', () => {
   const impact = 'every page scroll would re-measure the grid and storm the PTY with resizes, freezing the terminal';
-  // Asserted against the source directly: visualViewportListeners() requires at least one match, so
-  // it cannot express absence.
-  const registered = /(?:window\s*\.\s*)?visualViewport\s*(?:\.|\?\.)\s*addEventListener\s*\(\s*['"]scroll['"]/.test(source);
-  assert.equal(registered, false, `${impact}: a visualViewport 'scroll' listener is registered`);
+  const handlers = visualViewportListeners('scroll', impact);
+  assert.ok(handlers.length > 0, `${impact}: a pan-only keyboard sample is never read`);
+  for (const handler of handlers) {
+    assert.equal(/applyViewport\s*\(/.test(handler), false, `${impact}: a visualViewport 'scroll' listener calls applyViewport`);
+    assert.equal(/scheduleViewportFit\s*\(/.test(handler), false, `${impact}: a visualViewport 'scroll' listener schedules a grid re-measure`);
+    assert.ok(/updateKeyboardInset\s*\(/.test(handler), `${impact}: the scroll listener must re-read the keyboard geometry`);
+  }
 });
 
 // Also inverted from the original contract, same reason as the scroll clause: compensating for the
 // iOS offset by growing the app made the document scrollable, which is what let the scroll storm
 // start. The height assignment is the part that actually fixes the keyboard, and it is pinned here.
-test('applyViewport sets the keyboard-shrunk height without offsetting the document', () => {
+// Reopened HAR-53 moved the one writer of #app's height into syncShellHeight so EVERY geometry sample
+// (resize, pan-only scroll, re-anchor callbacks) sizes the shell, not only the resize path.
+test('applyViewport sizes the shell to the keyboard-shrunk height without offsetting the document', () => {
   const impact = 'the composer will sit under the keyboard, or the app will grow the document and re-enter on scroll';
   const apply = functionSection('applyViewport', impact);
+  const sync = functionSection('syncShellHeight', impact);
+  const both = apply + '\n' + sync;
   const shiftsDocument =
-    /\.\s*style\s*\.\s*(?:marginTop|top|transform)\s*=/.test(apply);
+    /\.\s*style\s*\.\s*(?:marginTop|top|transform)\s*=/.test(both);
   const readsHeight =
-    /(?:\bvisualViewport\b|\bvv\b)\s*\.\s*height\b/.test(apply) ||
-    /\{\s*[^}]*\bheight\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?visualViewport\b/.test(apply);
+    /(?:\bvisualViewport\b|\bvv\b)\s*\.\s*height\b/.test(both) ||
+    /\{\s*[^}]*\bheight\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?visualViewport\b/.test(both);
   const appNames = elementVariableNames('#app');
   const writesAppHeight =
     [...appNames].some(name => new RegExp(
       `\\b${escapeRegExp(name)}\\s*\\.\\s*style\\s*\\.\\s*height\\s*=`
-    ).test(apply)) ||
-    /(?:\$\(\s*['"]#app['"]\s*\)|document\s*\.\s*getElementById\s*\(\s*['"]app['"]\s*\)|document\s*\.\s*querySelector\s*\(\s*['"]#app['"]\s*\))\s*\.\s*style\s*\.\s*height\s*=/.test(apply);
+    ).test(both)) ||
+    /(?:\$\(\s*['"]#app['"]\s*\)|document\s*\.\s*getElementById\s*\(\s*['"]app['"]\s*\)|document\s*\.\s*querySelector\s*\(\s*['"]#app['"]\s*\))\s*\.\s*style\s*\.\s*height\s*=/.test(both);
 
   assert.equal(shiftsDocument, false, `${impact}: applyViewport moves the app with marginTop/top/transform`);
-  assert.ok(readsHeight, `${impact}: applyViewport no longer reads the visual viewport height`);
-  assert.ok(writesAppHeight, `${impact}: applyViewport no longer assigns the visible height to #app`);
+  assert.ok(/syncShellHeight\s*\(/.test(apply), `${impact}: applyViewport must size the shell through syncShellHeight`);
+  assert.ok(readsHeight, `${impact}: applyViewport/syncShellHeight no longer reads the visual viewport height`);
+  assert.ok(writesAppHeight, `${impact}: applyViewport/syncShellHeight no longer assigns the visible height to #app`);
 });
 
-test('applyViewport memoises its viewport DOM write during continuous keyboard animation', () => {
+test('the shell height write is memoised during continuous keyboard animation', () => {
   const impact = 'keyboard animation will cause needless DOM writes and visible input jank';
-  const apply = functionSection('applyViewport', impact);
-  const write = apply.search(/\.\s*style\s*\.\s*(?:height|top)\s*=/);
-  assert.notEqual(write, -1, `${impact}: applyViewport has no tracked viewport style write`);
-  const beforeWrite = apply.slice(0, write);
+  const sync = functionSection('syncShellHeight', impact);
+  const write = sync.search(/\.\s*style\s*\.\s*(?:height|top)\s*=/);
+  assert.notEqual(write, -1, `${impact}: syncShellHeight has no tracked viewport style write`);
+  const beforeWrite = sync.slice(0, write);
   const rememberedValue = /\b_?(?:last|prev|previous|cached|memo(?:ized)?)\w*\b/;
   const comparesRememberedValue =
     new RegExp(`${rememberedValue.source}\\s*(?:===|!==|==|!=)\\s*[A-Za-z_$][\\w$\\.]*`).test(beforeWrite) ||
@@ -263,6 +273,8 @@ test('applyViewport memoises its viewport DOM write during continuous keyboard a
     comparesRememberedValue,
     `${impact}: the style write is not guarded by a comparison with a remembered last value`
   );
+  const apply = functionSection('applyViewport', impact);
+  assert.ok(/syncShellHeight\s*\(/.test(apply), `${impact}: applyViewport must size the shell through syncShellHeight`);
 });
 
 test('buildKeybar delegates focus preservation to the keybar container', () => {
