@@ -1734,15 +1734,27 @@ function hydrateThreadHistory(accKey, leafKey){
   const bucketEpoch=threadBucketEpoch[accKey]||0;
   const prev=threadHydrated[accKey];
   if(prev && prev.epoch===bucketEpoch && (prev.state==='pending' || prev.state==='done')) return;
+  const rsNow=threadHydrationRetry[accKey];
+  if(rsNow && rsNow.epoch===bucketEpoch){
+    if(rsNow.nextRetryAt && Date.now()<rsNow.nextRetryAt) return;
+    if(rsNow.timer){ clearTimeout(rsNow.timer); rsNow.timer=null; }
+  }
   threadHydrated[accKey]={ state:'pending', epoch:bucketEpoch };
   const sessionName=current;
   function retryHydrationSoon(){
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch) return;   // stale-epoch failure: never touch the new state
     if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
     const rs=threadHydrationRetry[accKey];
     const attempt=(rs && rs.epoch===bucketEpoch) ? rs.attempt : 0;
-    threadHydrationRetry[accKey]={ epoch:bucketEpoch, attempt:attempt+1 };
+    if(rs && rs.epoch===bucketEpoch && rs.timer) clearTimeout(rs.timer);
     const delay=Math.min(30000, 400*Math.pow(2, attempt));
-    setTimeout(()=>{ try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){} }, delay);
+    const nextRetryAt=Date.now()+delay;
+    const timer=setTimeout(()=>{
+      const cur=threadHydrationRetry[accKey];
+      if(cur && cur.epoch===bucketEpoch){ cur.timer=null; cur.nextRetryAt=0; }
+      try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){}
+    }, delay);
+    threadHydrationRetry[accKey]={ epoch:bucketEpoch, attempt:attempt+1, nextRetryAt, timer };
   }
   fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>{
     if(!r.ok) throw new Error('threads hydration HTTP '+r.status);
@@ -1757,6 +1769,8 @@ function hydrateThreadHistory(accKey, leafKey){
       retryHydrationSoon();
       return;
     }
+    const rsDone=threadHydrationRetry[accKey];
+    if(rsDone && rsDone.epoch===bucketEpoch && rsDone.timer) clearTimeout(rsDone.timer);
     delete threadHydrationRetry[accKey];
     threadHydrated[accKey]={ state:'done', epoch:bucketEpoch };
     if(!d.leaves.length) return;

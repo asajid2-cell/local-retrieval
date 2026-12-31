@@ -370,3 +370,35 @@ test('HAR-56 hydration retries after a transient HTTP 503 and renders stored his
   assert.match(text, /Stored-only history survives a 503 retry/);
   assert.ok(hits >= 2, 'the first failed hydration was retried after the 503');
 });
+
+test('HAR-56 persistent 503 hydration failures are fenced by exponential backoff under repeated renders', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const host = await harness.connectHost([teedRow(SESSION)]);
+  t.after(() => host.close());
+  t.after(async () => { await harness.stop(); });
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Initial live screen\r\n');
+  await sleep(200);
+
+  const { context, page } = await openPhone(harness);
+  t.after(() => context.close());
+  const reqTimes = [];
+  await page.route('**/api/threads/**', async route => {
+    reqTimes.push(Date.now());
+    await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' });
+  });
+  await page.click('[data-mobile-view="threads"]');
+  await waitFor(() => reqTimes.length >= 1 ? true : null, 'first hydration request', 4000);
+  // Repeated render signals during the retry window must not bypass the fence.
+  for (let i = 0; i < 6; i++) {
+    host.sendOutput(SESSION, `\x1b[2J\x1b[H⏺ Live screen update ${i}\r\n`);
+    await sleep(100);
+  }
+  await waitFor(() => reqTimes.length >= 2 ? true : null, 'second hydration request after backoff', 3000);
+  await sleep(300);
+  assert.ok(reqTimes.length <= 4, `fenced retries stay bounded under render pressure (got ${reqTimes.length})`);
+  const gap = reqTimes[1] - reqTimes[0];
+  assert.ok(gap >= 300, `second request waits for the 400ms backoff fence (gap ${gap}ms)`);
+});
