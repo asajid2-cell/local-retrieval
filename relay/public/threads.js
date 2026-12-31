@@ -143,8 +143,9 @@
   // (elapsed seconds, token counts, context percentages). If one of these lands inside a message, its
   // text and key mutate on every repaint. Shape-only matching here; callers gate it to the bottom chrome
   // zone so telemetry quoted inside a real message is never removed.
-  // Anchored: the telemetry shape is the start of the row, not an arbitrary substring inside prose.
-  var GATEWAY_STATS_RE = /^\s*(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)/;
+  // Anchored, right-aligned footer widget shape (leading padding + full telemetry tail with tok/s total).
+  // A sentence that merely quotes a context percentage is not chrome.
+  var GATEWAY_STATS_RE = /^\s{8,}(?:[A-Za-z0-9_.-]+\s+)?(?:\d+\s+)?\d+(?:\.\d+)?[kKmM]?\s+in\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+out\s*·\s*context\s+\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?\s*\(\d+%\)\s*·\s*\d+(?:\.\d+)?[kKmM]?\s+left\s*·\s*\d+(?:\.\d+)?\s+tok\/s\s+\d+(?:\.\d+)?m\s+total/;
   var GATEWAY_FLEET_RE = /^\s*·\s*(?:working|idle|busy|waiting|done|error)\s+\d+\s+\S+/;
   var GATEWAY_LEAFBAR_RE = /^\s*(?:·\s*)?(?:\d+\s+\S+\s*)?·\s*…\s+\d+\s+\S+/;
   function isGatewayFooterRow(text) {
@@ -842,6 +843,21 @@
     if (m.clipped === true) return true;
     return /(?:…|\.\.\.)?\s*\d+\s+earlier lines hidden/i.test(String(m.text || ''));
   }
+  function clippedFragmentText(m) {
+    return collapseWs(stripLeadGlyph(String((m && m.text) || '')
+      .replace(/(?:…|\.\.\.)?\s*\d+\s+earlier lines hidden/ig, '')));
+  }
+  // A clipped leading fragment may only be skipped when a recently recorded fuller message already
+  // contains it. Otherwise it is new (possibly partial) content and must stay visible.
+  function fragmentRecorded(frag, rec) {
+    if (!frag || frag.length < 16) return false;
+    var start = Math.max(0, rec.length - 12);
+    for (var i = start; i < rec.length; i++) {
+      var full = collapseWs(stripLeadGlyph(String((rec[i] && rec[i].text) || '')));
+      if (full.indexOf(frag) >= 0) return true;
+    }
+    return false;
+  }
   function slotMatches(recMsg, liveMsg, opts) {
     if (!recMsg || !liveMsg) return false;
     var rr = recMsg.role || 'text', lr = liveMsg.role || 'text';
@@ -896,7 +912,19 @@
     if (rr !== lr) return false;
     if (rr !== 'assistant' && rr !== 'tool') return false;
     var fl = firstLineKey(recMsg);
-    return !!fl && fl === firstLineKey(liveMsg);
+    if (!fl || fl !== firstLineKey(liveMsg)) return false;
+    var oldLines = String(recMsg.text || '').split('\n');
+    var newLines = String(liveMsg.text || '').split('\n');
+    var oldBody = collapseWs(oldLines.slice(1).join(' '));
+    var newBody = collapseWs(newLines.slice(1).join(' '));
+    if (!oldBody || newBody.length <= oldBody.length) return false;
+    // Continuity proof: every existing body word must survive in order in the new body (a pure
+    // insertion/growth). A different body that replaces or drops words is not a streaming revision.
+    var ow = oldBody.toLowerCase().split(/\s+/).filter(Boolean);
+    var nw = newBody.toLowerCase().split(/\s+/).filter(Boolean);
+    var j = 0;
+    for (var i = 0; i < nw.length && j < ow.length; i++) if (nw[i] === ow[j]) j++;
+    return j === ow.length;
   }
   function sanitizeMessage(m) {
     if (!m || !String(m.text || '').trim()) return null;
@@ -978,8 +1006,10 @@
         if (okG && growIdx >= 0) { found = { k: kg, liveStart: 0, containedAt: -1 }; break; }
       }
     }
-    // Pass 2: leading clipped/unattributed fragment skip (window scrolled mid-message).
-    if (!found.k && M >= 2 && isClippedFragment(live[0])) {
+    // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
+    // proven to belong to an already-recorded fuller message.
+    if (!found.k && M >= 2 && isClippedFragment(live[0])
+        && fragmentRecorded(clippedFragmentText(live[0]), base)) {
       for (var k2 = Math.min(R, M - 1); k2 >= 1; k2--) {
         var ok2 = true;
         for (var i2 = 0; i2 < k2; i2++) {
@@ -1051,43 +1081,65 @@
     for (var li = 0; li < larr.length; li++) { var lm = sanitizeMessage(larr[li]); if (lm) local.push(lm); }
     if (!server.length) return { msgs: local, orphans: [], overlap: 0, direction: 'local-only' };
     if (!local.length) return { msgs: server, orphans: [], overlap: 0, direction: 'server-only' };
-    function seqAt(a, aStart, b, bStart, len) {
+    function strictPair(a, b) { return canonicalKey(a) === canonicalKey(b); }
+    function compatiblePair(a, b) {
+      if (strictPair(a, b)) return true;
+      if ((a.role || 'text') !== (b.role || 'text')) return false;
+      var ta = textForMatch(a), tb = textForMatch(b);
+      if (ta && tb) {
+        if (tb.indexOf(ta) === 0 || ta.indexOf(tb) === 0) return true;
+      }
+      if (revisionMatch(a, b) || revisionMatch(b, a)) return true;
+      return slotMatches(a, b, { isTail: true });
+    }
+    // Cross-source matching is strict except for the last (still-open) message of the overlap, where a
+    // proven streaming extension is allowed and the fuller body is retained.
+    function seqAt(a, aStart, b, bStart, len, allowFuzzyLast) {
       for (var i = 0; i < len; i++) {
-        var aTail = i === len - 1, bTail = i === len - 1;
-        if (!slotMatches(a[aStart + i], b[bStart + i], { isHead: i === 0, isTail: aTail && bTail })) return false;
+        if (strictPair(a[aStart + i], b[bStart + i])) continue;
+        if (allowFuzzyLast && i === len - 1 && compatiblePair(a[aStart + i], b[bStart + i])) continue;
+        return false;
       }
       return true;
     }
-    function overlapLen(a, aEndOffset, b) {
-      // longest suffix of a (of length <= b.length) matching prefix of b; aEndOffset unused (tail of a)
+    function mergePair(srv, loc) {
+      var st = String(srv.text || ''), lt = String(loc.text || '');
+      var pick = lt.length >= st.length ? loc : srv;
+      return Object.assign({}, pick, {
+        id: loc.id != null ? loc.id : srv.id,
+        role: pick.role || srv.role || loc.role || 'text',
+        lead: pick.lead || srv.lead || loc.lead || '',
+        kind: pick.kind || srv.kind || loc.kind || 'text',
+      });
+    }
+    function overlapLen(a, b) {
       var max = Math.min(a.length, b.length);
       for (var k = max; k >= 1; k--) {
         if (k === 1 && textForMatch(a[a.length - 1]).length < 24) continue;
-        if (seqAt(a, a.length - k, b, 0, k)) return k;
+        if (seqAt(a, a.length - k, b, 0, k, true)) return k;
       }
       return 0;
     }
-    // If local is already a contiguous slice of server, server is authoritative. Keep the already-rendered
-    // local DOM ids for the overlapping slice so hydration does not remount open thought blocks.
+    // If local is already a contiguous slice of server, server is authoritative; merge the compatible
+    // slice pair so a fuller local streaming body is retained and rendered local IDs are preserved.
     if (local.length <= server.length) {
       for (var st = server.length - local.length; st >= 0; st--) {
-        if (seqAt(server, st, local, 0, local.length)) {
+        if (seqAt(server, st, local, 0, local.length, true)) {
           var mapped = server.slice();
           for (var mi = 0; mi < local.length; mi++) {
-            if (local[mi].id != null) mapped[st + mi] = Object.assign({}, mapped[st + mi], { id: local[mi].id });
+            mapped[st + mi] = mergePair(mapped[st + mi], local[mi]);
           }
           return { msgs: mapped, orphans: [], overlap: local.length, direction: 'server-contains-local' };
         }
       }
     }
-    var kNewer = overlapLen(server, 0, local);   // server tail matches local head: local adds newer turns
-    var kOlder = overlapLen(local, 0, server);   // local tail matches server head: local holds older turns
+    var kNewer = overlapLen(server, local);   // server tail matches local head: local adds newer turns
+    var kOlder = overlapLen(local, server);   // local tail matches server head: local holds older turns
     if (kOlder > kNewer) {
       var olderPrefix = local.slice(0, local.length - kOlder);
       var outOlder = olderPrefix.concat(server);
       for (var oi = 0; oi < kOlder; oi++) {
-        var lid = local[local.length - kOlder + oi].id;
-        if (lid != null) outOlder[olderPrefix.length + oi] = Object.assign({}, outOlder[olderPrefix.length + oi], { id: lid });
+        outOlder[olderPrefix.length + oi] = mergePair(outOlder[olderPrefix.length + oi], local[local.length - kOlder + oi]);
       }
       return { msgs: outOlder, orphans: [], overlap: kOlder, direction: 'local-older' };
     }
@@ -1095,11 +1147,8 @@
       var newerTail = local.slice(kNewer);
       var outNew = server.slice();
       for (var ov = 0; ov < kNewer; ov++) {
-        var ovId = local[ov].id;
-        if (ovId != null) {
-          var si = outNew.length - kNewer + ov;
-          outNew[si] = Object.assign({}, outNew[si], { id: ovId });
-        }
+        var si2 = outNew.length - kNewer + ov;
+        outNew[si2] = mergePair(outNew[si2], local[ov]);
       }
       for (var ni = 0; ni < newerTail.length; ni++) {
         var nm = newerTail[ni];

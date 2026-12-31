@@ -74,7 +74,13 @@ function createThreadStore(stateDir) {
     }
     const tmp = target + '.tmp-' + process.pid;
     try {
-      fs.writeFileSync(tmp, rawText, 'utf8');
+      const fd = fs.openSync(tmp, 'w');
+      try {
+        fs.writeFileSync(fd, rawText, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmp, target);
     } catch (error) {
       try { fs.rmSync(tmp, { force: true }); } catch {}
@@ -89,6 +95,8 @@ function createThreadStore(stateDir) {
     let entry = sessions.get(name);
     if (entry && entry.loaded) return entry;
     entry = entry || { leaves: new Map(), loaded: false, timer: null, dirty: false };
+    entry.legacyError = '';
+    entry.loadError = '';
     let migrated = false;
     const file = fileFor(name);
     try {
@@ -125,7 +133,12 @@ function createThreadStore(stateDir) {
         }
       }
     } catch (error) {
+      // A read/parse failure is not proof the file is absent. Keep it fenced and allow a safe retry on
+      // the next load instead of caching an empty loaded entry that could overwrite valid history.
       entry.loadError = error && error.message ? error.message : String(error);
+      entry.loaded = false;
+      sessions.set(name, entry);
+      return entry;
     }
     entry.loaded = true;
     sessions.set(name, entry);
@@ -139,6 +152,7 @@ function createThreadStore(stateDir) {
   function persist(name) {
     const entry = sessions.get(name);
     if (!entry || !entry.dirty) return;
+    if (entry.legacyError || entry.loadError) return;   // fail closed: never overwrite an unreadable/unarchived file
     entry.dirty = false;
     const leaves = {};
     for (const [key, leaf] of entry.leaves) leaves[key] = { nextId: leaf.nextId, msgs: leaf.msgs };
@@ -157,6 +171,7 @@ function createThreadStore(stateDir) {
   function scheduleWrite(name) {
     const entry = sessions.get(name);
     if (!entry) return;
+    if (entry.legacyError || entry.loadError) return;
     entry.dirty = true;
     if (entry.timer) return;
     entry.timer = setTimeout(() => {
@@ -193,7 +208,7 @@ function createThreadStore(stateDir) {
     if (!live.length) return false;
     const key = activeLeafKey(screen.chrome);
     const entry = load(name);
-    if (entry.legacyError) return false;   // fail closed: never write over an unarchived v1 file
+    if (entry.legacyError || entry.loadError) return false;   // fail closed: never write over an unreadable/unarchived file
     let leaf = entry.leaves.get(key);
     if (!leaf) { leaf = { msgs: [], nextId: 0 }; entry.leaves.set(key, leaf); }
     if (!merge(leaf, live)) return false;
@@ -210,9 +225,10 @@ function createThreadStore(stateDir) {
     const archived = legacyArchiveFiles(name);
     return {
       name, build: MuxThreads.BUILD,
-      schemaVersion: entry.legacyError ? 1 : SCHEMA_VERSION,
+      schemaVersion: (entry.legacyError || entry.loadError) ? 1 : SCHEMA_VERSION,
       legacyArchived: archived.length > 0,
       legacyError: entry.legacyError || undefined,
+      loadError: entry.loadError || undefined,
       leaves,
     };
   }

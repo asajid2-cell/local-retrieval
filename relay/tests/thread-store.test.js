@@ -243,3 +243,28 @@ test('HAR-56 relay store: archive failure fails closed and never overwrites the 
     'observations fail closed while the archive cannot be verified');
   assert.equal(fs.readFileSync(file, 'utf8'), raw, 'no write replaces the original after failed archive');
 });
+
+test('HAR-56 relay store: read/parse failure fails closed and retries safely after the file is valid', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-load-fail-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const file = path.join(threadsDir, 'tab-readfail.json');
+  fs.writeFileSync(file, '{not valid json');
+  const store = createThreadStore(dir);
+  const bad = store.list('tab-readfail');
+  assert.equal(bad.schemaVersion, 1, 'an unreadable file is not advertised as clean v2');
+  assert.ok(bad.loadError, 'the read/parse failure is surfaced');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{not valid json', 'original file is untouched');
+  assert.equal(store.observe('tab-readfail', { type: 'normal', rows: liveRows(0) }, LIVE_CAP.cols), false,
+    'observations fail closed while the load error stands');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{not valid json', 'no write overwrites the unreadable original');
+  // File becomes valid (e.g. a transient lock cleared): next load retries safely, archives, and starts clean.
+  const raw = fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-server-v1-excerpt.json'), 'utf8');
+  fs.writeFileSync(file, raw);
+  const recovered = store.list('tab-readfail');
+  assert.equal(recovered.schemaVersion, 2, 'retry after a valid read migrates cleanly');
+  assert.ok(fs.existsSync(path.join(threadsDir, 'tab-readfail.legacy-v1.json')), 'valid legacy record is archived');
+  assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-readfail.legacy-v1.json'), 'utf8'), raw);
+});

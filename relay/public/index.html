@@ -1698,12 +1698,32 @@ function accumulateThreads(live, accKey){
 // in FRONT of whatever this page already recorded: the alignment merge below then folds the two instead of
 // drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
 const threadHydrated={};
+const threadBucketEpoch={};
+function renderHydrationOrphans(host, st){
+  if(!host) return;
+  host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
+  const or=st && st.hydrationOrphans;
+  if(!or || !or.length) return;
+  const det=document.createElement('details'); det.className='th-orphans';
+  const sum=document.createElement('summary');
+  sum.textContent='Earlier local history not in server record ('+or.length+' messages)';
+  det.appendChild(sum);
+  const body=document.createElement('div'); body.className='th-orphans-body';
+  for(const m of or.slice(-50)){
+    const p=document.createElement('div'); p.className='th-orphan-msg'; p.textContent=String(m.text||'');
+    body.appendChild(p);
+  }
+  det.appendChild(body);
+  host.insertBefore(det, host.firstChild);
+}
 function hydrateThreadHistory(accKey, leafKey){
   if(!current || threadHydrated[accKey]) return;
   threadHydrated[accKey]='pending';
   const sessionName=current;
+  const bucketEpoch=threadBucketEpoch[accKey]||0;
   fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>r.ok?r.json():null).then(d=>{
     threadHydrated[accKey]='done';
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch) return;   // stale bucket incarnation
     if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
     // Legacy v1 stores are polluted by repeated whole-screen appends; never hydrate them. Fresh live
     // observations build a clean v2 record; the old record is archived server-side and Transcript remains
@@ -1721,7 +1741,9 @@ function hydrateThreadHistory(accKey, leafKey){
     // Server history is authoritative, but the page may have observed older or newer turns independently.
     // Reconcile with a proven overlap in either direction instead of blindly prepending both lists.
     const rec=MuxThreads.reconcileHistory(cleanIncoming, st.msgs||[], { nextId:()=> (st.nextId = (st.nextId|0)+1) });
-    st.msgs=rec.msgs||st.msgs||[];
+    let reconciled=rec.msgs||st.msgs||[];
+    if(MuxThreads.mergeHistory) reconciled=MuxThreads.mergeHistory(reconciled, [], { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) }).msgs||reconciled;
+    st.msgs=reconciled;
     if(rec.orphans && rec.orphans.length) st.hydrationOrphans=rec.orphans;
     // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
     if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
@@ -2114,6 +2136,7 @@ function setChatMode(mode){
 }
 function onChatSessionChange(prev, next){
   if(prev===next) return;
+  for(const k in threadBucketEpoch) threadBucketEpoch[k]=(threadBucketEpoch[k]||0)+1;
   threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
   transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig='';
   if(!chatSurfaceActive()) return;
@@ -2469,6 +2492,7 @@ function renderThreads(force){
   const accKey=current+'#'+leafKey;
   if(threadLeafKey!==leafKey || threadsRenderedFor!==accKey){
     threadLeafKey=leafKey; threadsRenderedFor=accKey;
+    threadBucketEpoch[accKey]=(threadBucketEpoch[accKey]||0)+1;
     host.innerHTML='';
     threadNodes[accKey]=[];
     threadsLastSig='';
@@ -2582,6 +2606,7 @@ function renderThreads(force){
     cached.push(node);
   }
   threadNodes[accKey]=cached;
+  renderHydrationOrphans(host, threadAccum[accKey]);
   if(win.end<msgs.length){
     const more=msgs.length-win.end;
     const maxStart=Math.max(0,msgs.length-THREAD_WINDOW);
@@ -3595,7 +3620,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-30-har53-kb-inset-r2';
+window.__muxBuild = window.__muxBuild || '2026-12-30-har56-live-dedupe-r1';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw

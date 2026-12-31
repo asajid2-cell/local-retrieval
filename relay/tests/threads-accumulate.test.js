@@ -279,11 +279,18 @@ test('HAR-56 top-clipped containment never overwrites a fuller recorded message'
 test('HAR-56 Pass 2 skips a proven clipped leading fragment and appends only the new turn', () => {
   const s = harness();
   const A = msg('assistant', '● A message'); const C = msg('assistant', '● C message');
-  const live = [{ role: 'text', lead: '', text: '… 4 earlier lines hidden', clipped: true }, A, C, msg('assistant', '● New D')];
-  const r = s.MuxThreads.mergeHistory([A, C], live, { keep: 2000, keepChars: 1000000, nextId: () => 'p' + Math.random() });
+  const fuller = msg('assistant', '● Earlier full message containing the CLIPPED-TAIL-SUBSTANTIVE text in the record');
+  const live = [{ role: 'text', lead: '', text: 'CLIPPED-TAIL-SUBSTANTIVE text … 4 earlier lines hidden', clipped: true }, A, C, msg('assistant', '● New D')];
+  const r = s.MuxThreads.mergeHistory([fuller, A, C], live, { keep: 2000, keepChars: 1000000, nextId: () => 'p' + Math.random() });
   const texts = Array.from(r.msgs, m => m.text);
-  assert.deepEqual(texts, ['● A message', '● C message', '● New D']);
-  assert.equal(r.liveStart, 1, 'the clipped head was skipped by Pass 2');
+  assert.ok(texts.includes('● A message') && texts.includes('● C message') && texts.includes('● New D'));
+  assert.equal(texts.filter(t => /CLIPPED-TAIL-SUBSTANTIVE/.test(t)).length, 1, 'the recorded fuller message is not duplicated');
+  assert.equal(r.liveStart, 1, 'the proven clipped head was skipped by Pass 2');
+  // A clipped fragment NOT contained in the record is new partial content and must stay visible.
+  const unseen = s.MuxThreads.mergeHistory([A, C], [{ role: 'text', lead: '', text: 'Unseen substantive clipped fragment … 2 earlier lines hidden', clipped: true }, A, C],
+    { keep: 2000, keepChars: 1000000, nextId: () => 'p' + Math.random() });
+  assert.ok(Array.from(unseen.msgs, m => m.text).some(t => /Unseen substantive clipped fragment/.test(t)),
+    'an unrecorded clipped fragment is preserved visibly');
 });
 
 test('HAR-56 progress counters normalize and short user turns do not prefix-collapse', () => {
@@ -306,4 +313,34 @@ test('HAR-56 quoted telemetry in a message body survives mergeHistory', () => {
   const r = s.MuxThreads.mergeHistory([m], [m], { keep: 2000, keepChars: 1000000, nextId: () => 'q' + Math.random() });
   assert.equal(r.msgs.length, 1);
   assert.equal(r.msgs[0].text, body, 'mergeHistory does not strip quoted telemetry from a real message');
+});
+
+test('HAR-56 revisionMatch rejects same-heading different bodies and preserves both turns', () => {
+  const s = harness();
+  const oldMsg = msg('assistant', '● Summary\nOld result');
+  const newMsg = msg('assistant', '● Summary\nNew result');
+  const r = s.MuxThreads.mergeHistory([oldMsg], [newMsg], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const texts = Array.from(r.msgs, m => m.text);
+  assert.ok(texts.includes('● Summary\nOld result'), 'the old substantive body survives');
+  assert.ok(texts.includes('● Summary\nNew result'), 'the new substantive body is preserved');
+  const A = msg('assistant', '● A'); const C = msg('assistant', '● C');
+  const interior = s.MuxThreads.mergeHistory([A, oldMsg, C], [A, newMsg, C], { keep: 2000, keepChars: 1000000, nextId: () => 'r' + Math.random() });
+  const it = Array.from(interior.msgs, m => m.text);
+  assert.ok(it.includes('● Summary\nOld result') && it.includes('● Summary\nNew result'),
+    'an interior reply with a changed body is not silently overwritten');
+});
+
+test('HAR-56 reconcileHistory keeps the fuller body and local id for streaming overlaps', () => {
+  const s = harness();
+  const A = msg('assistant', '● A'); A.id = 's1';
+  const short = msg('assistant', '● Long reply'); short.id = 's2';
+  const longer = msg('assistant', '● Long reply with new content'); longer.id = 77;
+  const r = s.MuxThreads.reconcileHistory([A, short], [A, longer], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(r.msgs, m => m.text), ['● A', '● Long reply with new content']);
+  assert.equal(r.msgs[1].id, 77, 'the fuller local body and rendered local id are retained');
+  const reverse = s.MuxThreads.reconcileHistory([A, longer], [A, short], { nextId: () => 'n' + Math.random() });
+  assert.deepEqual(Array.from(reverse.msgs, m => m.text), ['● A', '● Long reply with new content'],
+    'server fuller body is retained when local is shorter');
+  const incompatible = s.MuxThreads.reconcileHistory([A, msg('assistant', '● Old reply')], [A, msg('assistant', '● Different reply')], { nextId: () => 'n' + Math.random() });
+  assert.ok(incompatible.orphans.length > 0, 'incompatible local history is preserved as orphans rather than lost');
 });

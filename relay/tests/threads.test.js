@@ -557,7 +557,16 @@ test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a
     'quoted telemetry in message bodies survives the bottom chrome gate');
   assert.equal(T.isGatewayFooterRow('  Please explain 12 in · 13 out · context 1k/2k (50%)'), false,
     'the telemetry regex is anchored to the chrome-row shape, not an unanchored substring');
-  assert.equal(T.isGatewayFooterRow('gh    3    1.3k in · 453 out · context 242.9k/450k (54%) · 207.1k left'), true);
+  const footer = '                                                              gh    3    1.3k in · 453 out · context 242.9k/450k (54%) · 207.1k left · 122.7 tok/s 38.3m total';
+  assert.equal(T.isGatewayFooterRow(footer), true, 'the real right-aligned full footer shape is chrome');
+  const exactQuoted = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1),
+    row('  gh    3    1.3k in · 453 out · context 242.9k/450k (54%) · 207.1k left · 122.7 tok/s 38.3m total', false, 2),
+  ];
+  const quotedScreen = T.inspectScreen(exactQuoted, 'normal');
+  assert.ok(quotedScreen.messages.some(m => /context 242\.9k\/450k/.test(m.text)),
+    'exact-shaped quoted telemetry separated by a blank paragraph in a real message is preserved');
 });
 
 test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {
