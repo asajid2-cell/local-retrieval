@@ -850,6 +850,18 @@ test('a keyboard geometry learned only from a pan (no resize event) still sizes 
   await page.keyboard.type('go');
   assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'go',
     'typing reaches the focused prompt bar, not the terminal');
+  // Pan-only samples must NOT re-measure the grid: once the height has settled, repeated scroll events
+  // at the same geometry send no further viewport ('v') frames. (The height change itself may produce a
+  // bounded settled report through the terminal ResizeObserver; a storm would grow with every scroll.)
+  const settled = (await viewFrames(page)).length;
+  await page.evaluate(() => {
+    const vv = window.visualViewport;
+    for (let i = 0; i < 20; i++) vv.dispatchEvent(new Event('scroll'));
+  });
+  await page.waitForTimeout(500);
+  const afterChurn = (await viewFrames(page)).length;
+  assert.ok(afterChurn - settled <= 1,
+    `pan-only scroll churn must not re-measure the grid: ${afterChurn - settled} viewport frames after 20 scroll events`);
 });
 
 // A live relay reconnects on its own (or the socket opens after the tap that opened the sheet). The
@@ -860,8 +872,17 @@ test('a socket (re)connect must not steal focus from the open Type sheet', async
   const { page } = ctx;
   await openSheet(page);
   assert.equal(await textFocused(page), true, 'the prompt bar holds focus before the reconnect');
+  // Count socket opens so the test proves a second socket actually opened (a no-op connect() would
+  // otherwise satisfy the focus assertion without ever running the guarded onopen callback).
+  await page.evaluate(() => {
+    window.__wsOpens = 0;
+    const O = window.WebSocket;
+    window.WebSocket = function (...a) { const s = new O(...a); s.addEventListener('open', () => { window.__wsOpens++; }); return s; };
+    window.WebSocket.prototype = O.prototype;
+  });
   await page.evaluate(s => connect(s), SESSION);
-  await page.waitForTimeout(700);
+  await page.waitForFunction(() => window.__wsOpens >= 1);
+  await page.waitForTimeout(400);
   assert.equal(await textFocused(page), true, 'a reconnect must not move focus off the prompt bar');
   assert.equal(await section(page), 'type', 'the sheet is still open on Type');
   await page.keyboard.type('hi');
