@@ -435,3 +435,379 @@ test('opening the sheet on Type focuses the prompt bar synchronously inside the 
   assert.equal(await page.evaluate(() => window.__focusAfterOpen), 'sheettext',
     'opening the sheet on Type must focus #sheettext synchronously in the click (iOS needs the gesture)');
 });
+
+
+// ---------------------------------------------------------------------------------------------------
+// 6. The iOS keyboard on a PANNED visual viewport (HAR-53). When the keyboard rises for a field near the
+// bottom - the sheet's prompt bar sits at the very bottom of the page - Safari also pans the visual
+// viewport down (offsetTop > 0) to reveal the field. The keyboard inset is the HEIGHT the visual viewport
+// loses; counting the pan inside the inset made height + offsetTop come back to ~innerHeight, so kb-open
+// never engaged while the prompt bar was being revealed, and the shell (sized at layout y = 0) slid out of
+// the visible window together with the focused textarea. The page then re-anchors the panned, unzoomed
+// visual viewport to the top with window.scrollTo(0, 0), scoped to the focused Type prompt bar with the
+// keyboard up, coalesced, and bounded per keyboard presentation. Chromium has no soft keyboard and its
+// scrollTo does not move the visual viewport, so the stub below IS the metre AND the reset: the spied
+// scrollTo(0,0) sets the simulated offsetTop back to 0 and fires the visualViewport 'scroll' Safari fires
+// when only the pan changes, unless a test asks for a reset that fails (failReset).
+async function setKbSpy(page, opts = {}) {
+  await page.evaluate(o => {
+    window.__kbSpy = window.__kbSpy || { scrolls: [], installed: false };
+    window.__kbSpy.failReset = !!o.failReset;
+    if (!window.__kbSpy.installed) {
+      window.__kbSpy.installed = true;
+      window.scrollTo = function (...a) {
+        window.__kbSpy.scrolls.push(a);
+        if (!window.__kbSpy.failReset && a[0] === 0 && a[1] === 0) {
+          const vv = window.visualViewport;
+          const restoreInner = window.__kbSpy.restoreInner;
+          const restoreScrollY = window.__kbSpy.restoreScrollY;
+          if ((vv.offsetTop || 0) !== 0 || (restoreScrollY !== undefined && (window.scrollY || 0) !== restoreScrollY)) {
+            if ((vv.offsetTop || 0) !== 0) Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+            // iOS 26.5 also shrinks innerHeight by the pan itself (699 -> 446) and restores it when the
+            // pan goes away. A test that replays that geometry asks the stub to restore it the same way
+            // Safari does (the reset arrives as visualViewport 'scroll', with no 'resize' event).
+            if (restoreInner !== undefined && window.innerHeight !== restoreInner)
+              Object.defineProperty(window, 'innerHeight', { value: restoreInner, configurable: true });
+            if (restoreScrollY !== undefined && (window.scrollY || 0) !== restoreScrollY)
+              Object.defineProperty(window, 'scrollY', { value: restoreScrollY, configurable: true });
+            vv.dispatchEvent(new Event('scroll'));   // the visible window is back at the top
+          }
+        }
+      };
+    }
+  }, { failReset: !!opts.failReset });
+}
+async function setViewport(page, step) {
+  await page.evaluate(({ innerHeight, height, offsetTop, scale, scrollY }) => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: height, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: scale === undefined ? 1 : scale, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true });
+    if (scrollY !== undefined) Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+  }, { innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale, scrollY: step.scrollY });
+}
+const kbState = page => page.evaluate(() => {
+  const t = document.getElementById('sheettext');
+  const r = t.getBoundingClientRect();
+  const vv = window.visualViewport;
+  return {
+    focused: document.activeElement === t,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    rect: { top: Math.round(r.top), bottom: Math.round(r.bottom) },
+    vv: { h: Math.round(vv.height), ot: Math.round(vv.offsetTop || 0), sc: +(vv.scale || 1) },
+    scrolls: (window.__kbSpy && window.__kbSpy.scrolls) || [],
+  };
+});
+
+test('a rising, panned keyboard keeps kb-open on and the Type prompt bar focused and in view', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  assert.equal((await kbState(page)).focused, true, 'the sheet opens on Type with the prompt bar focused');
+
+  // 84px loss: under the 140px keyboard threshold -> kb-open stays off. The small pan is still Safari's
+  // and is re-anchored once without waiting for kb-open (the R4 simulator finding dropped that gate);
+  // the unpanned sample then refills the budget. A broken threshold (for example inset > 0) would turn
+  // kb-open on here.
+  await setViewport(page, { innerHeight: 844, height: 760, offsetTop: 20 });
+  await page.waitForTimeout(150);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, false, 'a small height loss (the URL bar) is not a keyboard');
+  assert.equal(st.scrolls.length, 1, 'the pan is re-anchored once even without kb-open');
+  assert.equal(st.vv.ot, 0, 'the small pan is reset to the top');
+
+  // The keyboard rises in steps; at each step the visual viewport shrinks AND Safari pans it down to
+  // reveal the low prompt bar (height + offsetTop never equals a plain inset).
+  for (const step of [
+    { innerHeight: 844, height: 650, offsetTop: 120 },  // 194px loss: keyboard, even with the pan
+    { innerHeight: 844, height: 560, offsetTop: 200 },  // 284px
+    { innerHeight: 844, height: 504, offsetTop: 230 },  // 340px, settled
+  ]) {
+    await setViewport(page, step);
+    await page.waitForTimeout(60);
+  }
+  await page.waitForTimeout(700);   // past the 60ms/360ms refits, the focus re-anchor (320ms) and the retries
+  st = await kbState(page);
+  assert.equal(st.focused, true, 'the prompt bar must keep focus through the keyboard viewport change');
+  assert.equal(st.kbOpen, true, 'the keyboard inset is the visual viewport HEIGHT LOSS; a pan must not cancel it');
+  assert.equal(st.appH, '504px', 'the shell takes the visible height');
+  assert.equal(st.vv.ot, 0, 'the panned visual viewport must be re-anchored with window.scrollTo(0,0)');
+  assert.ok(st.scrolls.length >= 1 && st.scrolls.length <= 4,
+    `the re-anchor must be bounded per keyboard presentation, got ${st.scrolls.length} calls`);
+  assert.ok(st.scrolls.every(a => a[0] === 0 && a[1] === 0), 're-anchor calls window.scrollTo(0,0)');
+  assert.ok(st.rect.top >= 0 && st.rect.bottom <= 504 + 1,
+    `the prompt bar must sit inside the visible viewport [0, 504], got ${JSON.stringify(st.rect)}`);
+
+  // Typing reaches the prompt: keys land in the focused prompt bar, not the terminal.
+  await page.keyboard.type('hi there');
+  assert.equal(await page.evaluate(() => document.getElementById('sheettext').value), 'hi there',
+    'typing must reach the focused prompt bar');
+
+  // Dismissing the keyboard drops kb-open, restores the shell, does not steal focus and does not scroll.
+  const scrollsBeforeDismiss = st.scrolls.length;
+  await setViewport(page, { innerHeight: 844, height: 844, offsetTop: 0 });
+  await page.waitForTimeout(600);
+  const after = await kbState(page);
+  assert.equal(after.kbOpen, false, 'dismissing the keyboard drops kb-open');
+  assert.equal(after.appH, '844px', 'dismissing the keyboard restores the shell height');
+  assert.equal(after.focused, true, 'dismissing the keyboard does not steal focus from the prompt bar');
+  assert.equal(after.scrolls.length, scrollsBeforeDismiss, 'an unpanned dismiss must not call scrollTo again');
+  const header = await page.evaluate(() => document.querySelector('#actionsheet .sheet-head').getBoundingClientRect().height);
+  assert.ok(header > 0, 'the sheet header returns when the keyboard is gone');
+});
+
+test('tapping the prompt bar directly and a panning keyboard keeps it focused without kb-open flapping', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await openSheet(page);
+  await page.evaluate(() => document.getElementById('sheettext').blur());
+  assert.equal((await kbState(page)).focused, false, 'the prompt bar starts unfocused');
+  await page.locator('#sheettext').tap();
+  assert.equal((await kbState(page)).focused, true, 'a direct tap focuses the prompt bar');
+  // Keyboard present + panning; kb-open must never flap off once the height loss passes the threshold,
+  // focus must stay, and the panned viewport must be re-anchored each time.
+  const seen = [];
+  for (const step of [
+    { innerHeight: 844, height: 700, offsetTop: 60 },   // 144px loss
+    { innerHeight: 844, height: 600, offsetTop: 160 },  // 244px
+    { innerHeight: 844, height: 504, offsetTop: 260 },  // 340px
+  ]) {
+    await setViewport(page, step);
+    await page.waitForTimeout(260);   // past the rAF re-anchor and the spy's simulated reset
+    const s = await kbState(page);
+    seen.push({ kbOpen: s.kbOpen, focused: s.focused, ot: s.vv.ot, h: step.height, top: s.rect.top, bottom: s.rect.bottom });
+  }
+  for (let i = 0; i < seen.length; i++) {
+    assert.equal(seen[i].kbOpen, true, `step ${i}: the keyboard must read as open once the height loss exceeds 140px`);
+    assert.equal(seen[i].focused, true, `step ${i}: focus must not be stolen during keyboard presentation`);
+    assert.equal(seen[i].ot, 0, `step ${i}: the panned visual viewport must be re-anchored`);
+    assert.ok(seen[i].top >= 0 && seen[i].bottom <= seen[i].h + 1,
+      `step ${i}: the prompt bar must sit inside the visible viewport [0, ${seen[i].h}], got ${JSON.stringify(seen[i])}`);
+  }
+});
+
+test('a pinch-zoomed visual viewport is neither counted as a keyboard nor re-anchored', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  // 2x pinch, no keyboard: vv.height is the layout height divided by the scale. The shell keeps the layout
+  // height and the pan is the user's - no scrollTo.
+  await setViewport(page, { innerHeight: 844, height: 422, offsetTop: 150, scale: 2 });
+  await page.waitForTimeout(650);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, false, 'a pinched visual viewport is not a keyboard');
+  assert.equal(st.appH, '844px', 'a pinch keeps the layout height');
+  assert.equal(st.scrolls.length, 0, 'a user pinch pan is never re-anchored');
+  // 2x pinch + keyboard: the inset undoes the scale (844 - 252*2 = 340) -> kb-open, the shell shrinks by the
+  // inset only, and the pan is still the user's (no scrollTo).
+  await setViewport(page, { innerHeight: 844, height: 252, offsetTop: 100, scale: 2 });
+  await page.waitForTimeout(650);
+  st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'a real keyboard still reads through the pinch (scale undone)');
+  assert.equal(st.appH, '504px', 'the zoomed shell shrinks by the keyboard inset only');
+  assert.equal(st.scrolls.length, 0, 'a zoomed viewport is never re-anchored');
+});
+
+test('the re-anchor is scoped to the focused Type prompt bar: another section is left alone', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await page.locator('[data-sheet="keys"]').click();
+  assert.equal(await section(page), 'keys', 'the Keys section is active');
+  assert.equal((await kbState(page)).focused, false, 'Keys does not keep the prompt bar focused');
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 230 });
+  await page.waitForTimeout(700);
+  const st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'the keyboard is still measured on any mobile sheet section');
+  assert.equal(st.scrolls.length, 0, 'a Keys section without a focused prompt bar is never re-anchored');
+});
+
+test('a reset Safari ignores is bounded per keyboard presentation and refills on the next one', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page, { failReset: true });
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 230 });
+  // Keep the resize churn going for longer than the retry window: the re-anchor must stop after its budget
+  // (and the failed reset must not cost focus or kb-open).
+  for (let i = 0; i < 14; i++) {
+    await page.evaluate(() => {
+      const vv = window.visualViewport;
+      Object.defineProperty(vv, 'offsetTop', { value: 230, configurable: true });
+      vv.dispatchEvent(new Event('resize'));
+    });
+    await page.waitForTimeout(100);
+  }
+  let st = await kbState(page);
+  assert.equal(st.focused, true, 'a failing reset does not steal focus');
+  assert.equal(st.kbOpen, true, 'kb-open stays on');
+  assert.ok(st.scrolls.length >= 1, 'the page tried to re-anchor');
+  assert.ok(st.scrolls.length <= 4, `a failing reset is bounded (REANCHOR_MAX), got ${st.scrolls.length} calls`);
+  // More resize churn inside the same presentation must not spend another attempt.
+  const spent = st.scrolls.length;
+  await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'offsetTop', { value: 230, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForTimeout(400);
+  st = await kbState(page);
+  assert.equal(st.scrolls.length, spent, 'the budget does not refill while the keyboard stays up');
+  // A fresh keyboard presentation refills the budget (and is bounded again): 4 attempts at 16ms + 3x180ms.
+  await setViewport(page, { innerHeight: 844, height: 844, offsetTop: 0 });
+  await page.waitForTimeout(150);
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 230 });
+  await page.waitForTimeout(900);
+  const again = await kbState(page);
+  assert.ok(again.scrolls.length >= spent + 3, `a new keyboard presentation gets a fresh re-anchor budget, got ${again.scrolls.length - spent} new calls`);
+  assert.ok(again.scrolls.length <= spent + 4, 'and the new budget is bounded too');
+});
+
+test('a transient 0-height viewport sample keeps the last keyboard state and the re-anchor budget', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page, { failReset: true });
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 230 });
+  // Spend the whole per-presentation budget against a reset Safari ignores (16ms + 3x180ms).
+  await page.waitForTimeout(1000);
+  let st = await kbState(page);
+  const spent = st.scrolls.length;
+  assert.equal(spent, 4, `a failing reset must spend REANCHOR_MAX attempts, got ${spent}`);
+  assert.equal(st.kbOpen, true);
+  // A transient invalid sample (backgrounding / rotation): height 0 is not a keyboard dismissal.
+  await setViewport(page, { innerHeight: 844, height: 0, offsetTop: 0 });
+  await page.waitForTimeout(150);
+  st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'a 0-height sample keeps the last valid keyboard state');
+  assert.equal(st.scrolls.length, spent, 'a 0-height sample must not refill the budget');
+  // Back to the valid panned keyboard: the budget is still spent, so nothing more is retried.
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 230 });
+  await page.waitForTimeout(500);
+  st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'the keyboard is still open after the sample recovers');
+  assert.equal(st.scrolls.length, spent, 'the budget survived the invalid sample and stays spent');
+});
+
+test('a pan that lands after the last resize is caught by the 320ms focus check', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await openSheet(page);
+  // The keyboard height loss was reported with NO pan: kb-open on, shell 504px, nothing to re-anchor.
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 0 });
+  await page.waitForTimeout(120);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'the keyboard height loss reads as kb-open');
+  assert.equal(st.vv.ot, 0);
+  assert.equal(st.scrolls.length, 0, 'nothing to re-anchor before the pan');
+  // Safari pans the visual viewport AFTER the last resize: only offsetTop changes, no resize event fires.
+  await page.evaluate(() => {
+    document.getElementById('sheettext').blur();
+    Object.defineProperty(window.visualViewport, 'offsetTop', { value: 230, configurable: true });
+  });
+  assert.equal((await kbState(page)).focused, false);
+  // The direct tap focuses the prompt bar; its focus check fires 320ms later and re-anchors the delayed pan.
+  await page.locator('#sheettext').tap();
+  await page.waitForTimeout(560);
+  st = await kbState(page);
+  assert.equal(st.focused, true, 'the tap keeps the prompt bar focused');
+  assert.equal(st.kbOpen, true, 'kb-open stays on');
+  assert.equal(st.vv.ot, 0, 'the delayed pan must be re-anchored by the focus check');
+  assert.equal(st.scrolls.length, 1, 'the focus check calls window.scrollTo(0,0) exactly once');
+});
+
+test('switching to another section while a re-anchor retry is pending stops the retries', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page, { failReset: true });
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  await setViewport(page, { innerHeight: 844, height: 504, offsetTop: 230 });
+  await page.waitForTimeout(60);   // attempt 1 landed; the 180ms retry is pending
+  let st = await kbState(page);
+  assert.ok(st.scrolls.length >= 1 && st.scrolls.length <= 2, `expected the first attempt, got ${st.scrolls.length}`);
+  // With the keyboard up the sheet header (and its tabs) is hidden, so switch through the app's own
+  // section setter - the same path a tap on a tab would take.
+  await page.evaluate(() => sheetSetSection('keys'));
+  const afterSwitch = st.scrolls.length;
+  await page.waitForTimeout(450);  // the pending retry fires here: reanchorWanted() is false for Keys
+  st = await kbState(page);
+  assert.equal(await section(page), 'keys');
+  assert.equal(st.scrolls.length, afterSwitch, 'a Keys section stops the pending retry');
+  // Switching back to Type re-focuses the prompt bar; the focus check resumes the re-anchor, still bounded.
+  await page.evaluate(() => sheetSetSection('type'));
+  await page.waitForTimeout(900);
+  const back = await kbState(page);
+  assert.equal(await section(page), 'type');
+  assert.equal(back.focused, true, 'Type re-focuses the prompt bar');
+  assert.ok(back.scrolls.length > afterSwitch, 'switching back to Type resumes the re-anchor');
+  assert.ok(back.scrolls.length <= 4, `the whole presentation stays bounded to REANCHOR_MAX, got ${back.scrolls.length}`);
+  assert.equal(back.kbOpen, true, 'kb-open stays on');
+});
+
+test('a pan that shrinks innerHeight (iOS 26.5 sim geometry) keeps kb-open on and still re-anchors', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.locator('#sheetbtn').click();
+  await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+  // Measured on the iPhone 14 simulator (iOS 26.5): unpanned, the keyboard geometry is innerHeight 699 /
+  // vv.height 362 / offsetTop 0; panned, Safari shrinks innerHeight by the pan itself: 446 / 362 /
+  // offsetTop 253 (446 + 253 = 699) with scrollY 253. Measuring the keyboard as the shrunken
+  // innerHeight - vv.height = 84 would fall under the 140px threshold, flip kb-open off on the very
+  // resize that reports the pan, and (while reanchorWanted gated on kb-open) deadlock the re-anchor.
+  await setViewport(page, { innerHeight: 699, height: 362, offsetTop: 0 });
+  await page.waitForTimeout(120);
+  let st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'the unpanned keyboard geometry reads as kb-open (337px loss)');
+  // The reset stub restores what Safari restores with scrollTo(0,0): the pan goes away, innerHeight
+  // returns to 699 and scrollY to 0 - reported as visualViewport 'scroll', with no 'resize' event.
+  await page.evaluate(() => { window.__kbSpy.restoreInner = 699; window.__kbSpy.restoreScrollY = 0; });
+  // Apply the panned geometry and read kb-open SYNCHRONOUSLY in the same task as the resize dispatch:
+  // this is the class the panned resize itself produces, before any rAF/reset can run. (A test that only
+  // checked kb-open after the reset would also pass if the class had flapped off on the panned resize.)
+  const panned = await page.evaluate(({ innerHeight, height, offsetTop, scrollY }) => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: height, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
+    Object.defineProperty(vv, 'scale', { value: 1, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true });
+    Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    return { kbOpen: document.documentElement.classList.contains('kb-open'), ot: Math.round(vv.offsetTop || 0) };
+  }, { innerHeight: 446, height: 362, offsetTop: 253, scrollY: 253 });
+  assert.equal(panned.kbOpen, true, 'the panned resize itself keeps kb-open on, before any reset can run');
+  assert.equal(panned.ot, 253, 'the pan is still in place when the resize has been handled');
+  await page.waitForTimeout(500);   // past the rAF re-anchor, its post-reset geometry read and the retry timer
+  st = await kbState(page);
+  assert.equal(st.kbOpen, true, 'a resize arriving while panned (innerHeight 446) must not flip kb-open off');
+  assert.equal(st.focused, true, 'the prompt bar keeps focus through the shrunken-innerHeight pan');
+  assert.equal(st.scrolls.length, 1, 'reanchorVisualViewport still calls window.scrollTo(0,0) once');
+  assert.deepEqual(st.scrolls[0], [0, 0], 'the re-anchor is window.scrollTo(0,0)');
+  assert.equal(st.vv.ot, 0, 'the pan was reset');
+  assert.equal(await page.evaluate(() => window.innerHeight), 699, 'the reset restored the layout height');
+  assert.ok(st.rect.top >= 0 && st.rect.bottom <= 362 + 1,
+    `the prompt bar must sit inside the visible viewport [0, 362], got ${JSON.stringify(st.rect)}`);
+  // The same pan predicate drives the inset and the re-anchor: a scrollY-only pan (offsetTop 0) is
+  // re-anchored too.
+  const beforeScrolls = st.scrolls.length;
+  await setViewport(page, { innerHeight: 699, height: 362, offsetTop: 0, scrollY: 253 });
+  await page.waitForTimeout(400);
+  const syPan = await kbState(page);
+  assert.equal(syPan.scrolls.length, beforeScrolls + 1, 'a scrollY-only pan is re-anchored too');
+  assert.equal(await page.evaluate(() => window.scrollY), 0, 'the scrollY-only pan is reset');
+  assert.equal(syPan.kbOpen, true, 'kb-open stays on through the scrollY-only pan');
+});
