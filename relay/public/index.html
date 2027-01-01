@@ -3751,11 +3751,11 @@ hardenHelperTextarea();
 // stopPropagation, and xterm never sees the event at all. Special keys (Enter/Escape/Tab/arrows/Ctrl chords)
 // are left to xterm untouched — we only own plain text and the Android keyCode-229 "Unidentified" soft-key
 // events. Desktop is untouched (on() is false, nothing is stopped). Opt out with ?legacyinput=1.
-let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null, _taPreEditEv=null, _taPreEditAt=0;
+let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null, _taPreEditEv=null, _taPreEditAt=0, _taPreEditType='', _taPreEditData=null;
 let mobileDeltaInstalled=false;
 const _mobileDeltaOn = !/[?&]legacyinput=1/.test(location.search);
 function resetTaDelta(clear){
-  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0;
+  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; _taPreEditType=''; _taPreEditData=null;
   if(clear){ try{ const h=$('#term').querySelector('.xterm-helper-textarea'); if(h) h.value=''; }catch(e){} }
 }
 // A delta is an EDIT, and the event says which edit it was. Diffing the field alone cannot tell a real
@@ -3870,18 +3870,22 @@ function installMobileInputDelta(){
     _taPreEdit = h.value || '';
     _taPreEditEv = ev;
     _taPreEditAt = Date.now();
+    _taPreEditType = ev.inputType || '';
+    _taPreEditData = (typeof ev.data === 'string') ? ev.data : null;
     // An edit's beforeinput and input are dispatched in the SAME task. A capture that no input consumed by
     // the end of that task is an orphan (a canceled edit, an IME probe) and is dropped, so a later input
     // after a silent reset can never pick up a stale snapshot - within the TTL or after it.
-    setTimeout(()=>{ if(_taPreEditEv===ev){ _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; } }, 0);
+    setTimeout(()=>{ if(_taPreEditEv===ev){ _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; _taPreEditType=''; _taPreEditData=null; } }, 0);
   }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;
     // Consume the pre-edit snapshot FIRST, on every input path: it can only describe the edit that
     // immediately follows its own (uncanceled, fresh) beforeinput. Anything else - a canceled beforeinput,
     // a stale capture, an input with no beforeinput at all - leaves no usable evidence and fails closed.
-    const freshPreEdit = (_taPreEdit !== null && _taPreEditEv && !_taPreEditEv.defaultPrevented && Date.now()-_taPreEditAt < TA_PREEDIT_TTL_MS) ? _taPreEdit : null;
-    _taPreEdit = null; _taPreEditEv = null; _taPreEditAt = 0;
+    const sameType = _taPreEditType === (ev.inputType || '');
+    const sameData = _taPreEditData === ((typeof ev.data === 'string') ? ev.data : null);
+    const freshPreEdit = (_taPreEdit !== null && _taPreEditEv && !_taPreEditEv.defaultPrevented && sameType && sameData && Date.now()-_taPreEditAt < TA_PREEDIT_TTL_MS) ? _taPreEdit : null;
+    _taPreEdit = null; _taPreEditEv = null; _taPreEditAt = 0; _taPreEditType = ''; _taPreEditData = null;
     // The browser's own commit of a composition is NOT a paste: it is the same text the compositionend
     // above already forwarded, and clearing the field for it would lose the dictated line (and make the
     // next projection re-send it). It falls through to the normal delta/commit-suppression path below.

@@ -237,6 +237,27 @@ test('a canceled or expired beforeinput snapshot never authorises a dictation re
     assert.equal(field, 'heyy there', 'the field holds the new utterance');
     assert.ok(!out.includes('\x7f'), `a canceled pre-edit snapshot must not authorise deletes; got ${JSON.stringify(out)}`);
     assert.equal(applyBytes('hello', out), 'helloheyy there', 'the new utterance is appended to the stale line');
+    // A same-task MISMATCHED beforeinput (event data 'x', the input carries the whole new utterance) is no
+    // evidence either - checked synchronously, without waiting for any timer.
+    const beforeM = host.messages.length;
+    const fieldM = await page.evaluate(() => {
+      const h = document.querySelector('#term .xterm-helper-textarea');
+      const be = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'x' });
+      h.dispatchEvent(be);
+      h.value = '';
+      const typed = 'heyy theZZ there more';
+      h.value = typed;
+      const input = new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: typed });
+      Object.defineProperty(input, 'inputType', { value: 'insertText' });
+      h.dispatchEvent(input);
+      return h.value;
+    });
+    await waitFor(() => inputSince(host, beforeM).length > 0, 'the mismatched insert reaches the host');
+    const outM = inputSince(host, beforeM);
+    assert.equal(fieldM, 'heyy theZZ there more', 'the field holds the new utterance');
+    assert.ok(!outM.includes('\x7f'), `a mismatched pre-edit snapshot must not authorise deletes; got ${JSON.stringify(outM)}`);
+    assert.equal(applyBytes('heyy there', outM), 'heyy there' + 'heyy theZZ there more',
+      'the new utterance is appended to the stale line');
     // An ORPHAN beforeinput (uncanceled, never followed by an input): one within the TTL is dropped at the
     // end of its task, and one older than the TTL expires. Both inserts are LONGER diverging same-prefix
     // values (the shape that would otherwise pass the rewrite gate) after a silent reset.
