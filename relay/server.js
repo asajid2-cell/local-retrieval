@@ -885,6 +885,31 @@ function requestHostTail(name, lines) {
     sendHost({ t: 'tail', s: name, lines, rid });
   });
 }
+// Structured live chat events (HAR-61): same request/response shape as tails, correlated by rid. The PC
+// answers `livechatr`; a missing capability or host is reported distinctly so the page can fall back
+// honestly instead of blaming the session.
+const pendingLiveChats = new Map(); let _liveChatRid = 0;
+function requestHostLiveChat(name, opts = {}) {
+  if (!hostUp()) return Promise.resolve({ ok: false, code: 'host-offline' });
+  if (!hostSupportsCap('livechat')) return Promise.resolve({ ok: false, code: 'unsupported' });
+  if (pendingLiveChats.size >= 64) return Promise.resolve({ ok: false, code: 'busy' });
+  const rid = 'lc' + (++_liveChatRid);
+  return new Promise(resolve => {
+    const to = setTimeout(() => { pendingLiveChats.delete(rid); resolve({ ok: false, code: 'timeout' }); }, 5000);
+    pendingLiveChats.set(rid, (payload) => { clearTimeout(to); resolve(payload); });
+    const msg = { t: 'livechat', s: name, rid };
+    if (opts.after !== undefined && opts.after !== null) msg.after = Number(opts.after);
+    if (opts.before !== undefined && opts.before !== null) msg.before = Number(opts.before);
+    if (opts.key) msg.key = String(opts.key);
+    if (opts.gen) msg.gen = String(opts.gen);
+    if (opts.sig) msg.sig = String(opts.sig);
+    if (!sendHost(msg)) {
+      clearTimeout(to);
+      pendingLiveChats.delete(rid);
+      resolve({ ok: false, code: 'host-offline' });
+    }
+  });
+}
 // NO SYNCHRONOUS SPAWN ON THE STREAMING LOOP. This used to be execSync, so every call FREEZED the event
 // loop -- no keystroke forwarded, no PTY output flushed, no ws frame written -- until the child exited.
 // Measured on the dev box (win32, tmux NOT installed, so the number is only process spawn and contains
@@ -1340,6 +1365,98 @@ app.get('/api/threads/:name', (req, res) => {
   const name = strictMuxName(req.params.name);
   if (!name) return res.status(400).json({ error: 'invalid session name' });
   res.json(threadStore.list(name));
+});
+
+// STRUCTURED LIVE EVENTS FOR A GATEWAY TAB (HAR-61). The screen model is a paint canvas; the Gateway
+// session's own transcript JSONL (on the PC, updated live) is the ordered event stream. muxd resolves the
+// registered tab identity to the transcript currently displayed and serves bounded event pages by byte
+// cursor; the relay only bridges the request/response like `tail`, and never accepts a path or writes
+// anything. Owner-gated by the global auth gate above like every other /api route.
+const LIVE_CHAT_MAX_CURSOR = 1e12;
+function parseLiveCursor(value, label) {
+  if (value === undefined || value === '') return { ok: true, value: undefined };
+  const text = String(value);
+  if (!/^\d{1,16}$/.test(text)) return { ok: false, error: label + ' must be a non-negative integer' };
+  const number = Number(text);
+  if (!Number.isSafeInteger(number) || number > LIVE_CHAT_MAX_CURSOR) return { ok: false, error: label + ' is out of range' };
+  return { ok: true, value: number };
+}
+function pickLiveChatResult(raw, rid) {
+  if (!raw || typeof raw !== 'object') return { ok: false, code: 'bad-host-reply', detail: 'muxd returned no live chat result' };
+  if (raw.ok === false) {
+    return { ok: false, code: String(raw.code || 'unavailable'), detail: String(raw.detail || '') };
+  }
+  const events = Array.isArray(raw.events) ? raw.events.slice(0, 400).map(ev => ({
+    id: String(ev && ev.id || ''),
+    role: String(ev && ev.role || 'text'),
+    text: String(ev && ev.text || ''),
+    ts: String(ev && ev.ts || ''),
+    ...(ev && ev.kind ? { kind: String(ev.kind) } : {}),
+    ...(ev && ev.toolName ? { toolName: String(ev.toolName) } : {}),
+    ...(ev && ev.toolId ? { toolId: String(ev.toolId) } : {}),
+    ...(ev && ev.input ? { input: String(ev.input) } : {}),
+    ...(ev && ev.peer && typeof ev.peer === 'object' ? { peer: ev.peer } : {}),
+    ...(ev && ev.systemKind ? { systemKind: String(ev.systemKind) } : {}),
+    ...(ev && ev.error ? { error: true } : {}),
+    ...(ev && ev.trigger ? { trigger: String(ev.trigger) } : {}),
+    ...(ev && ev.preTokens ? { preTokens: Number(ev.preTokens) || 0 } : {}),
+  })).filter(ev => ev.id) : [];
+  const out = {
+    ok: true,
+    tab: String(raw.tab || ''),
+    streamKey: String(raw.streamKey || ''),
+    rootSessionId: String(raw.rootSessionId || ''),
+    processSessionId: String(raw.processSessionId || ''),
+    viewedSessionId: String(raw.viewedSessionId || ''),
+    speaker: String(raw.speaker || ''),
+    leaf: raw.leaf && typeof raw.leaf === 'object' ? {
+      sessionId: String(raw.leaf.sessionId || ''),
+      number: raw.leaf.number === undefined ? null : raw.leaf.number,
+      name: String(raw.leaf.name || ''),
+      label: String(raw.leaf.label || ''),
+      isRoot: !!raw.leaf.isRoot,
+    } : null,
+    fileSize: Number(raw.fileSize) || 0,
+    startOffset: Number(raw.startOffset) || 0,
+    endOffset: Number(raw.endOffset) || 0,
+    fileId: String(raw.fileId || ''),
+    startAnchor: String(raw.startAnchor || ''),
+    endAnchor: String(raw.endAnchor || ''),
+    hasOlder: !!raw.hasOlder,
+    hasNewer: !!raw.hasNewer,
+    reset: !!raw.reset,
+    resetReason: String(raw.resetReason || ''),
+    events,
+  };
+  return out;
+}
+app.get('/api/livechat/:name', async (req, res) => {
+  const name = strictMuxName(req.params.name);
+  if (!name) return res.status(400).json({ ok: false, code: 'bad-name', error: 'invalid session name' });
+  if (!requireHostProtocol(res, 'live chat events')) return;
+  if (!hostSupportsCap('livechat')) {
+    res.status(503).json({ ok: false, code: 'unsupported', error: 'PC mux host protocol mismatch',
+      detail: 'live chat events: muxd is missing capability "livechat"; restart MuxdSessionHost to load the current muxd' });
+    return;
+  }
+  const after = parseLiveCursor(req.query.after, 'after');
+  if (!after.ok) return res.status(400).json({ ok: false, code: 'bad-cursor', error: after.error });
+  const before = parseLiveCursor(req.query.before, 'before');
+  if (!before.ok) return res.status(400).json({ ok: false, code: 'bad-cursor', error: before.error });
+  if (after.value !== undefined && before.value !== undefined) {
+    return res.status(400).json({ ok: false, code: 'bad-cursor', error: 'after and before are mutually exclusive' });
+  }
+  const key = typeof req.query.key === 'string' ? req.query.key.slice(0, 200) : '';
+  const gen = typeof req.query.gen === 'string' ? req.query.gen.slice(0, 200) : '';
+  const sig = typeof req.query.sig === 'string' ? req.query.sig.slice(0, 64) : '';
+  const raw = await requestHostLiveChat(name, { after: after.value, before: before.value, key, gen, sig });
+  if (raw && raw.code === 'host-offline') {
+    return res.status(503).json({ ok: false, code: 'host-offline', error: 'PC mux host not connected', detail: 'live chat events require muxd' });
+  }
+  if (raw && raw.code === 'timeout') {
+    return res.status(504).json({ ok: false, code: 'timeout', error: 'PC mux host did not answer live chat request', detail: 'muxd timed out resolving live chat events' });
+  }
+  res.json(pickLiveChatResult(raw, name));
 });
 
 // Explicit owner-only reset of one session's thread store (harmonizerlabs owner cookie / native
@@ -4709,6 +4826,9 @@ wssHost.on('connection', (ws, req) => {
       // with live bytes appended.
       if (!asked) for (const c of st.clients.values()) { if (c.hosted && c.ws.readyState === 1) paintStateL(n, st, c); }
     } else if (m.t === 'tailr') { const f = pendingTails.get(m.rid); if (f) { pendingTails.delete(m.rid); f(String(m.text || ''), String(m.sig || '')); }
+    } else if (m.t === 'livechatr') {
+      const f = pendingLiveChats.get(m.rid);
+      if (f) { pendingLiveChats.delete(m.rid); f(m); }
     } else if (m.t === 'killed' || m.t === 'killResult') {
       const n = strictMuxName(m.s);
       const pending = pendingHostKills.get(String(m.rid || ''));

@@ -1,0 +1,480 @@
+"""HAR-61: structured live chat events from a real Gateway transcript.
+
+The fake config tree is built from real state-file shapes (gateway-sessions peer pid, leaf family
+members, viewer selection marker) and the fixture is a verbatim excerpt of a real live transcript
+captured during the HAR-61 observation phase (20 records: cross-session peer message, operator
+message, multi-block assistant thought/text/tool_use, tool results, Gateway peer reply, system
+informational, compaction boundary, OPERATOR_WORDS handover, continuation summary).
+"""
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+import live_chat
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURE = os.path.join(HERE, "fixtures", "har61-real-transcript.jsonl")
+
+
+def read_fixture_lines():
+    with open(FIXTURE, "rb") as fh:
+        return [line for line in fh.read().split(b"\n") if line.strip()]
+
+
+def fixture_entries():
+    lines = read_fixture_lines()
+    entries = []
+    offset = 0
+    for line in lines:
+        entries.append((offset, line))
+        offset += len(line) + 1
+    return entries, offset
+
+
+class ParseRealTranscriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        live_chat.reset_caches()
+        entries, _ = fixture_entries()
+        cls.rows = live_chat._normalize_lines(entries, "fixture|stream")
+        cls.events = [row[0] for row in cls.rows]
+        cls.by_uuid = {}
+        for event, start, end in cls.rows:
+            base = event["id"].split("#")[0]
+            cls.by_uuid.setdefault(base, []).append((event, start, end))
+
+    def test_role_separation_on_real_records(self):
+        roles = {}
+        for event in self.events:
+            roles[event["role"]] = roles.get(event["role"], 0) + 1
+        self.assertGreaterEqual(roles.get("user", 0), 1)
+        self.assertGreaterEqual(roles.get("assistant", 0), 1)
+        self.assertGreaterEqual(roles.get("thought", 0), 1)
+        self.assertGreaterEqual(roles.get("toolcall", 0), 1)
+        self.assertGreaterEqual(roles.get("tool", 0), 1)
+        self.assertGreaterEqual(roles.get("peer", 0), 1)
+        self.assertGreaterEqual(roles.get("compaction", 0), 1)
+        self.assertGreaterEqual(roles.get("system", 0), 1)
+
+        # The cross-session record 3 is another session messaging this one, NOT the operator.
+        cross = self.by_uuid["fc98ee7b-2130-483e-9b6e-8c38f590f598"][0][0]
+        self.assertEqual(cross["role"], "peer")
+        self.assertEqual(cross["peer"]["senderSession"], "0206159d-3ece-42fd-9dcb-6ab82d48e833")
+        self.assertIn("Catch-up", cross["peer"]["summary"])
+        self.assertNotIn("[message from another session", cross["text"])
+
+        # The real operator turn stays the only user-role turn in this excerpt.
+        user_events = [e for e in self.events if e["role"] == "user"]
+        self.assertEqual(len(user_events), 1)
+        self.assertIn("idle", user_events[0]["text"].lower())
+
+        # A Gateway peer reply is a peer event with summary/body separated.
+        peer_reply = self.by_uuid["d87066d2-7e8f-4fef-9e2e-dea29793a378"][0][0]
+        self.assertEqual(peer_reply["role"], "peer")
+        self.assertEqual(peer_reply["peer"]["kind"], "reply")
+        self.assertIn("Leaf 21", peer_reply["peer"]["sender"])
+        self.assertTrue(peer_reply["peer"]["summary"])
+        self.assertNotIn("Reply expected.", peer_reply["text"])
+
+    def test_multiblock_records_share_line_offset_and_keep_unique_ids(self):
+        rows = self.by_uuid["1edf4f8a-0f64-4152-ad8e-c721f7d16765"]
+        # empty thinking block is skipped; one text + two tool_use blocks remain
+        self.assertEqual([e["role"] for e, _s, _e in rows], ["assistant", "toolcall", "toolcall"])
+        self.assertEqual(len({s for _e, s, _x in rows}), 1, "all blocks of one record share one line start")
+        ids = [e["id"] for e, _s, _x in rows]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual([e["toolName"] for e, _s, _x in rows[1:]], ["Bash", "Bash"])
+        self.assertIn("waits for both relays", rows[0][0]["text"])
+
+        rows2 = self.by_uuid["cbb7d127-bc82-4e24-b18d-4b4409f744cc"]
+        self.assertEqual([e["role"] for e, _s, _x in rows2], ["thought", "toolcall"])
+
+    def test_compaction_boundary_and_summaries(self):
+        boundary = [e for e in self.events if e.get("kind") == "compaction_boundary"]
+        self.assertEqual(len(boundary), 1)
+        self.assertEqual(boundary[0]["role"], "compaction")
+        self.assertEqual(boundary[0]["preTokens"], 470875)
+        self.assertEqual(boundary[0]["trigger"], "auto")
+
+        summaries = [e for e in self.events if e.get("kind") == "compaction_summary"]
+        self.assertGreaterEqual(len(summaries), 2, "OPERATOR_WORDS handover + continuation summary")
+        self.assertTrue(any("OPERATOR_WORDS" in e["text"] for e in summaries))
+        # Continuation summary is context machinery, never operator speech.
+        cont = [e for e in summaries if e["text"].startswith("This session is being continued")]
+        self.assertEqual(len(cont), 1)
+
+    def test_replayed_history_records_share_one_stable_id(self):
+        # Real Gateway transcripts repeat older UUID blocks on resume/fork. The same logical event must
+        # carry one id and render once, not duplicate (observed live in root d02db832: 17k repeated UUIDs).
+        entries, _ = fixture_entries()
+        multi_line = next(raw for _start, raw in entries if b"1edf4f8a-0f64-4152-ad8e-c721f7d16765" in raw)
+        replayed = [(0, multi_line), (len(multi_line) + 1, multi_line)]
+        live_chat.reset_caches()
+        out = live_chat._normalize_lines(replayed, "dup|stream")
+        self.assertEqual([e["id"] for e, _s, _e in out],
+                         ["1edf4f8a-0f64-4152-ad8e-c721f7d16765#0",
+                          "1edf4f8a-0f64-4152-ad8e-c721f7d16765#1",
+                          "1edf4f8a-0f64-4152-ad8e-c721f7d16765#2"])
+        self.assertEqual(len(out), 3, "replayed copy is collapsed to the same logical events")
+
+    def test_process_identity_rejects_stale_started_at(self):
+        import os
+        import datetime
+        if os.name == "nt":
+            epoch = live_chat._process_start_epoch(os.getpid())
+            if epoch is not None:
+                stamp = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                self.assertTrue(live_chat._process_identity_matches({"processStartedAt": stamp}, os.getpid()))
+                self.assertFalse(live_chat._process_identity_matches({"processStartedAt": "2020-01-01T00:00:00Z"}, os.getpid()))
+        self.assertFalse(live_chat._process_identity_matches({"processStartedAt": "2020-01-01T00:00:00Z"}, 99999999))
+
+    def test_system_informational_and_tool_result_link(self):
+        info = self.by_uuid["d7479db0-004b-4fa0-9850-9fa68b12f2e3"][0][0]
+        self.assertEqual(info["role"], "system")
+        self.assertEqual(info["kind"], "informational")
+        self.assertIn("auto-compact threshold", info["text"])
+
+        # tool_result resolving the matching earlier tool_use_id picks up its tool name
+        results = self.by_uuid["89e81f73-0f59-4357-9f4f-2bf097eac565"]
+        self.assertEqual(results[0][0]["role"], "tool")
+        self.assertEqual(results[0][0]["toolName"], "Leaf")
+        self.assertEqual(results[0][0]["toolId"], "call_req_azp105_01MB9KH1RTT8EPMV6JAXPRPF9H_0")
+
+        calls = [e for e in self.events if e["role"] == "toolcall"]
+        self.assertTrue(any(e.get("toolName") == "Leaf" and "read" in e["text"] for e in calls))
+        self.assertTrue(all(e["id"] for e in self.events))
+        self.assertEqual(len({e["id"] for e in self.events}), len(self.events), "event ids are unique")
+
+
+class PaginationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="har61-livechat-")
+        self.path = os.path.join(self.tmp, "t.jsonl")
+        shutil.copyfile(FIXTURE, self.path)
+        live_chat.reset_caches()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def full_ids(self):
+        with open(self.path, "rb") as fh:
+            raw = fh.read()
+        entries, _ = live_chat._split_complete_lines(raw, 0)
+        return [e["id"] for e, _s, _e in live_chat._normalize_lines(entries, "k")]
+
+    def test_before_walk_covers_every_event_exactly_once(self):
+        key = "k"
+        expected = self.full_ids()
+        tail = live_chat._read_tail(self.path, key, max_bytes=9000, max_events=5)
+        self.assertTrue(tail["events"])
+        collected = [e["id"] for e in tail["events"]]
+        cursor = tail["startOffset"]
+        pages = 0
+        while cursor > 0 and pages < 80:
+            page = live_chat._read_before(self.path, key, cursor, max_bytes=9000, max_events=5)
+            if page["events"]:
+                collected = [e["id"] for e in page["events"]] + collected
+            new_cursor = page["startOffset"]
+            self.assertLessEqual(new_cursor, cursor)
+            cursor = new_cursor
+            pages += 1
+            if not page.get("hasOlder"):
+                break
+        self.assertEqual(collected, expected, "tail + before path loses/duplicates/reorders events")
+
+    def test_after_walk_covers_every_event_exactly_once(self):
+        key = "k"
+        expected = self.full_ids()
+        collected = []
+        after = 0
+        pages = 0
+        while pages < 80:
+            page = live_chat._read_after(self.path, key, after, max_bytes=9000, max_events=5)
+            self.assertIsNotNone(page)
+            collected.extend(e["id"] for e in page["events"])
+            if page["endOffset"] == after:
+                break
+            after = page["endOffset"]
+            pages += 1
+            if not page.get("hasNewer"):
+                break
+        self.assertEqual(collected, expected, "after cursor path must see every event once")
+
+    def test_record_boundaries_are_never_split_across_pages(self):
+        key = "k"
+        entries, _ = fixture_entries()
+        full = live_chat._normalize_lines(entries, key)
+        blocks_by_record = {}
+        for event, _s, _e in full:
+            blocks_by_record.setdefault(event["id"].split("#")[0], set()).add(event["id"])
+        multi = [base for base, ids in blocks_by_record.items() if len(ids) > 1]
+        self.assertTrue(multi, "fixture carries real multi-block assistant records")
+        pages = []
+        tail = live_chat._read_tail(self.path, key, max_bytes=7000, max_events=1)
+        pages.append(tail)
+        cursor = tail["startOffset"]
+        for _ in range(80):
+            if cursor <= 0:
+                break
+            page = live_chat._read_before(self.path, key, cursor, max_bytes=7000, max_events=1)
+            pages.append(page)
+            if page["startOffset"] >= cursor:
+                self.fail("before cursor failed to make progress")
+            cursor = page["startOffset"]
+            if not page.get("hasOlder"):
+                break
+        for page in pages:
+            ids = [e["id"] for e in page["events"]]
+            for base in multi:
+                in_page = {i for i in ids if i.split("#")[0] == base}
+                if in_page:
+                    self.assertEqual(in_page, blocks_by_record[base],
+                                     "a page split a multi-block record at the cut boundary")
+
+    def test_torn_trailing_record_is_ignored_until_complete(self):
+        key = "k"
+        with open(self.path, "rb") as fh:
+            raw = fh.read()
+        lines = raw.split(b"\n")
+        complete = b"\n".join(lines[:3]) + b"\n"
+        extra = json.dumps({"type": "assistant", "uuid": "torn-1", "timestamp": "2027-01-01T00:00:00Z",
+                            "message": {"content": [{"type": "text", "text": "second half arrives later"}]}}).encode()
+        half = extra[:len(extra) // 2]
+        with open(self.path, "wb") as fh:
+            fh.write(complete + half)
+        tail = live_chat._read_tail(self.path, key)
+        self.assertFalse(any(e["id"].startswith("torn-1") for e in tail["events"]))
+        self.assertEqual(tail["endOffset"], len(complete))
+        after = live_chat._read_after(self.path, key, len(complete))
+        self.assertEqual(after["events"], [])
+        # the writer finishes the record (newline included)
+        with open(self.path, "wb") as fh:
+            fh.write(complete + extra + b"\n")
+        poll = live_chat._read_after(self.path, key, len(complete))
+        self.assertEqual([e["id"] for e in poll["events"]], ["torn-1#0"])
+        self.assertEqual(poll["events"][0]["text"], "second half arrives later")
+
+
+class ResolverAndHandleTests(unittest.TestCase):
+    def setUp(self):
+        live_chat.reset_caches()
+        self.tmp = tempfile.mkdtemp(prefix="har61-config-")
+        self.cfg = os.path.join(self.tmp, ".claude")
+        self.proj = os.path.join(self.cfg, "projects", "projA")
+        os.makedirs(self.proj)
+        self.root_sid = "d02db832-ace0-42b6-948d-d98a6bd80e4d"
+        self.leaf_sid = "674546f0-5a0e-453b-8612-cfbbaa3275c8"
+        self.proc_sid = self.root_sid
+        self.gw_pid = 16276
+        self.root_path = os.path.join(self.proj, self.root_sid + ".jsonl")
+        self.leaf_path = os.path.join(self.proj, self.leaf_sid + ".jsonl")
+        shutil.copyfile(FIXTURE, self.leaf_path)
+        # root gets a smaller distinct transcript so leaf-switch is observable
+        with open(self.root_path, "wb") as fh:
+            fh.write(json.dumps({"type": "user", "uuid": "root-u1", "timestamp": "2026-12-27T01:00:00Z",
+                                 "message": {"role": "user", "content": "root operator prompt"}}).encode() + b"\n")
+        self._write_json(os.path.join(self.cfg, "gateway-sessions", self.proc_sid + ".json"),
+                         {"peer": {"sessionId": self.proc_sid, "pid": self.gw_pid}})
+        self._write_json(os.path.join(self.cfg, "leaf-families", self.root_sid + ".json"), {
+            "version": 1, "rootSessionId": self.root_sid,
+            "members": [
+                {"sessionId": self.leaf_sid, "number": 13, "name": "babyboy", "transcriptPath": self.leaf_path},
+            ],
+        })
+        self._write_json(os.path.join(self.cfg, "leaf-families", "index", self.proc_sid + ".json"),
+                         {"rootSessionId": self.root_sid, "rootName": "root-family"})
+        self._write_json(os.path.join(self.cfg, "leaf-families", "index", self.leaf_sid + ".json"),
+                         {"rootSessionId": self.root_sid})
+        self._set_viewer(self.leaf_sid)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_json(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+
+    def _set_viewer(self, selected, updated="2027-01-01T22:00:00Z"):
+        self._write_json(
+            os.path.join(self.cfg, "leaf-families", "index", "viewers", self.root_sid, self.proc_sid + ".json"),
+            {"sessionId": self.proc_sid, "pid": self.gw_pid, "selected": selected, "updatedAt": updated},
+        )
+
+    def _resolve(self):
+        return live_chat.resolve_transcript(11256, descendants={self.gw_pid}, config_home=self.cfg)
+
+    def test_resolves_process_to_selected_leaf_transcript(self):
+        r = self._resolve()
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["rootSessionId"], self.root_sid)
+        self.assertEqual(r["viewedSessionId"], self.leaf_sid)
+        self.assertEqual(r["processSessionId"], self.proc_sid)
+        self.assertEqual(r["speaker"], "Leaf 13: babyboy")
+        self.assertEqual(r["leaf"]["number"], 13)
+        self.assertFalse(r["leaf"]["isRoot"])
+        self.assertEqual(os.path.normcase(r["transcriptPath"]), os.path.normcase(os.path.realpath(self.leaf_path)))
+
+    def test_tab_pid_parsing_and_handle_request_tail_after_before(self):
+        self.assertEqual(live_chat.tab_pid_from_name("tab-2bf8"), 0x2BF8)
+        self.assertEqual(live_chat.tab_pid_from_name("tab-zz"), 0)
+        self.assertEqual(live_chat.tab_pid_from_name("alpha"), 0)
+
+        first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(first["ok"])
+        self.assertTrue(first["reset"])
+        self.assertEqual(first["resetReason"], "initial")
+        self.assertEqual(first["streamKey"], self.root_sid + "|" + self.leaf_sid)
+        self.assertEqual(first["speaker"], "Leaf 13: babyboy")
+        self.assertNotIn("transcriptPath", first, "the wire payload never exposes a filesystem path")
+        self.assertTrue(first["events"])
+        self.assertFalse(first["hasNewer"])
+        self.assertTrue(first.get("fileId"))
+        self.assertTrue(first.get("endAnchor"))
+
+        # Idle poll at EOF: no duplicates, no reset, cursor stays.
+        idle = live_chat.handle_request("tab-2bf8", 11256,
+                                       {"key": first["streamKey"], "gen": first["fileId"],
+                                        "sig": first["endAnchor"], "after": first["endOffset"]},
+                                       config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(idle["ok"])
+        self.assertFalse(idle["reset"])
+        self.assertEqual(idle["events"], [])
+        self.assertEqual(idle["endOffset"], first["endOffset"])
+        self.assertEqual(idle["endAnchor"], first["endAnchor"])
+
+        # A new complete record appears live -> returned exactly once by after cursor.
+        new_record = json.dumps({
+            "type": "assistant", "uuid": "live-new-1", "timestamp": "2027-01-01T23:00:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "fresh structured reply"}]},
+        }).encode() + b"\n"
+        with open(self.leaf_path, "ab") as fh:
+            fh.write(new_record)
+        poll = live_chat.handle_request("tab-2bf8", 11256,
+                                        {"key": first["streamKey"], "gen": first["fileId"],
+                                         "sig": idle["endAnchor"], "after": first["endOffset"]},
+                                        config_home=self.cfg, descendants={self.gw_pid})
+        self.assertFalse(poll["reset"])
+        self.assertEqual([e["id"] for e in poll["events"]], ["live-new-1#0"])
+        self.assertEqual(poll["events"][0]["role"], "assistant")
+        self.assertEqual(poll["events"][0]["text"], "fresh structured reply")
+        again = live_chat.handle_request("tab-2bf8", 11256,
+                                         {"key": first["streamKey"], "gen": poll["fileId"],
+                                          "sig": poll["endAnchor"], "after": poll["endOffset"]},
+                                         config_home=self.cfg, descendants={self.gw_pid})
+        self.assertEqual(again["events"], [])
+
+    def test_leaf_switch_resets_with_boundary_identity_and_new_stream(self):
+        first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        self.assertEqual(first["speaker"], "Leaf 13: babyboy")
+        self._set_viewer(self.root_sid, updated="2027-01-01T23:00:00Z")
+        switched = live_chat.handle_request("tab-2bf8", 11256,
+                                            {"key": first["streamKey"], "gen": first["fileId"],
+                                             "sig": first["endAnchor"], "after": first["endOffset"]},
+                                            config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(switched["ok"])
+        self.assertTrue(switched["reset"])
+        self.assertEqual(switched["resetReason"], "leaf-changed")
+        self.assertEqual(switched["streamKey"], self.root_sid + "|" + self.root_sid)
+        self.assertEqual(switched["viewedSessionId"], self.root_sid)
+        self.assertEqual([e["text"] for e in switched["events"]], ["root operator prompt"])
+        self.assertEqual(switched["resetReason"] != "initial", True)
+
+    def test_truncation_and_bad_cursors(self):
+        first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        truncated = live_chat.handle_request(
+            "tab-2bf8", 11256, {"key": first["streamKey"], "gen": first["fileId"],
+                                "sig": first["endAnchor"], "after": first["fileSize"] + 50},
+            config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(truncated["reset"])
+        self.assertEqual(truncated["resetReason"], "truncated")
+        self.assertTrue(truncated["events"])
+
+        # A rewrite of bytes already behind the cursor must reset instead of emitting garbled events.
+        raw = bytearray(open(self.leaf_path, "rb").read())
+        pos = raw.find(b"parentUuid\":\"") + len(b"parentUuid\":\"")
+        if pos <= 0 or pos >= len(raw):
+            # fallback: mutate one byte inside the first JSON string value
+            pos = raw.find(b"{") + 3
+        raw[pos] = ord("0") if raw[pos] != ord("0") else ord("1")
+        with open(self.leaf_path, "wb") as fh:
+            fh.write(raw)
+        rewritten = live_chat.handle_request(
+            "tab-2bf8", 11256, {"key": first["streamKey"], "gen": first["fileId"],
+                                "sig": first["endAnchor"], "after": first["endOffset"]},
+            config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(rewritten["reset"])
+        self.assertIn(rewritten["resetReason"], ("rewritten", "file-changed"))
+        self.assertTrue(rewritten["events"])
+
+    def test_file_replacement_changes_generation_and_resets(self):
+        first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        old_gen = first["fileId"]
+        # replace the transcript with a new file (new inode/creation identity)
+        replacement = os.path.join(self.tmp, "replacement.jsonl")
+        with open(replacement, "wb") as fh:
+            fh.write(json.dumps({"type": "user", "uuid": "replace-u1",
+                                 "message": {"role": "user", "content": "replacement content"}}).encode() + b"\n")
+        os.replace(replacement, self.leaf_path)
+        replaced = live_chat.handle_request(
+            "tab-2bf8", 11256, {"key": first["streamKey"], "gen": old_gen,
+                                "sig": first["endAnchor"], "after": first["endOffset"]},
+            config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(replaced["reset"])
+        self.assertEqual(replaced["resetReason"], "file-changed")
+        self.assertNotEqual(replaced["fileId"], old_gen)
+        self.assertEqual([e["text"] for e in replaced["events"]], ["replacement content"])
+
+        bad = live_chat.handle_request("tab-2bf8", 11256, {"after": "not-a-number"},
+                                       config_home=self.cfg, descendants={self.gw_pid})
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "bad-cursor")
+        both = live_chat.handle_request("tab-2bf8", 11256, {"after": 1, "before": 100},
+                                        config_home=self.cfg, descendants={self.gw_pid})
+        self.assertFalse(both["ok"])
+        self.assertEqual(both["code"], "bad-cursor")
+
+    def test_security_unregistered_gateway_and_path_escape_rejected(self):
+        nope = live_chat.handle_request("tab-9999", 11256, {}, config_home=self.cfg, descendants=set())
+        self.assertFalse(nope["ok"])
+        self.assertEqual(nope["code"], "no-gateway-session")
+
+        # A family member pointing outside <config>/projects must be refused.
+        evil_sid = "evilsid-aaaa-4a00-8000-000000000001"
+        with open(os.path.join(self.tmp, "outside.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        fam_path = os.path.join(self.cfg, "leaf-families", self.root_sid + ".json")
+        with open(fam_path, "r", encoding="utf-8") as fh:
+            fam = json.load(fh)
+        fam["members"].append({"sessionId": evil_sid, "number": 14, "name": "evil",
+                               "transcriptPath": os.path.join(self.tmp, "outside.jsonl")})
+        with open(fam_path, "w", encoding="utf-8") as fh:
+            json.dump(fam, fh)
+        self._write_json(os.path.join(self.cfg, "leaf-families", "index", evil_sid + ".json"),
+                         {"rootSessionId": self.root_sid})
+        self._set_viewer(evil_sid, updated="2027-01-01T23:10:00Z")
+        r = self._resolve()
+        # falls back to the process session's own transcript, never the escaped path
+        self.assertTrue(r["ok"])
+        self.assertNotEqual(r["viewedSessionId"], evil_sid)
+        self.assertEqual(os.path.normcase(r["transcriptPath"]), os.path.normcase(os.path.realpath(self.root_path)))
+
+    def test_missing_transcript_reports_unresolved(self):
+        os.remove(self.root_path)
+        fam_path = os.path.join(self.cfg, "leaf-families", self.root_sid + ".json")
+        with open(fam_path, "r", encoding="utf-8") as fh:
+            fam = json.load(fh)
+        fam["members"][0]["transcriptPath"] = os.path.join(self.proj, "does-not-exist.jsonl")
+        with open(fam_path, "w", encoding="utf-8") as fh:
+            json.dump(fam, fh)
+        os.remove(self.leaf_path)
+        r = self._resolve()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["code"], "unresolved-transcript")
+
+
+if __name__ == "__main__":
+    unittest.main()

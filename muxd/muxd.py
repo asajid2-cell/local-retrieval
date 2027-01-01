@@ -20,6 +20,7 @@ import faulthandler
 from profile import PROFILE, ProfileError
 from winpty import PtyProcess
 import host_input_intent
+import live_chat
 
 HOME = os.path.expanduser("~")
 # PROFILE is the only source of muxd resource identity. In particular, non-production profiles
@@ -1494,7 +1495,7 @@ CUSTODY_GC_INTERVAL_SECONDS = max(
 )
 CLAIM_SWEEP_SECONDS = max(15, int(ENV.get("LAUNCH_CLAIM_SWEEP_SECONDS", "60")))
 PROTOCOL = 4
-CAPS = ["ls", "info", "create", "createAck", "bind", "input", "open", "attach", "kill", "killFence", "relayKillFence", "rename", "heal", "tail", "scrollback", "resize", "owner", "relaunch", "agentTruth", "resync", "inputDurable", "inputFence", "resumeOnly", "principalRegister", "binaryFrames", "watch", "watchAck"]
+CAPS = ["ls", "info", "create", "createAck", "bind", "input", "open", "attach", "kill", "killFence", "relayKillFence", "rename", "heal", "tail", "livechat", "scrollback", "resize", "owner", "relaunch", "agentTruth", "resync", "inputDurable", "inputFence", "resumeOnly", "principalRegister", "binaryFrames", "watch", "watchAck"]
 
 # Lever 4. The `o` and unsigned `i` frames are the two hot paths over the host link, and both used to
 # pay base64 twice: muxd base64'd the payload into a JSON dict, and the relay decoded it back out. On a
@@ -7260,6 +7261,33 @@ async def main():
                                         ),
                                     )
                                     await ws.send(json.dumps({"t": "tailr", "rid": m.get("rid", ""), "text": tail}))
+                                elif t == "livechat":
+                                    # Structured Gateway event stream for a REGISTERED local tab. The tab
+                                    # name is the only identity the relay may name; the transcript path is
+                                    # resolved here from the PC's own process tree and gateway state, never
+                                    # from the request. Read-only: no input path, no writes.
+                                    rid = m.get("rid", "")
+                                    session = sessions.get(name)
+                                    if session is None:
+                                        await ws.send(json.dumps({
+                                            "t": "livechatr", "rid": rid, "ok": False,
+                                            "code": "unknown-session", "detail": "session is not registered",
+                                        }))
+                                        return
+                                    pid = live_chat.tab_pid_from_name(name) or int(getattr(session, "child_pid", 0) or 0)
+                                    opts = {"after": m.get("after"), "before": m.get("before"),
+                                            "key": m.get("key", ""), "gen": m.get("gen", ""),
+                                            "sig": m.get("sig", "")}
+                                    try:
+                                        result = await asyncio.get_running_loop().run_in_executor(
+                                            None,
+                                            lambda: live_chat.handle_request(name, pid, opts),
+                                        )
+                                    except Exception as error:
+                                        result = {"ok": False, "code": "resolve-error",
+                                                  "detail": str(error)[:200]}
+                                    result = dict(result, t="livechatr", rid=rid)
+                                    await ws.send(json.dumps(result))
                                 elif t == "kill":
                                     session_id = m.get("sessionId")
                                     generation_id = m.get("generationId")

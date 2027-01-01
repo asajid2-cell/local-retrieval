@@ -1,0 +1,416 @@
+'use strict';
+// HAR-61: Live chat mode for a real Gateway tab renders the structured event stream
+// (/api/livechat/:name -> PC transcript JSONL), not a screen scrape:
+//   * role-separated bubbles from a real live transcript excerpt
+//   * one node per event id, never duplicated across hydration/polls
+//   * leaf switch resets with a visible boundary headed by the new active leaf
+//   * load-earlier history pages prepend in order
+//   * follow-at-bottom vs scroll anchor + jump-to-latest
+//   * Transcript mode on a local Gateway tab explains the structured stream instead of "no linked chat"
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { RelayHarness, HOST_CAPS, freePort, launchBrowser, waitFor } = require('./harness');
+
+const SESSION = 'tab-2bf8';
+const FIXTURE = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har61-livechat-events.json'), 'utf8'));
+const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
+
+let browser = null, browserError = null;
+test.before(async () => {
+  try { browser = await launchBrowser(); } catch (e) { browserError = e; }
+});
+test.after(async () => { if (browser) await browser.close(); });
+
+function basePayload(over = {}) {
+  return {
+    ok: true,
+    tab: SESSION,
+    streamKey: FIXTURE.streamKey,
+    speaker: FIXTURE.speaker,
+    rootSessionId: 'd02db832-ace0-42b6-948d-d98a6bd80e4d',
+    viewedSessionId: '674546f0-5a0e-453b-8612-cfbbaa3275c8',
+    processSessionId: 'd02db832-ace0-42b6-948d-d98a6bd80e4d',
+    leaf: { sessionId: '674546f0-5a0e-453b-8612-cfbbaa3275c8', number: 13, name: 'babyboy', label: 'Leaf 13: babyboy', isRoot: false },
+    fileSize: 200000,
+    startOffset: 1000,
+    endOffset: 2000,
+    fileId: 'gen-1',
+    startAnchor: 'sa-1',
+    endAnchor: 'ea-1',
+    hasOlder: false,
+    hasNewer: false,
+    reset: false,
+    resetReason: '',
+    events: [],
+    ...over,
+  };
+}
+
+async function withLivePage(t, opts, fn) {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return; }
+  const harness = new RelayHarness();
+  let context = null, host = null;
+  try {
+    await harness.start();
+    host = await harness.connectHost([
+      { name: SESSION, sessionId: '', alive: true, created: Date.now(), cols: 209, rows: 51,
+        owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
+    ], { caps: [...HOST_CAPS, 'livechat'] });
+    const requests = [];
+    host.ws.on('message', raw => {
+      let m;
+      try { m = JSON.parse(raw.toString()); } catch { return; }
+      if (!m || m.t !== 'livechat') return;
+      requests.push(m);
+      let out;
+      try { out = opts.handler(m, requests); } catch (e) { out = { ok: false, code: 'test-handler', detail: String(e && e.message || e) }; }
+      host.ws.send(JSON.stringify({ t: 'livechatr', s: m.s, rid: m.rid, ...out }));
+    });
+    context = await browser.newContext({ viewport: opts.viewport || { width: 1280, height: 800 }, locale: 'en-US' });
+    context.setDefaultTimeout(15000);
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', e => pageErrors.push(e.message));
+    const apiHits = [];
+    page.on('request', req => { try { if (req.url().includes('/api/')) apiHits.push(new URL(req.url()).pathname); } catch {} });
+    await page.goto(`http://127.0.0.1:${harness.port}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(name => window._sessions && window._sessions.some(s => s.name === name), SESSION);
+    await page.evaluate(name => connect(name), SESSION);
+    await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
+    await page.waitForTimeout(350);
+    if (opts.mobile) await page.evaluate(() => setMobileView('threads'));
+    else await page.evaluate(() => { const b = document.querySelector('#chatbtn'); if (b) b.click(); });
+    await waitFor(async () => await page.evaluate(() =>
+      document.querySelector('#app').classList.contains('chat-view') || (isMobile() && mobileView === 'threads')), 'chat surface open');
+    await fn({ page, host, requests, apiHits, pageErrors, harness });
+    assert.deepEqual(pageErrors, [], 'no page errors');
+  } finally {
+    if (context) await context.close();
+    if (host) host.close();
+    await harness.stop();
+  }
+}
+
+const waitRendered = page => page.waitForFunction(
+  () => !!document.querySelector('#threads .th-msg, #threads .th-compaction, #threads .th-empty'),
+  null, { timeout: 10000 },
+);
+
+test('real Gateway transcript renders role-separated, deduplicated live events with provenance', async t => {
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) {
+        // duplicate two real event objects in the same tail page: dedupe must keep one node each
+        const dupes = [FIXTURE.events[0], FIXTURE.events[1]];
+        return basePayload({ reset: true, resetReason: 'initial', events: [...FIXTURE.events, ...dupes] });
+      }
+      return basePayload({ reset: false, startOffset: 1000, endOffset: 2000, hasOlder: false, hasNewer: false, events: [] });
+    },
+  }, async ({ page, apiHits }) => {
+    await waitRendered(page);
+    const view = await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      const nodes = [...host.querySelectorAll('.th-msg[data-id]')];
+      const ids = nodes.map(n => n.dataset.id);
+      const byRole = role => [...host.querySelectorAll('.th-msg.' + role)];
+      return {
+        ids,
+        idCount: ids.length,
+        uniqueIds: new Set(ids).size,
+        roles: Object.fromEntries(['user', 'assistant', 'thought', 'toolcall', 'tool', 'peer', 'system'].map(r => [r, byRole(r).length])),
+        userTexts: byRole('user').map(n => n.textContent),
+        peerWho: byRole('peer').map(n => (n.querySelector('.th-who') || {}).textContent || ''),
+        peerSummary: [...host.querySelectorAll('.th-msg.peer .lc-peer-summary')].map(n => n.textContent),
+        assistantWho: (byRole('assistant')[0]?.querySelector('.th-who') || {}).textContent || '',
+        thoughtsCollapsed: [...host.querySelectorAll('details.th-thought')].every(d => !d.open),
+        thoughtsSummary: [...host.querySelectorAll('details.th-thought > summary')].map(n => n.textContent),
+        toolNames: [...host.querySelectorAll('.th-msg.toolcall .lc-toolname')].map(n => n.textContent),
+        toolResults: byRole('tool').length,
+        compactionBoundary: [...host.querySelectorAll('.th-compaction:not(.th-live-boundary) span')].map(n => n.textContent),
+        compactionSummaries: host.querySelectorAll('details.th-compaction-summary').length,
+        boundaryOpen: [...host.querySelectorAll('details.th-compaction-summary')].some(d => d.open),
+        tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+        modes: [...document.querySelectorAll('#threadnav .tchip.mode')].map(b => b.textContent),
+        leafChips: document.querySelectorAll('#threadnav .tchip.leaf').length,
+        refresh: !!document.querySelector('#threadnav .tchip.refresh'),
+        tuiOn: document.querySelector('#tuiControls').classList.contains('on'),
+        stateCount: (window.__muxLiveChatDebug.state[window.current || Object.keys(window.__muxLiveChatDebug.state)[0]].events || []).length,
+        userNodeTexts: byRole('user').map(n => (n.querySelector('.th-body') || n).textContent),
+      };
+    });
+    assert.equal(view.idCount, view.uniqueIds, 'one DOM node per event id after duplicate tail events');
+    assert.equal(view.idCount, 17, 'all non-compaction fixture events render once');
+    assert.equal(view.roles.user, 1, 'only the real operator message is a user bubble');
+    assert.equal(view.roles.peer, 2, 'cross-session + Gateway peer messages stay peer bubbles');
+    assert.match(view.userNodeTexts.join('\n'), /idle/i);
+    assert.ok(!view.userNodeTexts.join('\n').includes('another session'), 'peer message never impersonates the operator');
+    assert.ok(view.peerWho.every(w => w.startsWith('Peer · ')), `peer labels separate sender: ${JSON.stringify(view.peerWho)}`);
+    assert.ok(view.peerWho.some(w => w.includes('session 0206159d')), `cross-session message labelled as peer: ${JSON.stringify(view.peerWho)}`);
+    assert.ok(view.peerSummary.some(s => s.includes('Catch-up')), 'peer summary rendered');
+    assert.equal(view.assistantWho, 'Leaf 13: babyboy', 'assistant bubbles are headed by the active leaf');
+    assert.equal(view.roles.thought, 4);
+    assert.equal(view.thoughtsCollapsed, true, 'thinking is collapsed by default');
+    assert.ok(view.thoughtsSummary.every(s => s === 'Thinking'));
+    assert.equal(view.roles.toolcall, 4);
+    assert.ok(view.toolNames.includes('Bash') && view.toolNames.includes('Leaf'));
+    assert.equal(view.toolResults, 3);
+    assert.equal(view.compactionBoundary.length, 1);
+    assert.match(view.compactionBoundary[0], /Conversation compacted/);
+    assert.match(view.compactionBoundary[0], /470875 tokens before/);
+    assert.equal(view.compactionSummaries, 2);
+    assert.equal(view.boundaryOpen, false, 'compaction summaries start collapsed');
+    assert.equal(view.roles.system, 1);
+    assert.equal(view.tstat, 'Live events · Leaf 13: babyboy · 20');
+    assert.deepEqual(view.modes, ['Live', 'Transcript']);
+    assert.equal(view.leafChips, 0, 'structured mode does not draw the screen-scrape leaf carousel');
+    assert.equal(view.refresh, true);
+    assert.equal(view.tuiOn, false, 'no TUI picker derived from prose');
+    // The structured Live path must not fetch the legacy screen-derived thread-store.
+    assert.ok(!apiHits.some(p => p.startsWith('/api/threads/')), `legacy hydration fetched in livechat mode: ${apiHits.join(',')}`);
+    assert.ok(apiHits.includes(`/api/livechat/${SESSION}`));
+  });
+});
+
+test('live poll appends new events once, follows at bottom, and keeps scroll position with jump-to-latest', async t => {
+  const bulk = [];
+  for (let i = 0; i < 30; i++) {
+    const src = FIXTURE.events.find(e => e.role === 'assistant') || FIXTURE.events[0];
+    bulk.push({ ...src, id: `bulk-${i}#0`, text: `Event ${i}\n` + src.text + '\n' + 'detail '.repeat(30) });
+  }
+  let appended = 0;
+  const liveNew = [
+    { ...bulk[0], id: 'live-1#0', text: 'fresh live event one' },
+    { ...bulk[0], id: 'live-2#0', text: 'fresh live event two' },
+  ];
+  await withLivePage(t, {
+    viewport: { width: 1280, height: 500 },
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', startOffset: 500, endOffset: 5000, hasOlder: false, events: bulk });
+      if (m.after === 5000 && appended === 0) {
+        appended = 1;
+        return basePayload({ startOffset: 500, endOffset: 5100, hasHole: false, events: [liveNew[0], liveNew[0]] });
+      }
+      if (m.after === 5100 && appended === 1) {
+        appended = 2;
+        return basePayload({ startOffset: 500, endOffset: 5200, events: [liveNew[1]] });
+      }
+      return basePayload({ startOffset: 500, endOffset: appended === 2 ? 5200 : (appended === 1 ? 5100 : 5000), events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length >= 30);
+    const initial = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      return { sh: h.scrollHeight, ch: h.clientHeight, top: h.scrollTop, ids: document.querySelectorAll('#threads .th-msg[data-id]').length };
+    });
+    assert.ok(initial.sh > initial.ch + 80, `test layout must overflow for scroll assertions: ${JSON.stringify(initial)}`);
+    assert.ok(initial.sh - initial.top - initial.ch < 80, 'initial render starts at the live tail');
+
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="live-1#0"]'));
+    await page.waitForTimeout(150);
+    const after1 = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const ids = [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id);
+      return { ids, top: h.scrollTop, sh: h.scrollHeight, ch: h.clientHeight,
+        duplicate: ids.filter(x => x === 'live-1#0').length, jump: !!document.querySelector('.th-updated') };
+    });
+    assert.equal(after1.duplicate, 1, 'duplicate live event id appended once');
+    assert.ok(after1.sh - after1.top - after1.ch < 90, 'stayed at the bottom to follow live');
+    assert.equal(after1.jump, false, 'no jump button while following live');
+
+    // Scroll up and pause following: a new event must not yank the reader to the bottom.
+    await page.evaluate(() => { document.querySelector('#threads').scrollTop = 0; });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="live-2#0"]'));
+    await page.waitForTimeout(150);
+    const paused = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const b = document.querySelector('#threads .th-updated');
+      return { top: h.scrollTop, pill: b ? b.textContent : '', sh: h.scrollHeight, ch: h.clientHeight };
+    });
+    assert.ok(paused.top < 20, `scrolled-up reader was moved to top=${paused.top}`);
+    assert.match(paused.pill, /Jump to latest \(1 new\)/);
+    await page.evaluate(() => document.querySelector('#threads .th-updated').click());
+    await page.waitForTimeout(150);
+    const jumped = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      return { bottomGap: h.scrollHeight - h.scrollTop - h.clientHeight, pill: !!document.querySelector('.th-updated') };
+    });
+    assert.ok(jumped.bottomGap < 90, `jump-to-latest did not reach bottom: ${jumped.bottomGap}`);
+    assert.equal(jumped.pill, false, 'jump button dismissed');
+  });
+});
+
+test('leaf switch resets the stream with a visible boundary headed by the new active leaf', async t => {
+  let phase = 0;
+  const otherEvents = [
+    { id: 'other-user#0', role: 'user', kind: 'text', text: 'operator prompt on the new leaf', ts: '2027-01-01T23:00:00Z' },
+    { id: 'other-assistant#0', role: 'assistant', kind: 'text', text: 'reply from the new leaf', ts: '2027-01-01T23:00:02Z' },
+  ];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      phase += 1;
+      if (phase === 1) {
+        return basePayload({
+          reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf14', speaker: 'Leaf 14: brandnew',
+          viewedSessionId: 'leaf14', leaf: { sessionId: 'leaf14', number: 14, name: 'brandnew', label: 'Leaf 14: brandnew', isRoot: false },
+          startOffset: 10, endOffset: 200, hasOlder: false, events: otherEvents,
+        });
+      }
+      return basePayload({ streamKey: 'root|leaf14', speaker: 'Leaf 14: brandnew', startOffset: 10, endOffset: 200, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length > 10);
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="other-assistant#0"]'));
+    const view = await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      return {
+        ids: [...host.querySelectorAll('.th-msg[data-id]')].map(n => n.dataset.id),
+        boundary: (host.querySelector('.th-live-boundary span') || {}).textContent || '',
+        tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+        firstText: (host.querySelector('.th-msg .th-body') || {}).textContent || '',
+      };
+    });
+    assert.deepEqual(view.ids, ['other-user#0', 'other-assistant#0'], 'old leaf events are gone after reset');
+    assert.match(view.boundary, /Now viewing Leaf 14: brandnew/, 'reset boundary names the active leaf');
+    assert.match(view.tstat, /Live events · Leaf 14: brandnew · 2/);
+    assert.match(view.firstText, /operator prompt on the new leaf/);
+  });
+});
+
+test('load-earlier pages prepend in order without duplicates and preserve the reader anchor', async t => {
+  const make = (prefix, n, base) => Array.from({ length: n }, (_, i) => ({
+    id: `${prefix}-${i}#0`, role: i % 2 ? 'assistant' : 'user', kind: 'text',
+    text: `${prefix} message ${i} ` + 'x'.repeat(base),
+  }));
+  const late = make('late', 12, 40);
+  const middle = make('mid', 10, 40);
+  const early = make('old', 8, 40);
+  await withLivePage(t, {
+    viewport: { width: 1280, height: 620 },
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', startOffset: 4000, endOffset: 6000, hasOlder: true, events: late });
+      if (m.before === 4000) return basePayload({ startOffset: 2000, endOffset: 4000, hasOlder: true, hasNewer: true, events: middle });
+      if (m.before === 2000) return basePayload({ startOffset: 0, endOffset: 2000, hasOlder: false, hasNewer: true, events: early });
+      return basePayload({ startOffset: 0, endOffset: 6000, hasOlder: false, hasNewer: false, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 12);
+    const btn = await page.evaluate(() => (document.querySelector('#threads .tchip.older') || {}).textContent || '');
+    assert.match(btn, /Load earlier/);
+    // Scroll into the middle so the anchor rule is exercised.
+    await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      h.scrollTop = Math.floor((h.scrollHeight - h.clientHeight) * 0.4);
+    });
+    const beforeAnchor = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const top = h.getBoundingClientRect().top;
+      const nodes = [...h.querySelectorAll('.th-msg[data-id]')];
+      const firstVisible = nodes.find(n => n.getBoundingClientRect().bottom > top + 2);
+      return { id: firstVisible && firstVisible.dataset.id, top: firstVisible ? firstVisible.getBoundingClientRect().top - top : 0 };
+    });
+    await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 22);
+    const mid = await page.evaluate(() => [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id));
+    assert.deepEqual(mid.slice(0, 10), middle.map(e => e.id), 'earlier page prepended in order');
+    assert.deepEqual(mid.slice(10), late.map(e => e.id));
+    assert.equal(new Set(mid).size, 22, 'no duplicates after prepend');
+    const anchorAfter = await page.evaluate(anchorId => {
+      const h = document.querySelector('#threads');
+      const top = h.getBoundingClientRect().top;
+      const n = h.querySelector(`.th-msg[data-id="${anchorId}"]`);
+      return { top: n ? n.getBoundingClientRect().top - top : null, scrollTop: h.scrollTop };
+    }, beforeAnchor.id);
+    assert.ok(anchorAfter.top !== null, 'anchor node survived prepend');
+    assert.ok(Math.abs(anchorAfter.top - beforeAnchor.top) < 12,
+      `scroll anchor moved on prepend: ${JSON.stringify({ beforeAnchor, anchorAfter })}`);
+
+    await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 30);
+    const all = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      older: !!document.querySelector('#threads .tchip.older'),
+    }));
+    assert.deepEqual(all.ids, [...early.map(e => e.id), ...middle.map(e => e.id), ...late.map(e => e.id)]);
+    assert.equal(all.older, false, 'no Load earlier button at the start of the transcript');
+  });
+});
+
+test('Transcript mode on a local Gateway tab explains the structured stream and links to Live', async t => {
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      return basePayload({ events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => document.querySelector('#threadnav .tchip.mode[data-mode="transcript"]').click());
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-empty button'));
+    const msg = await page.evaluate(() => ({
+      text: (document.querySelector('#threads .th-empty') || {}).textContent || '',
+      btn: (document.querySelector('#threads .th-empty button') || {}).textContent || '',
+      mode: document.querySelector('#threadnav .tchip.mode[data-mode="transcript"]').getAttribute('aria-pressed'),
+    }));
+    assert.equal(msg.mode, 'true');
+    assert.match(msg.text, /structured Gateway event stream/i, 'Transcript no-link message is truthful for a Gateway tab');
+    assert.doesNotMatch(msg.text, /is not linked to a chat yet/);
+    assert.equal(msg.btn, 'Open Live event stream');
+    await page.evaluate(() => document.querySelector('#threads .th-empty button').click());
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length > 10);
+    const live = await page.evaluate(() => ({
+      user: document.querySelectorAll('#threads .th-msg.user').length,
+      peer: document.querySelectorAll('#threads .th-msg.peer').length,
+      mode: document.querySelector('#threadnav .tchip.mode[data-mode="live"]').getAttribute('aria-pressed'),
+    }));
+    assert.equal(live.mode, 'true');
+    assert.equal(live.user, 1);
+    assert.equal(live.peer, 2);
+  });
+});
+
+test('composer is fenced to the displayed leaf: a switch during send leaves the text unsent', async t => {
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      return basePayload({
+        reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf14',
+        speaker: 'Leaf 14: brandnew', viewedSessionId: 'leaf14',
+        leaf: { sessionId: 'leaf14', number: 14, name: 'brandnew', label: 'Leaf 14: brandnew', isRoot: false },
+        startOffset: 10, endOffset: 80, hasOlder: false,
+        events: [{ id: 'fence-other#0', role: 'user', kind: 'text', text: 'other leaf turn', ts: '2027-01-01T23:10:00Z' }],
+      });
+    },
+  }, async ({ page, host }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length > 10);
+    await page.evaluate(() => {
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'should not send to another leaf';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#threads .th-live-boundary span');
+      return !!b && /Leaf 14: brandnew/.test(b.textContent || '');
+    }, null, { timeout: 8000 });
+    await page.waitForTimeout(250);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      boundary: (document.querySelector('#threads .th-live-boundary span') || {}).textContent || '',
+    }));
+    assert.equal(out.text, 'should not send to another leaf', 'the composer keeps the unsent text');
+    assert.deepEqual(out.ids, ['fence-other#0'], 'reset rendered the new leaf stream');
+    assert.match(out.boundary, /Now viewing Leaf 14: brandnew/);
+    const inputs = host.messages.filter(m => m && (m.t === 'i' || m.t === 'r'));
+    assert.equal(inputs.length, 0, 'no terminal input reached the session across the leaf switch');
+  });
+});

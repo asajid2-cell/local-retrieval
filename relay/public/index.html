@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-31-har53-terminal-prompt-r6';</script>
+<script>window.__muxBuild='2027-01-01-har61-live-events';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -690,6 +690,43 @@
     padding:0 var(--sp3); border:1px solid var(--rose); border-radius:999px; background:var(--panel);
     color:var(--rose); font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 4px 14px rgba(0,0,0,.35);
   }
+  /* HAR-61 structured live events (Gateway transcript stream) - role-separated cards. */
+  #threads .th-msg.thought { padding:0; border:0; background:none; align-self:stretch; }
+  #threads details.th-thought {
+    margin:0 0 var(--sp2); padding:6px 10px; border:1px dashed var(--line); border-radius:var(--r-m);
+    background:rgba(255,255,255,.02); color:var(--muted); font-size:12px;
+  }
+  #threads details.th-thought > summary { cursor:pointer; color:var(--dim,#8b8b96); font-weight:600; user-select:none; }
+  #threads details.th-thought .th-body {
+    margin-top:6px; white-space:pre-wrap; word-break:break-word; max-height:260px; overflow:auto;
+    font-size:12px; line-height:1.45; color:var(--muted);
+  }
+  #threads .th-msg.toolcall .th-body.lc-toolcall,
+  #threads .th-msg.tool .th-body.lc-toolresult {
+    border:1px solid var(--line); border-radius:var(--r-m); background:var(--panel);
+    padding:7px 10px; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px;
+    white-space:pre-wrap; word-break:break-word; max-width:100%; overflow:auto;
+  }
+  #threads .th-msg.toolcall .lc-toolname { display:inline-block; font-weight:700; color:#9ecbff; margin-right:8px; }
+  #threads .th-msg.toolcall .lc-toolinput { color:var(--muted); white-space:pre-wrap; }
+  #threads .th-msg.tool .lc-toolname { display:inline-block; font-weight:700; color:#c5e1a5; margin-right:8px; }
+  #threads .th-msg.tool .th-body.lc-error { border-color:#5a2a2a; background:rgba(120,30,30,.16); }
+  #threads .lc-tooltext { margin:0; white-space:pre-wrap; word-break:break-word; font:inherit; color:var(--muted); }
+  #threads details.lc-tool-details > summary,
+  #threads details.lc-peer-details > summary { cursor:pointer; color:var(--muted); font-weight:600; }
+  #threads details.lc-tool-details[open] > summary { margin-bottom:6px; }
+  #threads .th-msg.peer .th-body { border-left:2px solid #b59cff; padding-left:9px; }
+  #threads .lc-peer-summary { font-weight:600; font-size:12.5px; margin:1px 0 4px; color:var(--txt); }
+  #threads .th-msg.peer .th-body { white-space:pre-wrap; word-break:break-word; }
+  #threads .th-msg.peer details.lc-peer-details .th-body { border-left:0; padding-left:0; }
+  #threads .th-msg.system .th-body { color:var(--muted); font-size:12px; font-style:italic; }
+  #threads .th-time { display:block; margin-top:3px; font-size:10.5px; color:#6f6f7b; text-align:right; }
+  #threads .th-date {
+    margin:10px 0 6px; display:flex; align-items:center; gap:10px;
+    font-size:11px; color:var(--muted); letter-spacing:.04em;
+  }
+  #threads .th-date::before, #threads .th-date::after { content:""; flex:1 1 auto; height:1px; background:var(--line); }
+  #threads .th-statusnote.live-notice { border-color:#3a3a2a; background:rgba(120,110,30,.10); }
   /* Composer: the phone's own input row, so typing into a thread never needs the grid or the keybar. */
   #composer {
     grid-area:composer; display:none; align-items:flex-end; gap:var(--sp2); padding:var(--sp2) var(--sp3);
@@ -1514,6 +1551,7 @@ SCROLL
      different URL, and segmenterMatches() refuses to draw leaf chips if the copy that arrived is not the
      build this page declares. -->
 <script>document.write('<scr'+'ipt src="threads.js?v='+encodeURIComponent(window.__muxBuild)+'"><\/scr'+'ipt>');</script>
+<script>document.write('<scr'+'ipt src="livechat.js?v='+encodeURIComponent(window.__muxBuild)+'"><\/scr'+'ipt>');</script>
 <script>
 const $ = s => document.querySelector(s);
 const base = location.pathname.replace(/\/[^/]*$/, '') || '';
@@ -2172,8 +2210,8 @@ function setChatMode(mode){
   const next=mode==='transcript'?'transcript':'live';
   if(next===chatMode){ if(chatSurfaceActive()) renderThreads(true); return; }
   chatMode=next; LS.set('mux_chat_mode', chatMode);
-  threadNavSig=''; threadsLastSig=''; transcriptRenderSig=''; transcriptNodesKey='';
-  const host=$('#threads'); if(host) host.innerHTML='';
+  threadNavSig=''; threadsLastSig=''; transcriptRenderSig=''; transcriptNodesKey=''; liveChatRenderSig='';
+  const host=$('#threads'); if(host){ host.innerHTML=''; delete host.dataset.livechat; }
   threadNodes={};
   updateComposerForMode();
   if(chatMode==='transcript') ensureTranscriptLoaded();
@@ -2183,7 +2221,8 @@ function onChatSessionChange(prev, next){
   if(prev===next) return;
   for(const k in threadBucketEpoch) threadBucketEpoch[k]=(threadBucketEpoch[k]||0)+1;
   threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
-  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig='';
+  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig=''; liveChatRenderSig='';
+  const chatHost=$('#threads'); if(chatHost){ delete chatHost.dataset.livechat; }
   if(!chatSurfaceActive()) return;
   if(chatMode==='transcript'){
     ensureTranscriptLoaded();
@@ -2213,7 +2252,8 @@ function renderThreadNav(name, chrome){
   const canLeaves=segmenterMatches();
   const bar=(chatMode==='live' && canLeaves) ? ((chrome && chrome.leafBar) || null) : null;
   const leaves=(bar && bar.leaves) || [];
-  const tstat=chatMode==='transcript' ? transcriptStatusText(name) : '';
+  const lcStatus=chatMode==='live' ? liveChatStatusText(name) : '';
+  const tstat=chatMode==='transcript' ? transcriptStatusText(name) : lcStatus;
   const sig=name+'|'+chatMode+'|'+tstat+'|'
     +leaves.map(l=>l.label+':'+(l.active?'*':'')+'@'+l.row+','+l.col).join(',')+'|'
     +(bar&&bar.arrows ? bar.arrows.prev.row+','+bar.arrows.prev.col+'>'+bar.arrows.next.col : '')+'|'+(canLeaves?'L':'x');
@@ -2227,7 +2267,7 @@ function renderThreadNav(name, chrome){
     b.type='button'; b.className='tchip mode'; b.dataset.mode=mode; b.textContent=label;
     b.setAttribute('aria-pressed', chatMode===mode?'true':'false');
     b.title = mode==='live'
-      ? 'Live: mirror the current terminal screen as chat bubbles'
+      ? 'Live: structured event stream for Gateway sessions, with screen mirror fallback'
       : 'Transcript: full archived session history, clean chat style';
     b.onclick=()=>setChatMode(mode);
     modeWrap.appendChild(b);
@@ -2241,6 +2281,19 @@ function renderThreadNav(name, chrome){
     rb.onclick=()=>refreshTranscript();
     host.appendChild(rb);
     return;
+  }
+  if(tstat){
+    const st=document.createElement('span'); st.className='tstat'; st.textContent=tstat;
+    st.title=chatMode==='live' ? (liveChatStatusTitle(name)||'') : '';
+    host.appendChild(st);
+    const lcEntry=liveChatState[name];
+    if(lcEntry && lcEntry.status==='ready'){
+      const rb=document.createElement('button');
+      rb.type='button'; rb.className='tchip refresh'; rb.textContent='Refresh';
+      rb.title='Fetch new live events now'; rb.setAttribute('aria-label','Refresh live events');
+      rb.onclick=()=>refreshLiveChat(name);
+      host.appendChild(rb);
+    }
   }
   const cap=(text)=>{ const s=document.createElement('span'); s.className='tcap'; s.textContent=text; host.appendChild(s); };
   if(leaves.length){
@@ -2498,10 +2551,386 @@ function addBottomWindowButton(host, cls, text, onClick){
   const b=document.createElement('button'); b.type='button'; b.className=cls; b.textContent=text;
   b.onclick=onClick; host.appendChild(b);
 }
+// ---- HAR-61 structured live event stream (Gateway tabs) -------------------------------------------
+// For a registered Gateway tab muxd resolves the session's own transcript JSONL on the PC and serves
+// ordered events by byte cursor. This is the primary Live surface: every event is rendered once by
+// stable id, with roles separated and the selected leaf's identity in the header. It never touches the
+// legacy screen-derived thread-store or hydration path. Other tabs get an honest 'no-gateway-session'
+// answer and fall back to the screen mirror below.
+const liveChatState = {};
+let liveChatRenderSig = '';
+function liveEntry(name){
+  let e=liveChatState[name];
+  if(!e){
+    e={ status:'idle', events:[], ids:new Set(), streamKey:'', startOffset:0, endOffset:0, hasOlder:false,
+        hasNewer:false, leaf:null, speaker:'', viewedSessionId:'', processSessionId:'', rootSessionId:'',
+        fileSize:0, fileId:'', startAnchor:'', endAnchor:'', detail:'', code:'', attemptedAt:0, inflight:false,
+        loadingOlder:false, olderError:'', unseen:0, boundaryLabel:'', lastError:'', gen:0, loadGen:0 };
+    liveChatState[name]=e;
+  }
+  return e;
+}
+function liveChatActive(name){
+  return chatSurfaceActive() && chatMode==='live' && current===name;
+}
+function liveChatNotify(name){
+  if(!chatSurfaceActive() || current!==name) return;
+  if(chatMode==='live'){ renderThreads(true); }
+  else if(chatMode==='transcript'){ transcriptRenderSig=''; renderThreads(true); }
+}
+async function liveChatFetch(name, params){
+  const p=new URLSearchParams();
+  if(params && params.key) p.set('key', String(params.key));
+  if(params && params.gen) p.set('gen', String(params.gen));
+  if(params && params.sig) p.set('sig', String(params.sig));
+  if(params && params.after!==undefined && params.after!==null) p.set('after', String(params.after));
+  if(params && params.before!==undefined && params.before!==null) p.set('before', String(params.before));
+  const qs=p.toString();
+  let r, data=null;
+  try{ r=await fetch(base + '/api/livechat/' + encodeURIComponent(name) + (qs?'?'+qs:'')); }
+  catch(err){ return {ok:false, code:'network', detail:String(err&&err.message||err)}; }
+  try{ data=await r.json(); }catch(err){ data=null; }
+  if(!r.ok || !data){ return {ok:false, code:(data&&data.code)||('http-'+r.status), detail:(data&&(data.detail||data.error))||('HTTP '+r.status)}; }
+  return data;
+}
+function setLiveEntryFromTail(e, d){
+  const prevKey=e.streamKey;
+  const events=[]; const ids=new Set();
+  for(const ev of (Array.isArray(d.events)?d.events:[])){
+    if(!ev || !ev.id || ids.has(ev.id)) continue;
+    ids.add(ev.id); events.push(ev);
+  }
+  e.status='ready'; e.events=events; e.ids=ids;
+  e.streamKey=String(d.streamKey||''); e.startOffset=Number(d.startOffset)||0; e.endOffset=Number(d.endOffset)||0;
+  e.fileId=String(d.fileId||''); e.startAnchor=String(d.startAnchor||''); e.endAnchor=String(d.endAnchor||'');
+  e.hasOlder=!!d.hasOlder; e.hasNewer=!!d.hasNewer;
+  e.leaf=d.leaf||null; e.speaker=String(d.speaker||''); e.viewedSessionId=String(d.viewedSessionId||'');
+  e.processSessionId=String(d.processSessionId||''); e.rootSessionId=String(d.rootSessionId||'');
+  e.fileSize=Number(d.fileSize)||0; e.detail=''; e.code=''; e.lastError=''; e.olderError=''; e.loadingOlder=false;
+  e.attemptedAt=Date.now(); e.gen=(e.gen||0)+1;
+  if(prevKey && e.streamKey && prevKey!==e.streamKey){
+    e.boundaryLabel='Now viewing '+(e.speaker || (e.leaf&&e.leaf.label) || e.viewedSessionId);
+  }
+  return events.length;
+}
+function appendLiveEvents(e, d){
+  let added=0;
+  for(const ev of (Array.isArray(d.events)?d.events:[])){
+    if(!ev || !ev.id || e.ids.has(ev.id)) continue;
+    e.ids.add(ev.id); e.events.push(ev); added++;
+  }
+  if(added) e.gen=(e.gen||0)+1;
+  return added;
+}
+function liveChatStatusText(name){
+  const e=liveChatState[name]; if(!e) return '';
+  if(e.status==='ready'){
+    const label=e.speaker || (e.leaf&&e.leaf.label) || 'agent';
+    return 'Live events · '+label+' · '+e.events.length+(e.loadingOlder?' · loading earlier':'')+(e.lastError?' · retrying':'');
+  }
+  if(e.status==='loading') return 'Connecting live events…';
+  if(e.status==='idle') return '';
+  if(e.status==='unsupported') return 'Screen mirror · muxd lacks livechat';
+  if(e.code==='no-gateway-session') return 'Screen mirror · not a Gateway tab';
+  return 'Screen mirror · '+String(e.code||'unavailable');
+}
+function liveChatStatusTitle(name){
+  const e=liveChatState[name]; if(!e) return '';
+  return [e.detail, e.lastError].filter(Boolean).join(' — ').slice(0,300);
+}
+function liveChatSkipHydration(name){
+  const e=liveChatState[name];
+  if(!e) return false;
+  if(e.status==='ready'||e.status==='loading') return true;
+  // A Gateway tab whose structured stream failed must not rehydrate the old screen-derived store on top
+  // of the mirror: that is exactly the duplicate/cross-speaker source HAR-61 removes. An old muxd
+  // without the capability (unsupported) or a non-Gateway tab keeps the previous screen-mirror path.
+  return !!(e.code && ['unresolved-transcript','read-error','resolve-error','unknown-session'].includes(e.code));
+}
+function liveChatSig(name, e){
+  const parts=[name,e.status,e.streamKey,e.speaker||'',e.events.length,e.startOffset,e.endOffset,
+    e.hasOlder?'o':'',e.hasNewer?'n':'',e.loadingOlder?'l':'',e.olderError||'',e.boundaryLabel||'',e.unseen||0];
+  const tail=e.events.map(ev=>String(ev.id||'')+':'+String(ev.role||'')+':'+String(ev.text||'').length+':'
+    +threadSigHash(String(ev.text||'')+String((ev.peer&&ev.peer.summary)||''))).join(',');
+  return parts.join('|')+'#'+threadSigHash(tail);
+}
+function ensureLiveChatLoaded(name){
+  const e=liveEntry(name);
+  if(e.status==='loading'||e.status==='ready') return e;
+  if(e.status==='unsupported') return e;
+  if(Date.now()-(e.attemptedAt||0)<5000) return e;
+  e.status='loading'; e.attemptedAt=Date.now(); e.lastError=''; e.code=''; e.detail='';
+  const gen=++e.gen; e.loadGen=gen;
+  liveChatFetch(name, {}).then(d=>{
+    if(e.loadGen!==gen) return;
+    if(d && d.ok){
+      setLiveEntryFromTail(e, d);
+      e.boundaryLabel=''; e.sig='';
+      liveChatNotify(name);
+    } else {
+      e.status=(d && d.code==='unsupported') ? 'unsupported' : 'unavailable';
+      e.code=(d&&d.code)||'error'; e.detail=(d&&d.detail)||''; e.attemptedAt=Date.now();
+      liveChatNotify(name);
+    }
+  }).catch(err=>{
+    if(e.loadGen!==gen) return;
+    e.status='unavailable'; e.code='network'; e.detail=String(err&&err.message||err); e.attemptedAt=Date.now();
+    liveChatNotify(name);
+  });
+  return e;
+}
+function pollLiveChat(name){
+  const e=liveChatState[name]; if(!e || e.status!=='ready' || e.inflight) return;
+  if(!liveChatActive(name)) return;
+  e.inflight=true; const gen=e.gen;
+  const p = liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}).then(d=>{
+    e.inflight=false;
+    if(gen!==e.gen) return;
+    if(!liveChatActive(name)) return;
+    if(!d || !d.ok){
+      if(d && ['unknown-session','no-gateway-session','unresolved-transcript','unsupported'].includes(d.code)){
+        e.status = d.code==='unsupported' ? 'unsupported' : 'unavailable';
+        e.code=d.code; e.detail=d.detail||''; e.attemptedAt=Date.now();
+        renderThreads(true);
+      } else {
+        e.lastError=(d&&(d.detail||d.code))||'poll failed';
+      }
+      return;
+    }
+    if(d.reset){
+      const prevKey=e.streamKey;
+      setLiveEntryFromTail(e, d);
+      if(prevKey && d.streamKey && prevKey!==d.streamKey) e.boundaryLabel='Now viewing '+(e.speaker||(e.leaf&&e.leaf.label)||e.viewedSessionId);
+      else if(d.resetReason==='file-changed' || d.resetReason==='rewritten') e.boundaryLabel='Archive changed — live stream restarted';
+      else if(d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
+      renderThreads(false);
+      if(d.hasNewer) setTimeout(()=>pollLiveChat(name), 50);
+      return;
+    }
+    const added=appendLiveEvents(e, d);
+    e.endOffset=Number(d.endOffset)||e.endOffset;
+    if(d.endAnchor!==undefined) e.endAnchor=String(d.endAnchor||'');
+    e.hasNewer=!!d.hasNewer;
+    if(d.speaker) e.speaker=d.speaker; if(d.leaf) e.leaf=d.leaf;
+    e.lastError='';
+    if(added>0 || d.hasNewer){
+      if(added>0){
+        const host=$('#threads');
+        const stick=host ? (host.scrollHeight-host.scrollTop-host.clientHeight<80) : true;
+        if(!stick) e.unseen=(e.unseen||0)+added;
+      }
+      renderThreads(false);
+    }
+    if(d.hasNewer) setTimeout(()=>pollLiveChat(name), 30);
+  }).catch(err=>{ e.inflight=false; e.lastError=String(err&&err.message||err); }).finally(()=>{ if(e.inflightPromise===p) e.inflightPromise=null; });
+  e.inflightPromise=p;
+}
+function loadEarlierLiveChat(name){
+  const e=liveChatState[name]; if(!e || e.status!=='ready' || e.loadingOlder) return;
+  if(!(e.hasOlder && e.startOffset>0)) return;
+  e.loadingOlder=true; e.olderError=''; const gen=e.gen;
+  liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.startAnchor, before:e.startOffset}).then(d=>{
+    e.loadingOlder=false;
+    if(gen!==e.gen) return;
+    if(!liveChatActive(name)) return;
+    if(!d || !d.ok){ e.olderError=(d&&(d.detail||d.code))||'load failed'; renderThreads(false); return; }
+    if(d.reset){
+      const prevKey=e.streamKey;
+      setLiveEntryFromTail(e,d);
+      if(prevKey && d.streamKey && prevKey!==d.streamKey) e.boundaryLabel='Now viewing '+(e.speaker||(e.leaf&&e.leaf.label)||e.viewedSessionId);
+      else if(d.resetReason==='file-changed' || d.resetReason==='rewritten') e.boundaryLabel='Archive changed — live stream restarted';
+      else if(d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
+      renderThreads(false); return;
+    }
+    let added=0; const additions=[];
+    for(const ev of (Array.isArray(d.events)?d.events:[])){
+      if(!ev || !ev.id || e.ids.has(ev.id)) continue;
+      e.ids.add(ev.id); additions.push(ev); added++;
+    }
+    if(additions.length) e.events=additions.concat(e.events);
+    e.startOffset=Number(d.startOffset)||0; e.hasOlder=!!d.hasOlder;
+    if(d.startAnchor!==undefined) e.startAnchor=String(d.startAnchor||'');
+    if(e.events.length && e.startOffset===0) e.hasOlder=false;
+    if(added) e.gen++;
+    renderThreads(false);
+  }).catch(err=>{ e.loadingOlder=false; e.olderError=String(err&&err.message||err); renderThreads(false); });
+}
+function refreshLiveChat(name){
+  const e=liveChatState[name];
+  if(e && e.status==='ready'){ pollLiveChat(name); return; }
+  if(e){ e.status='idle'; e.attemptedAt=0; e.code=''; e.detail=''; e.olderError=''; }
+  ensureLiveChatLoaded(name);
+  if(liveChatActive(name)) renderThreads(true);
+}
+// Fence the composer to the leaf the reader is actually looking at. Sending blind while the stream
+// is unresolved, or after a leaf switch has changed the displayed conversation, could put the text
+// into a different agent than the one on screen.
+async function fenceLiveChatBeforeSend(name){
+  if(chatMode!=='live') return true;
+  const e=liveChatState[name];
+  if(!e) return true;
+  if(e.status==='loading'){ flash('Loading the live event stream — try again in a moment'); return false; }
+  if(e.status!=='ready') return true;
+  const startKey=e.streamKey;
+  if(e.inflight && e.inflightPromise){ try{ await e.inflightPromise; }catch(err){} }
+  if(e.status!=='ready'){ flash('Live stream unavailable — not sent'); return false; }
+  if(e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
+  let d;
+  try{ d=await liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}); }
+  catch(err){ d=null; }
+  if(e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
+  if(!d || !d.ok){ flash('Could not confirm the active leaf — not sent'); return false; }
+  if(d.reset){
+    const prevKey=e.streamKey;
+    setLiveEntryFromTail(e, d);
+    if(prevKey && d.streamKey && prevKey!==d.streamKey) e.boundaryLabel='Now viewing '+(e.speaker||(e.leaf&&e.leaf.label)||e.viewedSessionId);
+    else if(d.resetReason==='file-changed' || d.resetReason==='rewritten') e.boundaryLabel='Archive changed — live stream restarted';
+    else if(d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
+    liveChatRenderSig='';
+    renderThreads(true);
+    flash(prevKey && d.streamKey && d.streamKey!==prevKey
+      ? 'Active leaf changed — review the new stream before sending'
+      : 'Live stream changed — review before sending');
+    return false;
+  }
+  const added=appendLiveEvents(e, d);
+  e.endOffset=Number(d.endOffset)||e.endOffset;
+  if(d.endAnchor!==undefined) e.endAnchor=String(d.endAnchor||'');
+  if(added) { liveChatRenderSig=''; renderThreads(false); }
+  return true;
+}
+function renderLiveChatLoading(host, name){
+  const e=liveEntry(name);
+  if(host.dataset.livechat!=='loading'){ liveChatRenderSig=''; threadsLastSig=''; }
+  host.dataset.livechat='loading';
+  const sig='lcload|'+name+'|'+e.status;
+  if(liveChatRenderSig===sig) return;
+  liveChatRenderSig=sig;
+  host.innerHTML='';
+  const d=document.createElement('div'); d.className='th-empty';
+  d.textContent='Loading live events from the Gateway transcript…';
+  host.appendChild(d);
+}
+function renderLiveChatThreads(force, name){
+  const host=$('#threads'); if(!host) return;
+  const e=liveEntry(name);
+  if(!window.MuxLiveChat || !window.MuxLiveChat.buildList || !window.MuxLiveChat.nodeFor){
+    e.status='unsupported'; e.code='renderer-missing'; e.detail='livechat.js renderer not loaded'; return;
+  }
+  if(host.dataset.livechat!=='1'){ liveChatRenderSig=''; threadsLastSig=''; }
+  host.dataset.livechat='1';
+  const sig=liveChatSig(name, e);
+  if(!force && sig===liveChatRenderSig) return;
+  liveChatRenderSig=sig;
+  const oldScroll=host.scrollTop;
+  const wasAtBottom=forceBottomRender || !host.querySelector('.th-msg, .th-compaction, .th-empty')
+    || (host.scrollHeight-host.scrollTop-host.clientHeight<80);
+  let anchor=null;
+  if(!wasAtBottom && host.firstElementChild){
+    const hostTop=host.getBoundingClientRect().top;
+    for(const n of host.children){
+      const r=n.getBoundingClientRect();
+      if(r.bottom>hostTop+2){
+        anchor={ id:(n.dataset&&n.dataset.id)||'', text:(n.textContent||'').slice(0,60), viewportOffset:r.top-hostTop };
+        break;
+      }
+    }
+  }
+  const open=new Map();
+  host.querySelectorAll('details[data-open-key]').forEach(d=>open.set(d.dataset.openKey, d.open));
+  host.innerHTML='';
+  if(e.boundaryLabel){
+    const sep=document.createElement('div'); sep.className='th-compaction th-live-boundary'; sep.setAttribute('role','separator');
+    const sp=document.createElement('span'); sp.textContent=e.boundaryLabel; sep.appendChild(sp); host.appendChild(sep);
+  }
+  if(e.hasOlder){
+    const note=document.createElement('div'); note.className='th-statusnote live-notice';
+    const btn=document.createElement('button'); btn.type='button'; btn.className='tchip older';
+    btn.textContent=e.loadingOlder?'Loading earlier…':(e.olderError?'Retry loading earlier':'Load earlier history');
+    btn.disabled=!!e.loadingOlder;
+    btn.onclick=()=>{ markActive(); loadEarlierLiveChat(name); };
+    note.appendChild(btn);
+    if(e.olderError){ const er=document.createElement('span'); er.className='tstat'; er.textContent=e.olderError; note.appendChild(er); }
+    host.appendChild(note);
+  }
+  if(!e.events.length){
+    const d=document.createElement('div'); d.className='th-empty';
+    d.textContent='No readable events in this transcript yet. New activity appears here automatically.';
+    host.appendChild(d);
+  }
+  host.appendChild(window.MuxLiveChat.buildList(document, e.events, {
+    agentLabel: e.speaker || (e.leaf&&e.leaf.label) || 'agent',
+  }));
+  host.querySelectorAll('details[data-open-key]').forEach(d=>{
+    if(open.has(d.dataset.openKey)) d.open=open.get(d.dataset.openKey);
+  });
+  if(wasAtBottom){
+    e.unseen=0;
+  } else if(e.unseen>0){
+    const b=document.createElement('button'); b.type='button'; b.className='th-updated';
+    b.textContent='Jump to latest ('+e.unseen+' new)';
+    b.onclick=()=>{ e.unseen=0; forceBottomRender=true; renderThreads(true); };
+    host.appendChild(b);
+  }
+  if(forceBottomRender || wasAtBottom){
+    host.scrollTop=host.scrollHeight;
+    forceBottomRender=false;
+  } else if(anchor){
+    const nodes=[...host.querySelectorAll('.th-msg[data-id]')];
+    let node=null;
+    if(anchor.id) node=nodes.find(n=>n.dataset.id===anchor.id) || null;
+    if(!node && anchor.text) node=nodes.find(n=>(n.textContent||'').slice(0,60)===anchor.text) || null;
+    if(node){
+      const contentOffset=node.getBoundingClientRect().top-host.getBoundingClientRect().top+host.scrollTop;
+      host.scrollTop=Math.max(0, contentOffset-anchor.viewportOffset);
+    } else {
+      host.scrollTop=oldScroll;
+    }
+  }
+}
+// Periodic poll keeps the live stream moving even while the terminal repaints silently.
+setInterval(()=>{
+  if(document.hidden) return;
+  if(!chatSurfaceActive() || chatMode!=='live' || !current) return;
+  const e=liveEntry(current);
+  if(e.status==='ready'){
+    pollLiveChat(current);
+    const host=$('#threads');
+    if(host && host.dataset.livechat==='1' && e.unseen>0 && !e.inflight){
+      // Update the header/new-event counter even when no event was appended this tick.
+      const st=$('#threadnav .tstat');
+      if(st) st.textContent=liveChatStatusText(current);
+    }
+  } else if(e.status!=='idle' && e.status!=='loading' && e.status!=='unsupported'){
+    const delay=e.code==='no-gateway-session'?10000:5000;
+    if(Date.now()-(e.attemptedAt||0)>delay) ensureLiveChatLoaded(current);
+  }
+}, 2000);
+window.__muxLiveChatDebug = { state: liveChatState, poll: pollLiveChat, refresh: refreshLiveChat, ensure: ensureLiveChatLoaded, earlier: loadEarlierLiveChat };
 function renderThreads(force){
   const host=$('#threads'); if(!host) return;
   if(!chatSurfaceActive()) return;
   if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; transcriptRenderSig=''; return; }
+  if(chatMode==='live'){
+    const lc=ensureLiveChatLoaded(current);
+    if(lc.status==='loading'){
+      renderThreadNav(current, null);
+      renderTuiControls({});
+      renderSlashTray({});
+      renderLiveChatLoading(host, current);
+      return;
+    }
+    if(lc.status==='ready'){
+      renderThreadNav(current, null);
+      renderTuiControls({});
+      renderSlashTray({});
+      renderLiveChatThreads(force, current);
+      return;
+    }
+    // Honest fallback: screen mirror only when there is no Gateway session or the stream is unavailable.
+    // Leaving livechat mode clears its render signature so the mirror below cannot be skipped.
+    if(host.dataset.livechat){ liveChatRenderSig=''; threadsLastSig=''; delete host.dataset.livechat; }
+  }
   if(chatMode==='live' && threadResetPending) return;
   if(chatMode==='live' && !threadsTermIdle()){
     if(force) threadsForcePending=true;
@@ -2553,7 +2982,7 @@ function renderThreads(force){
     threadNodes[accKey]=[];
     threadsLastSig='';
   }
-  hydrateThreadHistory(accKey, leafKey);
+  if(!liveChatSkipHydration(current)) hydrateThreadHistory(accKey, leafKey);
   renderThreadNav(current, screen.chrome);
   renderTuiControls(screen.chrome);
   renderSlashTray(screen.chrome);
@@ -2732,11 +3161,25 @@ function renderTranscriptThreads(force){
   if(!chatSurfaceActive() || chatMode!=='transcript') return;
   const sessionId=transcriptSessionIdFor(current);
   if(!sessionId){
-    const sig='nochat|'+current;
+    const lc=ensureLiveChatLoaded(current);
+    const liveReady=lc && lc.status==='ready';
+    const noGateway=lc && lc.code==='no-gateway-session';
+    const sig='nochat|'+current+'|'+((lc&&lc.status)||'')+'|'+((lc&&lc.code)||'')+'|'+((lc&&lc.streamKey)||'')+'|'+((lc&&lc.events&&lc.events.length)||0);
     if(force || sig!==transcriptRenderSig){
       transcriptRenderSig=sig; host.innerHTML=''; transcriptNodesKey='';
+      delete host.dataset.livechat;
       const d=document.createElement('div'); d.className='th-empty';
-      d.textContent='This tab is not linked to a chat yet, so there is no archived transcript to read. Open Claude or Codex in it first.';
+      if(liveReady){
+        d.textContent='This tab has no linked chat archive id, but Live shows its structured Gateway event stream from the transcript on your PC — including full history and compaction boundaries.';
+        const b=document.createElement('button'); b.type='button'; b.textContent='Open Live event stream';
+        b.onclick=()=>setChatMode('live'); d.appendChild(b);
+      } else if(lc && lc.status==='loading'){
+        d.textContent='Checking for a live Gateway event stream…';
+      } else if(noGateway){
+        d.textContent='This tab is not a Gateway session and is not linked to a chat yet, so there is no archived transcript to read. Open Claude or Codex in it first.';
+      } else {
+        d.textContent='This tab is not linked to a chat yet, so there is no archived transcript to read. Open Claude or Codex in it first.';
+      }
       host.appendChild(d);
     }
     return;
@@ -2912,6 +3355,9 @@ async function sendThreadMessage(){
   if(chatMode==='transcript'){ flash('Switch to Live to send into this session'); return; }
   const text=ta.value; if(!text.trim()) return;
   if(!current){ flash('No session open'); return; }
+  const sendTarget=current;
+  if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
+  if(current!==sendTarget) return;
   // The one case we can settle without touching the terminal: no socket and no queue means no path at all.
   // Anything else has to attempt the send, because only the buffer knows whether it can hold the bytes -
   // and a refused buffer is a DROP, not a queue. Clearing the box before that was known is how a message
