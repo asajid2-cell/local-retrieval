@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-31-har53-threads-composer-r5';</script>
+<script>window.__muxBuild='2026-12-31-har53-terminal-prompt-r6';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -3701,7 +3701,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-31-har53-threads-composer-r5';
+window.__muxBuild = window.__muxBuild || '2026-12-31-har53-terminal-prompt-r6';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -3766,8 +3766,10 @@ function resetTaDelta(clear){
 // "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fx" for the single character "x ".
 //
 // The rule: DELETES COME ONLY FROM A DELETE EVENT. For any insert-ish inputType the forwarder emits just the
-// inserted text and re-anchors the baseline; the only exception is a genuine replacement (autocorrect), where
-// the event's own replacementText says the earlier chars are being swapped rather than appended.
+// inserted text and re-anchors the baseline; the exception is a genuine replacement - an autocorrect
+// (insertReplacementText), a composition commit, or a rewrite of the tail that still shares a prefix with
+// the baseline (iOS dictation re-transcribes the whole phrase on every update) - where the earlier chars
+// are really being swapped rather than appended.
 const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // `trusted` marks an IME composition commit: at compositionend the field is the IME's own committed text,
 // and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
@@ -3782,10 +3784,20 @@ function taFlushDelta(h, ev, trusted){
   let add = v.slice(cp);
   // An INSERT never deletes. If the field does not simply extend the baseline, the baseline was lost (a
   // reset, a blur) - so re-anchor to what is really in the field and send only the new text. A true
-  // replacement - an autocorrect input event, or a composition commit that started from the baseline -
-  // is the case where the earlier characters really are being swapped out.
+  // replacement - an autocorrect input event, a composition commit that started from the baseline, or a
+  // rewrite that still shares a prefix with the baseline - is the case where the earlier characters
+  // really are being swapped out.
+  //
+  // THE SHARED PREFIX IS THE TEST FOR A REWRITE. iOS dictation re-transcribes the whole utterance on
+  // every update: the field goes "this is me voice typing into the prom" -> "this is me, voice typing into
+  // the prompt bar as you can see" and the input event carries the FULL new phrase in ev.data with an
+  // insertText inputType (operator 2026-12-31: "voice typing directly into the prompt bar just duplicates
+  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. When the field
+  // still shares a prefix with the baseline (cp > 0) it is a rewrite of the tail, so apply the diff
+  // (backspaces + new tail). Only a value that shares NOTHING with the baseline (cp === 0 - the field was
+  // reset) stays on the append-only re-anchor path (the "space after a word" burst).
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
-    const replacing = trusted === true || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
+    const replacing = trusted === true || cp > 0 || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
     if(!replacing){
       logMobileInputEvent('delta-reanchor', { v, prev, inputType, dropped: back });
       back = 0;
@@ -4992,6 +5004,7 @@ let pendingViewportKey='', pendingViewportCount=0, pendingViewportKeyAt=0, lastV
 let _lastViewportResizeAt=0;
 // Keyboard animation can emit viewport events every frame; repeat geometry would otherwise thrash the grid.
 let _lastViewportGeometry='';
+let _shellDeferTimer = 0, _shellDeferHeight = '';
 function terminalSurfaceVisible(){
   const host=$('#term');
   if(!host || !host.isConnected || host.offsetParent===null) return false;
@@ -5141,15 +5154,43 @@ function updateKeyboardInset(){
 }
 // The shell takes the visible height: vv.height when unzoomed, or innerHeight minus the keyboard inset when
 // pinch-zoomed (vv.height is divided by the pinched scale). Writes only on change, so repeat samples are free.
+// EXCEPT while the terminal's prompt owns focus: see the settle below.
 function syncShellHeight(inset, vv){
   const app=$('#app');
   if(!app || !vv || !(vv.height>0)) return;
   const zoomed = vv.scale > 1.01;
   const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
-  if(height!==_lastViewportGeometry){
-    _lastViewportGeometry=height;
-    app.style.height=height;
+  if(height===_lastViewportGeometry){
+    // Back to the applied height (a dismissal before the settle): drop any pending write.
+    if(_shellDeferTimer){ clearTimeout(_shellDeferTimer); _shellDeferTimer=0; _shellDeferHeight=''; }
+    return;
   }
+  if(isMobile() && termHasFocus()){ _shellDeferWrite(app, height); return; }
+  if(_shellDeferTimer){ clearTimeout(_shellDeferTimer); _shellDeferTimer=0; }
+  _shellDeferHeight='';
+  _lastViewportGeometry=height;
+  app.style.height=height;
+}
+// THE TERMINAL PROMPT'S KEYBOARD RISE MUST NOT RESIZE THE SHELL IN THE SAME TASK. Tapping the terminal
+// prompt focuses xterm's helper textarea and iOS raises the soft keyboard (a visualViewport 'resize').
+// Writing #app's height from inside that resize event makes iOS Safari blur the focused helper textarea a
+// frame later (measured on the iPhone 14 Pro, iOS 26.4.2, live r5: EV rsz kb=1 -> focusout -> kb=0, no JS
+// blur and no new focus target), and the keyboard closes as fast as it opened - the operator's "click on
+// the prompt bar, it doesn't pull up the keyboard". Measured ablations on the same device: the kb-open
+// class toggle alone does not blur, the xterm fit alone does not blur, the synchronous height write does,
+// and deferring the write past the keyboard settle (60 ms) keeps the keyboard up. So while the terminal's
+// helper textarea is the active field the write is debounced past the settle; the Type sheet's prompt bar
+// and the Threads composer keep the synchronous write that already holds their focus.
+const SHELL_HEIGHT_SETTLE_MS = 120;
+function _shellDeferWrite(app, height){
+  if(height===_shellDeferHeight) return;
+  _shellDeferHeight=height;
+  if(_shellDeferTimer) clearTimeout(_shellDeferTimer);
+  _shellDeferTimer=setTimeout(()=>{
+    _shellDeferTimer=0;
+    const h=_shellDeferHeight; _shellDeferHeight='';
+    if(h && h!==_lastViewportGeometry){ _lastViewportGeometry=h; app.style.height=h; }
+  }, SHELL_HEIGHT_SETTLE_MS);
 }
 
 // A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to

@@ -25,7 +25,7 @@
 // field says - no duplicated word, no second send.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { RelayHarness, freePort, launchBrowser } = require('./harness');
+const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
 
 const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
 const SESSION = 'phone';
@@ -143,5 +143,76 @@ test('one committed phrase is one send, even when the browser also emits the com
     const sent = inputSince(host, mark);
     assert.equal(sent, 'hello', `the phrase must reach the host exactly once; got ${JSON.stringify(sent)}`);
     assert.equal(field, 'hello', 'and the commit input must not clear the dictated line');
+  });
+});
+
+// HAR-53 r6: voice typing directly into the terminal prompt (owner, 2026-12-31: "voice typing directly
+// into the prompt bar just duplicates utterances": "this is me voice typing into the prom" + "this is me,
+// voice typing into the prompt bar as you can see"). iOS dictation re-transcribes the WHOLE phrase on
+// every update: a plain input event (insertText, no composition) whose value rewrites the field from the
+// start and whose data carries the full new phrase. The shared prefix says this is a rewrite of the tail,
+// not a lost baseline, so the diff (backspaces + new tail) has to be applied; the old append-only
+// re-anchor put the whole new phrase after the interim one.
+test('dictation revisions that rewrite the phrase replace the tail instead of appending it (HAR-53 r6)', async t => {
+  await withPhone(t, async ({ host, page }) => {
+    await page.evaluate(() => resetTaDelta(true));
+    const mark = host.messages.length;
+    const interim = 'this is me voice typing into the prom';
+    const revised = 'this is me, voice typing into the prompt bar as you can see';
+    const field = await dictate(page, [
+      { op: 'input', inputType: 'insertText', data: interim, isComposing: false, v: interim },
+      { op: 'input', inputType: 'insertText', data: revised, isComposing: false, v: revised },
+    ]);
+    const sent = inputSince(host, mark);
+    assert.equal(field, revised, 'the field holds the last revision');
+    assert.equal(applyBytes('', sent), revised,
+      `the host's line must equal the field after a dictation revision; got ${JSON.stringify(sent)}`);
+    assert.ok(!sent.includes(interim + revised), 'the revision must replace the interim phrase, never append it');
+  });
+});
+
+test('a dictation commit that rewrites the phrase from a stale baseline also replaces the tail (HAR-53 r6)', async t => {
+  await withPhone(t, async ({ host, page }) => {
+    await page.evaluate(() => resetTaDelta(true));
+    const mark = host.messages.length;
+    const interim = 'this is me voice';
+    const revised = 'this is me, voice typing into the prompt bar';
+    const field = await dictate(page, [
+      { op: 'input', inputType: 'insertText', data: interim, isComposing: false, v: interim },
+      // the field grew behind the baseline's back, so a composition starting now does NOT begin from the
+      // recorded baseline and its commit is not "trusted" - the shared prefix still makes it a rewrite.
+      { op: 'value', v: interim + ' typing' },
+      { type: 'compositionstart', data: '' },
+      { op: 'input', inputType: 'insertCompositionText', data: revised, isComposing: true, v: revised },
+      { type: 'compositionend', data: revised },
+    ]);
+    const sent = inputSince(host, mark);
+    assert.equal(field, revised, 'the field holds the committed revision');
+    assert.equal(applyBytes('', sent), revised,
+      `a commit that rewrites an existing phrase must replace it; got ${JSON.stringify(sent)}`);
+  });
+});
+
+test('a reset with no shared prefix still re-anchors instead of deleting (HAR-24 rule unchanged)', async t => {
+  await withPhone(t, async ({ host, page }) => {
+    await page.evaluate(() => resetTaDelta(true));
+    const mark = host.messages.length;
+    // The field held "hello world"; it is reset behind our back and the next insert shares nothing with
+    // the stale baseline - that stays an append-only re-anchor (no burst of DELs).
+    const baseline = host.messages.length;
+    await dictate(page, [
+      { op: 'input', inputType: 'insertText', data: 'hello world', isComposing: false, v: 'hello world' },
+    ]);
+    await waitFor(() => host.messages.slice(baseline).some(m => m && m.t === 'i'), 'the first phrase reaches the host');
+    const before = host.messages.length;
+    const sent = await dictate(page, [
+      { op: 'value', v: '' },
+      { op: 'input', inputType: 'insertText', data: ' ', isComposing: false, v: ' ' },
+    ]);
+    const out = inputSince(host, before);
+    assert.equal(sent, ' ', 'the field holds only the new insert');
+    assert.ok(!out.includes('\x7f'), `a reset insert must not emit backspaces; got ${JSON.stringify(out)}`);
+    assert.equal(applyBytes('hello world', out), 'hello world ', 'the stale line is extended, never eaten');
+    assert.ok(inputSince(host, mark).length > 0);
   });
 });
