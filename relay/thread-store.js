@@ -282,6 +282,33 @@ function createThreadStore(stateDir) {
     try { fs.rmSync(fileFor(name), { force: true }); } catch {}
   }
 
+  // Explicit archive-then-clear of one session's thread store (owner-only reset endpoint). The raw
+  // active file is copied to a verified, collision-safe `.pre-reset.json` archive FIRST; if that
+  // archive cannot be written and read back byte-identical, this throws and the active store is left
+  // untouched (fail closed). Only once the archive is proven is the active file removed and the
+  // in-memory leaf map dropped so the next observation starts a clean history. Legacy archives are
+  // never touched.
+  function resetWithArchive(name) {
+    const file = fileFor(name);
+    const entry = sessions.get(name);
+    let rawText = null;
+    try {
+      if (fs.existsSync(file)) rawText = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      throw new Error('cannot read active store: ' + (error && error.message ? error.message : error));
+    }
+    if (rawText === null) {
+      if (entry && entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+      sessions.delete(name);
+      return { removed: false, archived: null };
+    }
+    const backup = archiveRaw(name, 'pre-reset', rawText);   // verified read-back; throws on failure
+    if (entry && entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+    fs.rmSync(file, { force: true });
+    sessions.delete(name);
+    return { removed: true, archived: path.basename(backup) };
+  }
+
   function stats() {
     let bytes = 0;
     try {
@@ -292,7 +319,7 @@ function createThreadStore(stateDir) {
     return { sessions: sessions.size, bytes };
   }
 
-  return { observe, list, legacy, reset, persist, stats };
+  return { observe, list, legacy, reset, resetWithArchive, persist, stats };
 }
 
 module.exports = { createThreadStore, MuxThreads };

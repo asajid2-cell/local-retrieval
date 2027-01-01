@@ -323,3 +323,62 @@ test('HAR-60 relay store: repairing a v2 store joins fragments non-destructively
   assert.equal(reloaded.list('tab-prehar60').leaves.flatMap(l => l.messages).length, 12, 'a reload keeps the repaired store stable');
   assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the backup is untouched by later loads');
 });
+
+test('HAR-60 resetWithArchive archives the raw store read-back-verified before clearing it', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-reset-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const raw = JSON.stringify({ v: 1, schemaVersion: 2, build: 'old-build', leaves: { '': { nextId: 9, msgs: [
+    { id: 1, role: 'user', lead: '❯', text: '❯ Continue', kind: 'text' },
+    { id: 2, role: 'assistant', lead: '●', text: '● repeated polluted frame', kind: 'text' },
+    { id: 3, role: 'user', lead: '❯', text: '❯ Continue', kind: 'text' },
+    { id: 4, role: 'assistant', lead: '●', text: '● repeated polluted frame', kind: 'text' },
+  ] } } });
+  const file = path.join(threadsDir, 'tab-reset.json');
+  fs.writeFileSync(file, raw);
+  const store = createThreadStore(dir);
+  assert.equal(store.list('tab-reset').leaves[0].messages.length, 4, 'the polluted store loads as-is');
+  const out = store.resetWithArchive('tab-reset');
+  assert.equal(out.removed, true);
+  assert.ok(out.archived && /\.pre-reset(?:-[0-9a-f]+)?\.json$/.test(out.archived), 'returns the archive file name');
+  const backup = path.join(threadsDir, out.archived);
+  assert.ok(fs.existsSync(backup), 'the pre-reset archive exists');
+  assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the archive is byte-identical to the raw active file');
+  assert.ok(!fs.existsSync(file), 'the active store is cleared only after the archive is verified');
+  assert.deepEqual(store.list('tab-reset').leaves, [], 'the in-memory store is empty after reset');
+  const again = store.resetWithArchive('tab-reset');
+  assert.deepEqual(again, { removed: false, archived: null }, 'a repeat reset is an idempotent no-op');
+  // A later observation starts a fresh clean history, and the old archive is untouched by it.
+  store.reset('tab-reset');
+  assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the archive survives later store activity');
+});
+
+test('HAR-60 POST /api/threads/:name/reset archives and resets via the owner-gated relay route', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-reset-http-'));
+  t.after(() => { try { fs.rmSync(stateDir, { recursive: true, force: true }); } catch {} });
+  const { h, host } = await boot(t, stateDir);
+  host.sendOutput(SESSION, screen('Kept before reset.'));
+  await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages).some(m => /Kept before reset/.test(m.text)) ? true : null, 'turn stored');
+  await new Promise(r => setTimeout(r, 2200));   // let the debounced write land
+  const before = await h.json('GET', `/api/threads/${SESSION}`);
+  assert.ok(before.leaves.flatMap(l => l.messages).length >= 2, 'store has messages before reset');
+  const reset = await h.json('POST', `/api/threads/${SESSION}/reset`);
+  assert.equal(reset.ok, true);
+  assert.equal(reset.name, SESSION);
+  assert.equal(reset.removed, true);
+  assert.ok(reset.archived && /\.pre-reset/.test(reset.archived), 'the response names the verified archive');
+  const archived = path.join(stateDir, 'threads', reset.archived);
+  assert.ok(fs.existsSync(archived), 'the archive file is on disk');
+  assert.ok(JSON.parse(fs.readFileSync(archived, 'utf8')).leaves, 'the archive is the raw store JSON');
+  const after = await h.json('GET', `/api/threads/${SESSION}`);
+  assert.deepEqual(after.leaves, [], 'the active store is empty after reset');
+  const again = await h.json('POST', `/api/threads/${SESSION}/reset`);
+  assert.equal(again.removed, false, 'a second reset is an idempotent no-op');
+  assert.equal(again.archived, null);
+  // Fresh observations rebuild a clean history.
+  host.sendOutput(SESSION, screen('Fresh after reset.'));
+  const rebuilt = await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages).some(m => /Fresh after reset/.test(m.text)) ? d : null, 'fresh history rebuilt');
+  assert.ok(rebuilt.leaves.flatMap(l => l.messages).some(m => /Fresh after reset/.test(m.text)), 'threads rebuild cleanly after reset');
+});

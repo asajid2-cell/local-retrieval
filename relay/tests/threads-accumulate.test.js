@@ -652,6 +652,91 @@ test('HAR-60: stopping at the first torn slot keeps out gap-free so the next cle
     'the next clean baseline frame aligns on c1 and appends c2, c3 once');
 });
 
+test('HAR-60: header-only thought captured at the tail does not poison alignment (AGY P1a)', () => {
+  const s = harness();
+  const A = msg('assistant', '● First reply recorded before the thinking header');
+  // (a) tiny-token header-only thought at the tail, then the dot-tick frame (tick dropped)
+  let out = s.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  assert.equal(out.length, 2, 'header-only thought is recorded from the live frame');
+  out = s.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens\n\n.')]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text],
+    'the dot-tick frame drops the transient header and leaves ONE clean reply (no whole-screen re-append)');
+  out = s.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens\n\n.')]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text], 'repeat of the tick frame still yields one clean reply');
+  // (b) "∴ Thinking…" header-only at the tail, then its body paints
+  const s2 = harness();
+  out = s2.accumulate([A, msg('thought', '∴ Thinking…')]);
+  assert.equal(out.length, 2);
+  out = s2.accumulate([A, msg('thought', '∴ Thinking…\n\nReport body here')]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, '∴ Thinking…\n\nReport body here'],
+    'the body replaces the transient header and the reply appears once');
+  // (c) header-only at the tail, then a clean next screen that no longer carries it
+  const s3 = harness();
+  const B = msg('assistant', '● Second reply after the header disappeared');
+  out = s3.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  out = s3.accumulate([A, B]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text],
+    'the clean next screen aligns at A and appends only B (no duplicate whole-screen append)');
+  // (d) unchanged repaint of the same header-only tail stays stable (no duplicate)
+  const s4 = harness();
+  out = s4.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  out = s4.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  assert.equal(out.length, 2, 'an unchanged header-only repaint adds nothing');
+});
+
+test('HAR-60: bullet-led thought headers strip like ∴/💭 forms (AGY P1b)', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const k = (role, text) => T.canonicalKey({ role, text });
+  assert.equal(k('thought', '● Thinking…'), k('thought', '∴ Thinking…'),
+    '● Thinking… keys like ∴ Thinking…');
+  assert.equal(k('thought', '● Thinking · ~5 tokens'), k('thought', '∴ Thinking…'),
+    '● Thinking · ~N tokens keeps one header key');
+  assert.equal(k('thought', '● Thought for 3s'), k('thought', '∴ Thought for 5s'),
+    '● Thought for 3s keys like the ∴ form');
+  assert.equal(k('thought', '⏺ Reasoning: the same body'), k('thought', '∴ Reasoning: the same body'),
+    '⏺ Reasoning: strips its header like the ∴ form');
+  assert.equal(k('thought', '○ Thought for 1m 23s'), k('thought', '∴ Thought for 5s'));
+  assert.equal(k('thought', '● Thinking · ~2 tokens\n\nThe real body'), k('thought', '∴ Thinking · ~2 tokens\n\nThe real body'),
+    'bullet-led thought body keys identically across ticks');
+  // Inline body after a bullet-led header keeps its content (not mistaken for a header-only tick).
+  assert.equal(T.canonicalKey({ role: 'thought', text: '● Thinking · ~2 tokens 1. Check the value' }),
+    T.canonicalKey({ role: 'thought', text: '● Thinking · ~2 tokens\n\n1. Check the value' }));
+  // Segmenter classifies the bullet-led header as a thought and merge updates it in place across ticks.
+  const first = T.segment([row('● Thinking · ~1 tokens', false, 0), row('⏺ Reasoning:', false, 1)]);
+  assert.equal(first.filter(m => m.role === 'thought').length, 2, 'bullet-led thought headers classify as thoughts');
+  let out = s.accumulate([msg('thought', '● Thinking · ~1 tokens')]);
+  out = s.accumulate([msg('thought', '● Thinking · ~1 tokens\n\nReal reasoning body')]);
+  assert.equal(out.length, 1, 'a bullet-led thought grows in place from header-only to body');
+  assert.match(out[0].text, /Real reasoning body/);
+});
+
+test('HAR-60: joinAssistantFragments never joins a torn continuation (AGY P2)', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const msgs = T.segment([
+    row('● Clean fragment reply', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('  .', false, 2),
+    row("●iLeafe21'sour screen. Shorteted. It reaches the", false, 3),
+  ]);
+  assert.equal(msgs.filter(m => m.role === 'assistant').length, 2,
+    'the torn continuation is not joined into the clean fragment');
+  assert.ok(msgs.some(m => /iLeafe21/.test(m.text) && m.role === 'assistant'), 'the torn row stays a separate (torn) assistant message');
+  // Accumulation must not commit the torn continuation into the record.
+  const out = s.accumulate(msgs);
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'torn continuation never enters the record');
+  assert.ok(out.some(m => /Clean fragment reply/.test(m.text)), 'the clean fragment is recorded');
+  // A clean continuation after a tick still joins normally.
+  const joined = T.segment([
+    row('● Clean fragment reply', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('  .', false, 2),
+    row('● clean continuation is joined', false, 3),
+  ]);
+  assert.equal(joined.filter(m => m.role === 'assistant').length, 1, 'clean continuation still joins');
+});
+
 test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
   const s = harness();
   s.accumulate([msg('assistant', '● Approval')]);

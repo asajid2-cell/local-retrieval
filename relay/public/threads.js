@@ -53,7 +53,7 @@
     return SPINNER.test(t) || SPINNER_DOT_RE.test(t);
   }
   // Explicit thought-trace headers emitted by agent TUIs.
-  var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:))/i;
+  var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:|\s*[\u00b7.:]\s*~?\s*\d|\s*~?\s*\d+\s*(?:tokens?|tok\/s|s|m|h|total)\b)|Thought\s+for\s+\d|Reasoning:))/i;
   // Tool invocation headers (e.g. "⏺ Bash(ping -n 3 host)", "● Update(main.cpp)").
   var TOOLCALL_RE = /^\s*[\u23fa\u25cf\u25cb]\s+(?:(?:Bash|Read|Edit|Update|Write|MultiEdit|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|NotebookEdit|TodoWrite|ListDir|ViewFile|RunCommand|Search)\b|[A-Z][A-Za-z0-9_.-]{1,32}\()/;
   // The tool leaders (and thought marker ∴) are allowed to sit slightly indented; every other leader must be at column 0.
@@ -864,13 +864,21 @@
   // a unit so an inline numeric body ("∴ Thinking · ~2 tokens  1. Check") keeps its "1.".
   function stripThoughtHeaderLine(ln) {
     var s = String(ln || '');
-    var glyph = /^\s*(?:[●⏺○]\s+)?(?:\u2234|\ud83d\udcad)\s*/.exec(s);
-    if (glyph) {
-      s = s.slice(glyph[0].length);
-    } else if (!/^\s*(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:)/i.test(s)) {
-      return ln;   // an ordinary body line (a glyph-less thought body)
+    // Optional bullet leader ([●⏺○] + space) is accepted BEFORE either a ∴/💭 marker or a bare header
+    // ("● Thinking…", "● Thought for 3s", "⏺ Reasoning:", "● ∴ Thinking…"), so bullet-led thoughts keep
+    // the same body/canonical key as their glyph-less and ∴ forms across ticks/transitions.
+    var lead = /^\s*(?:[●⏺○]\s+)?/.exec(s);
+    var rest = s.slice(lead ? lead[0].length : 0);
+    var glyphThought = /^(?:\u2234|\ud83d\udcad)\s*/.exec(rest);
+    var headerLike = /^(?:Thinking(?:\u2026|\.\.\.|:|\s*[·.:]\s*~?\s*\d|\s*~?\s*\d+\s*(?:tokens?|tok\/s|s|m|h|total)\b)|Thought\s+for\s+\d|Reasoning:)/i.test(rest);
+    if (glyphThought) {
+      s = rest.slice(glyphThought[0].length);
+    } else if (headerLike) {
+      s = rest;   // bullet-led or glyph-less header
+    } else {
+      return ln;   // an ordinary body line (or a bullet-led non-header line)
     }
-    s = s.replace(/^\s+/, '');   // glyph-less headers may be indented (detection allows leading whitespace)
+    s = s.replace(/^\s+/, '');   // headers may be indented (detection allows leading whitespace)
     var t = /^Thinking(?:\u2026|\.\.\.|:)?/i.exec(s);
     if (t) {
       s = s.slice(t[0].length);
@@ -1075,6 +1083,8 @@
     while (i < msgs.length) {
       var m = msgs[i];
       if (!m || (m.role || 'text') !== 'assistant') { out.push(m); i++; continue; }
+      // A torn message is never a join candidate: its glyph is fused to the next render's text.
+      if (isTornMessage(m)) { out.push(m); i++; continue; }
       var work = m, j = i + 1;
       for (;;) {
         var k = j, ticks = 0;
@@ -1082,6 +1092,7 @@
         if (!ticks || k >= msgs.length) break;
         var cont = msgs[k];
         if (!cont || (cont.role || 'text') !== 'assistant') break;
+        if (isTornMessage(cont)) break;   // never strip/join a garbled continuation
         var rest = String(cont.text || '').replace(/^[ \t]*[●⏺○]\s*/, '').replace(/^[ \t]+/, '');
         if (!rest.trim()) break;
         var joined = String(work.text || '').replace(/[ \t]+$/, '') + ' ' + rest;
@@ -1192,10 +1203,9 @@
       var lm = sanitizeMessage(raw[li]);
       if (lm) live.push(lm);
     }
-    // Torn-frame messages are NEVER written to the record on observation: they are held PENDING on the
-    // returned array (non-serialized, ignored by JSON). A torn/transient repaint disappears on the next
-    // observation and is discarded; only slots a later clean frame independently corroborates are
-    // promoted. Recorded history is never truncated or rewritten by a later frame.
+    // Torn-frame messages are never recorded from a single observation: they are staged on a
+    // non-serialized _pending list for reference only and never pre-appended to the record. A clean
+    // live frame is always merged against the ORIGINAL recorded history (see below).
     var pending = [];
     if (Array.isArray(srcRec._pending)) {
       for (var pi = 0; pi < srcRec._pending.length; pi++) {
@@ -1211,11 +1221,23 @@
       });
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
     }
-    // Pending slots are NEVER pre-appended to the record before the clean frame is processed against the
-    // ORIGINAL recorded history: a corroborating clean frame already carries those messages in their
-    // true position (pre-appending could destroy an overlap and duplicate the window). Whatever the
-    // clean frame genuinely shows is recorded by the normal merge below; a torn/transient pending frame
-    // that never returns is simply dropped.
+    // P1a: a header-only thought at the recorded TAIL ("∴ Thinking · ~1 tokens", "∴ Thinking…") is a
+    // transient streaming header captured before its body/dot paints. Normalize it on merge: drop
+    // trailing header-only thoughts from the recorded base unless this live frame still ends with the
+    // same header-only thought (an unchanged repaint). Otherwise the next frame (whose tick was dropped
+    // or turned into a joined reply) would fail suffix-prefix overlap at k=0 and append the WHOLE screen
+    // again. Nothing else in the record is touched; a live header-only tail is still recorded from live.
+    while (base.length) {
+      var btail = base[base.length - 1];
+      if ((btail.role || 'text') !== 'thought' || thoughtBody(btail.text)) break;
+      var ltail = live[live.length - 1];
+      if (ltail && (ltail.role || 'text') === 'thought' && !thoughtBody(ltail.text)
+          && canonicalKey(ltail) === canonicalKey(btail)) break;
+      base.pop();
+      changed = true;
+    }
+    // _pending is never pre-appended: a corroborating clean frame already carries those messages in
+    // their true position (pre-appending could destroy an overlap and duplicate the window).
     pending = [];
     var R = base.length, M = live.length;
     var found = { k: 0, liveStart: 0 };

@@ -1334,11 +1334,27 @@ app.get('/api/sessions', (req, res) => res.json(listSessions()));
 
 // THE DURABLE CONVERSATION. The Threads view renders what the session showed; this keeps that render on
 // the relay, fed by the server's own screen model, so a reader who reloaded or was never attached still
-// has the turns. Read-only: there is no write path here that could invent a message.
+// has the turns. Read-only apart from the owner-only explicit archive+reset below: no path here invents
+// a message.
 app.get('/api/threads/:name', (req, res) => {
   const name = strictMuxName(req.params.name);
   if (!name) return res.status(400).json({ error: 'invalid session name' });
   res.json(threadStore.list(name));
+});
+
+// Explicit owner-only reset of one session's thread store (harmonizerlabs owner cookie / native
+// credential via the global auth gate above). The raw active store is first copied to a verified
+// `.pre-reset.json` archive; only if that read-back matches byte-for-byte is the active file cleared.
+// On any archive failure the active store is left untouched and the error is returned.
+app.post('/api/threads/:name/reset', (req, res) => {
+  const name = strictMuxName(req.params.name);
+  if (!name) return res.status(400).json({ error: 'invalid session name' });
+  try {
+    const out = threadStore.resetWithArchive(name);
+    res.json({ ok: true, name, removed: out.removed, archived: out.archived });
+  } catch (error) {
+    res.status(500).json({ error: 'reset failed: ' + (error && error.message ? error.message : String(error)) });
+  }
 });
 
 // Read-only access path for a v1 record archived during the HAR-56 clean migration.
