@@ -737,6 +737,65 @@ test('HAR-60: joinAssistantFragments never joins a torn continuation (AGY P2)', 
   assert.equal(joined.filter(m => m.role === 'assistant').length, 1, 'clean continuation still joins');
 });
 
+test('HAR-60: trailing collapsed thoughts are preserved on unrelated/older frames (R6 Dot P1)', () => {
+  const s = harness();
+  const A = msg('user', '❯ A question');
+  const B = msg('assistant', '● B reply');
+  // Recorded, then an OLDER scroll-back frame arrives: the substantive collapsed thought must survive.
+  for (const hdr of ['∴ Thinking · ~273 tokens', '∴ Thinking…', '● Thought for 3s']) {
+    const s2 = harness();
+    let out = s2.accumulate([A, B, msg('thought', hdr)]);
+    assert.equal(out.length, 3, `recorded with ${hdr}`);
+    assert.ok(out.some(m => m.role === 'thought'), 'the collapsed thought is recorded');
+    out = s2.accumulate([A]);   // scroll-back to an older window
+    assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, hdr],
+      `an older scroll-back frame never deletes the trailing collapsed thought (${hdr})`);
+  }
+  // An unrelated frame also leaves the collapsed thought alone.
+  const s3 = harness();
+  s3.accumulate([A, B, msg('thought', '∴ Thinking · ~273 tokens')]);
+  const unrelated = s3.accumulate([msg('user', '❯ Unrelated newer question'), msg('assistant', '● Unrelated reply')]);
+  assert.ok(unrelated.some(m => /Thinking · ~273 tokens/.test(m.text)), 'an unrelated frame keeps the collapsed thought');
+  // A PROVIDED-LATER body still replaces the transient header in place.
+  const s4 = harness();
+  s4.accumulate([A, B, msg('thought', '∴ Thinking…')]);
+  const grown = s4.accumulate([A, B, msg('thought', '∴ Thinking…\n\nThe real body paints now')]);
+  assert.equal(grown.length, 3, 'the body replaces the header in place');
+  assert.match(grown[2].text, /The real body paints now/);
+});
+
+test('HAR-60: tail header-only thoughts survive torn frames, scroll-backs and screen advances (R6 Gemini)', () => {
+  const A = msg('user', '❯ A question');
+  const B = msg('assistant', '● B reply');
+  const tornRow = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  for (const hdr of ['∴ Thought for 12s', '∴ Thinking · ~273 tokens', '∴ Reasoning:']) {
+    const s1 = harness();
+    let out = s1.accumulate([A, msg('thought', hdr)]);
+    out = s1.accumulate([tornRow]);
+    assert.deepEqual(Array.from(out, m => m.text), [A.text, hdr], `a torn frame never deletes the tail thought (${hdr})`);
+    const X = msg('user', '❯ X question');
+    const Y = msg('assistant', '● Y reply');
+    const s2 = harness();
+    out = s2.accumulate([X, Y, A, msg('thought', hdr)]);
+    out = s2.accumulate([X, Y]);
+    assert.deepEqual(Array.from(out, m => m.text), [X.text, Y.text, A.text, hdr],
+      `a scroll-back to an older window never deletes the tail thought (${hdr})`);
+    const s3 = harness();
+    out = s3.accumulate([A, msg('thought', hdr)]);
+    out = s3.accumulate([msg('user', '❯ Entirely new screen question'), msg('assistant', '● Entirely new screen reply')]);
+    assert.ok(out.some(m => m.text === hdr), `an unrelated screen advance keeps the settled thought (${hdr})`);
+  }
+  // An active transient header is also never stripped by a torn frame (fallback requires a clean frame).
+  const s4 = harness();
+  let o4 = s4.accumulate([A, msg('thought', '∴ Thinking…')]);
+  o4 = s4.accumulate([tornRow]);
+  assert.deepEqual(Array.from(o4, m => m.text), [A.text, '∴ Thinking…'], 'a torn frame never strips the transient tail header');
+  assert.ok(!o4.some(m => /iLeafe21/.test(m.text)), 'the torn frame is not recorded');
+  // A clean unrelated older frame preserves it too (no alignment -> no trim).
+  o4 = s4.accumulate([A]);
+  assert.deepEqual(Array.from(o4, m => m.text), [A.text], 'a clean frame aligned at A drops the transient header and yields one clean reply');
+});
+
 test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
   const s = harness();
   s.accumulate([msg('assistant', '● Approval')]);

@@ -175,14 +175,18 @@ function createThreadStore(stateDir) {
     return entry;
   }
 
+  function serializeEntry(entry) {
+    const leaves = {};
+    for (const [key, leaf] of entry.leaves) leaves[key] = { nextId: leaf.nextId, msgs: leaf.msgs };
+    return JSON.stringify({ v: 1, schemaVersion: SCHEMA_VERSION, build: MuxThreads.BUILD, leaves });
+  }
+
   function persist(name) {
     const entry = sessions.get(name);
     if (!entry || !entry.dirty) return;
     if (entry.legacyError || entry.loadError) return;   // fail closed: never overwrite an unreadable/unarchived file
     entry.dirty = false;
-    const leaves = {};
-    for (const [key, leaf] of entry.leaves) leaves[key] = { nextId: leaf.nextId, msgs: leaf.msgs };
-    const body = JSON.stringify({ v: 1, schemaVersion: SCHEMA_VERSION, build: MuxThreads.BUILD, leaves });
+    const body = serializeEntry(entry);
     const file = fileFor(name);
     const tmp = file + '.tmp-' + process.pid;
     try {
@@ -291,6 +295,23 @@ function createThreadStore(stateDir) {
   function resetWithArchive(name) {
     const file = fileFor(name);
     const entry = sessions.get(name);
+    // Observations merged since the last debounced write live only in memory (entry.dirty), and a
+    // store observed before its first write has no file at all. Persist the latest in-memory history
+    // synchronously and verify the round-trip BEFORE archiving; if that fails, throw without
+    // cancelling the timer or dropping memory (fail closed, nothing lost).
+    if (entry && entry.leaves && entry.leaves.size && (entry.dirty || !fs.existsSync(file))) {
+      const body = serializeEntry(entry);
+      const tmp = file + '.tmp-reset-' + process.pid;
+      try {
+        fs.writeFileSync(tmp, body);
+        fs.renameSync(tmp, file);
+        if (fs.readFileSync(file, 'utf8') !== body) throw new Error('active store verification failed');
+      } catch (error) {
+        try { fs.rmSync(tmp, { force: true }); } catch {}
+        throw new Error('cannot persist latest history before reset: ' + (error && error.message ? error.message : error));
+      }
+      entry.dirty = false;
+    }
     let rawText = null;
     try {
       if (fs.existsSync(file)) rawText = fs.readFileSync(file, 'utf8');

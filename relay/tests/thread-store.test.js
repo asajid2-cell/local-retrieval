@@ -361,9 +361,11 @@ test('HAR-60 POST /api/threads/:name/reset archives and resets via the owner-gat
   const { h, host } = await boot(t, stateDir);
   host.sendOutput(SESSION, screen('Kept before reset.'));
   await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages).some(m => /Kept before reset/.test(m.text)) ? true : null, 'turn stored');
-  await new Promise(r => setTimeout(r, 2200));   // let the debounced write land
+  // Deliberately reset BEFORE the debounced write (WRITE_DELAY_MS=1500): the latest in-memory
+  // observations must be persisted and archived, not lost when the timer is cancelled.
   const before = await h.json('GET', `/api/threads/${SESSION}`);
   assert.ok(before.leaves.flatMap(l => l.messages).length >= 2, 'store has messages before reset');
+  assert.ok(!fs.existsSync(path.join(stateDir, 'threads', SESSION + '.json')), 'no active file yet (pre-debounce reset)');
   const reset = await h.json('POST', `/api/threads/${SESSION}/reset`);
   assert.equal(reset.ok, true);
   assert.equal(reset.name, SESSION);
@@ -371,7 +373,9 @@ test('HAR-60 POST /api/threads/:name/reset archives and resets via the owner-gat
   assert.ok(reset.archived && /\.pre-reset/.test(reset.archived), 'the response names the verified archive');
   const archived = path.join(stateDir, 'threads', reset.archived);
   assert.ok(fs.existsSync(archived), 'the archive file is on disk');
-  assert.ok(JSON.parse(fs.readFileSync(archived, 'utf8')).leaves, 'the archive is the raw store JSON');
+  const archivedData = JSON.parse(fs.readFileSync(archived, 'utf8'));
+  assert.ok(archivedData.leaves, 'the archive is the raw store JSON');
+  assert.ok(JSON.stringify(archivedData.leaves).includes('Kept before reset'), 'the pre-debounce in-memory observation is in the archive');
   const after = await h.json('GET', `/api/threads/${SESSION}`);
   assert.deepEqual(after.leaves, [], 'the active store is empty after reset');
   const again = await h.json('POST', `/api/threads/${SESSION}/reset`);
@@ -381,4 +385,27 @@ test('HAR-60 POST /api/threads/:name/reset archives and resets via the owner-gat
   host.sendOutput(SESSION, screen('Fresh after reset.'));
   const rebuilt = await waitThreads(h, d => (d.leaves || []).flatMap(l => l.messages).some(m => /Fresh after reset/.test(m.text)) ? d : null, 'fresh history rebuilt');
   assert.ok(rebuilt.leaves.flatMap(l => l.messages).some(m => /Fresh after reset/.test(m.text)), 'threads rebuild cleanly after reset');
+});
+
+
+test('HAR-60 resetWithArchive flushes latest in-memory observations before archiving (pre-debounce)', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-reset-mem-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const store = createThreadStore(dir);
+  const rows = [
+    { i: 0, text: '❯ question before debounce', wrapped: false },
+    { i: 1, text: '', wrapped: false },
+    { i: 2, text: '● assistant reply before debounce', wrapped: false },
+  ];
+  assert.equal(store.observe('tab-mem', { rows, type: 'normal' }, 100), true, 'observation merged into memory');
+  const file = path.join(dir, 'threads', 'tab-mem.json');
+  assert.ok(!fs.existsSync(file), 'the debounced write has not landed yet');
+  const out = store.resetWithArchive('tab-mem');
+  assert.equal(out.removed, true);
+  const archived = JSON.parse(fs.readFileSync(path.join(dir, 'threads', out.archived), 'utf8'));
+  const texts = (archived.leaves[''].msgs || []).map(m => m.text);
+  assert.ok(texts.some(x => /question before debounce/.test(x)) && texts.some(x => /assistant reply before debounce/.test(x)),
+    'the latest in-memory history is persisted into the archive before the active store is cleared');
+  assert.deepEqual(store.list('tab-mem').leaves, [], 'memory is empty after reset');
 });

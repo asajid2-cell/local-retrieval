@@ -1074,6 +1074,18 @@
     }
     return tb.length <= 3 && tb.replace(/[.\s…·]+/g, '').length === 0;
   }
+  // A header-only thought that is a TRANSIENT streaming placeholder rather than a completed collapsed
+  // thought: a tiny-token tick (<= 8) or an active "Thinking…"/"Thinking:" header with no token count.
+  // "Thought for Ns", "Reasoning:" and counted collapsed headers ("Thinking · ~273 tokens") are settled
+  // thoughts and are never treated as transient.
+  function isTransientStreamingHeader(m) {
+    if (!m || (m.role || 'text') !== 'thought' || thoughtBody(m.text)) return false;
+    if (isEphemeralThought(m)) return true;
+    var t = String(m.text || '');
+    if (/Thought\s+for\s+\d/i.test(t) || /Reasoning:/i.test(t)) return false;
+    if (isFinite(thoughtTokenCount(t))) return false;
+    return /Thinking/i.test(t);
+  }
   // HAR-60: assistant-fragment join. Join two assistant messages ONLY when ephemeral thinking ticks are
   // the ONLY thing between them (after HAR-60 drops those ticks they are adjacent). A substantive
   // thought, a tool/toolcall, a user/peer turn, or two plain neighbours with no tick at all keeps them
@@ -1221,71 +1233,91 @@
       });
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
     }
-    // P1a: a header-only thought at the recorded TAIL ("∴ Thinking · ~1 tokens", "∴ Thinking…") is a
-    // transient streaming header captured before its body/dot paints. Normalize it on merge: drop
-    // trailing header-only thoughts from the recorded base unless this live frame still ends with the
-    // same header-only thought (an unchanged repaint). Otherwise the next frame (whose tick was dropped
-    // or turned into a joined reply) would fail suffix-prefix overlap at k=0 and append the WHOLE screen
-    // again. Nothing else in the record is touched; a live header-only tail is still recorded from live.
-    while (base.length) {
-      var btail = base[base.length - 1];
-      if ((btail.role || 'text') !== 'thought' || thoughtBody(btail.text)) break;
-      var ltail = live[live.length - 1];
-      if (ltail && (ltail.role || 'text') === 'thought' && !thoughtBody(ltail.text)
-          && canonicalKey(ltail) === canonicalKey(btail)) break;
-      base.pop();
-      changed = true;
-    }
     // _pending is never pre-appended: a corroborating clean frame already carries those messages in
     // their true position (pre-appending could destroy an overlap and duplicate the window).
     pending = [];
-    var R = base.length, M = live.length;
-    var found = { k: 0, liveStart: 0 };
-    // Pass 1: strict/normalized suffix-prefix (skip 0).
-    for (var k = Math.min(R, M); k >= 1; k--) {
-      var ok = true;
-      for (var i = 0; i < k; i++) {
-        if (!slotMatches(base[R - k + i], live[i], { isHead: i === 0, isTail: i === M - 1 })) { ok = false; break; }
+    var M = live.length;
+    function computeFound(bArr) {
+      var Rb = bArr.length;
+      var f = { k: 0, liveStart: 0 };
+      // Pass 1: strict/normalized suffix-prefix (skip 0).
+      for (var k = Math.min(Rb, M); k >= 1; k--) {
+        var ok = true;
+        for (var i = 0; i < k; i++) {
+          if (!slotMatches(bArr[Rb - k + i], live[i], { isHead: i === 0, isTail: i === M - 1 })) { ok = false; break; }
+        }
+        if (ok) { f = { k: k, liveStart: 0 }; break; }
       }
-      if (ok) { found = { k: k, liveStart: 0 }; break; }
-    }
-    // Pass 1b: streaming-growth extensions in an otherwise exact frame. Growth in an INTERIOR slot needs
-    // BOTH a corroborating multi-slot window (kg >= 2) AND a substantive recorded body (>= 24 chars);
-    // only the true live tail may grow from a short prefix ("Working on it").
-    if (!found.k) {
-      for (var kg = Math.min(R, M); kg >= 1; kg--) {
-        var grew = 0, okG = true;
-        for (var ig = 0; ig < kg; ig++) {
-          if (slotMatches(base[R - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === M - 1 })) continue;
-          var tailSlot = ig === M - 1;
-          var canGrow = growthMatch(base[R - kg + ig], live[ig])
-            && (tailSlot || (kg >= 2 && textForMatch(base[R - kg + ig]).length >= PREFIX_KIN_MIN));
-          if (canGrow) { grew++; continue; }
-          okG = false; break;
+      // Pass 1b: streaming-growth extensions in an otherwise exact frame. Growth in an INTERIOR slot
+      // needs BOTH a corroborating multi-slot window (kg >= 2) AND a substantive recorded body
+      // (>= 24 chars); only the true live tail may grow from a short prefix ("Working on it").
+      if (!f.k) {
+        for (var kg = Math.min(Rb, M); kg >= 1; kg--) {
+          var grew = 0, okG = true;
+          for (var ig = 0; ig < kg; ig++) {
+            if (slotMatches(bArr[Rb - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === M - 1 })) continue;
+            var tailSlot = ig === M - 1;
+            var canGrow = growthMatch(bArr[Rb - kg + ig], live[ig])
+              && (tailSlot || (kg >= 2 && textForMatch(bArr[Rb - kg + ig]).length >= PREFIX_KIN_MIN));
+            if (canGrow) { grew++; continue; }
+            okG = false; break;
+          }
+          if (okG && grew > 0) { f = { k: kg, liveStart: 0 }; break; }
         }
-        if (okG && grew > 0) { found = { k: kg, liveStart: 0 }; break; }
       }
+      // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
+      // proven to belong to the specific recorded message immediately before the aligned overlap.
+      if (!f.k && M >= 2 && isClippedFragment(live[0])) {
+        var fragText = clippedFragmentText(live[0]);
+        for (var k2 = Math.min(Rb, M - 1); k2 >= 1; k2--) {
+          var prevIdx = Rb - k2 - 1;
+          if (prevIdx < 0) continue;
+          var prevNorm = collapseWs(stripLeadGlyph(String((bArr[prevIdx] && bArr[prevIdx].text) || '')));
+          if (!fragText || fragText.length < 16 || prevNorm.indexOf(fragText) < 0) continue;
+          var ok2 = true;
+          for (var i2 = 0; i2 < k2; i2++) {
+            if (!slotMatches(bArr[Rb - k2 + i2], live[1 + i2], { isHead: i2 === 0, isTail: 1 + i2 === M - 1 })) { ok2 = false; break; }
+          }
+          if (!ok2) continue;
+          if (k2 === 1) {
+            var tailNorm = textForMatch(live[1]);
+            if (tailNorm.length < 24) continue;
+          }
+          f = { k: k2, liveStart: 1 };
+          break;
+        }
+      }
+      return f;
     }
-    // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
-    // proven to belong to the specific recorded message immediately before the aligned overlap.
-    if (!found.k && M >= 2 && isClippedFragment(live[0])) {
-      var fragText = clippedFragmentText(live[0]);
-      for (var k2 = Math.min(R, M - 1); k2 >= 1; k2--) {
-        var prevIdx = R - k2 - 1;
-        if (prevIdx < 0) continue;
-        var prevNorm = collapseWs(stripLeadGlyph(String((base[prevIdx] && base[prevIdx].text) || '')));
-        if (!fragText || fragText.length < 16 || prevNorm.indexOf(fragText) < 0) continue;
-        var ok2 = true;
-        for (var i2 = 0; i2 < k2; i2++) {
-          if (!slotMatches(base[R - k2 + i2], live[1 + i2], { isHead: i2 === 0, isTail: 1 + i2 === M - 1 })) { ok2 = false; break; }
+    var R = base.length;
+    var found = computeFound(base);
+    // P1a: a header-only TRANSIENT streaming thought at the recorded TAIL ("∴ Thinking · ~1 tokens",
+    // "∴ Thinking…") is captured before its body/dot paints; when a later frame no longer carries it,
+    // suffix-prefix overlap would fail at k=0 and append the WHOLE screen again. Runs only as a FALLBACK
+    // after the unmodified base failed every pass AND the live frame is not torn: strip trailing
+    // transient streaming headers and adopt the trimmed base ONLY when it actually aligns with live
+    // (suffix-prefix k >= 1) or empties an all-header-only base. Settled collapsed thoughts
+    // ("∴ Thought for 12s", "∴ Thinking · ~273 tokens", "Reasoning:") are never treated as transient,
+    // so torn frames, scroll-backs and unrelated screens never delete recorded thoughts.
+    if (!found.k && !isTornFrame(live)) {
+      var hdrStart = base.length;
+      while (hdrStart > 0 && isTransientStreamingHeader(base[hdrStart - 1])) hdrStart--;
+      if (hdrStart < base.length) {
+        var cand = base.slice(0, hdrStart);
+        var aligned = cand.length === 0;
+        for (var ak = Math.min(cand.length, M); !aligned && ak >= 1; ak--) {
+          var okA = true;
+          for (var ai = 0; ai < ak; ai++) {
+            if (!slotMatches(cand[cand.length - ak + ai], live[ai], { isHead: ai === 0, isTail: ai === M - 1 })) { okA = false; break; }
+          }
+          if (okA) aligned = true;
         }
-        if (!ok2) continue;
-        if (k2 === 1) {
-          var tailNorm = textForMatch(live[1]);
-          if (tailNorm.length < 24) continue;
+        if (aligned) {
+          base = cand;
+          R = base.length;
+          changed = true;
+          found = computeFound(base);
         }
-        found = { k: k2, liveStart: 1 };
-        break;
       }
     }
     var out = base.slice();
