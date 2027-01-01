@@ -299,7 +299,8 @@ function createThreadStore(stateDir) {
     // store observed before its first write has no file at all. Persist the latest in-memory history
     // synchronously and verify the round-trip BEFORE archiving; if that fails, throw without
     // cancelling the timer or dropping memory (fail closed, nothing lost).
-    if (entry && entry.leaves && entry.leaves.size && (entry.dirty || !fs.existsSync(file))) {
+    if (entry && entry.leaves && entry.leaves.size && !(entry.legacyError || entry.loadError)
+        && (entry.dirty || !fs.existsSync(file))) {
       const body = serializeEntry(entry);
       const tmp = file + '.tmp-reset-' + process.pid;
       try {

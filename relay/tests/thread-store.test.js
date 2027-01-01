@@ -409,3 +409,25 @@ test('HAR-60 resetWithArchive flushes latest in-memory observations before archi
     'the latest in-memory history is persisted into the archive before the active store is cleared');
   assert.deepEqual(store.list('tab-mem').leaves, [], 'memory is empty after reset');
 });
+
+test('HAR-60 resetWithArchive never overwrites an unreadable store; it archives the raw file as-is', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-reset-bad-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const file = path.join(threadsDir, 'tab-bad.json');
+  const raw = '{not valid json at all';
+  fs.writeFileSync(file, raw);
+  const store = createThreadStore(dir);
+  const listed = store.list('tab-bad');
+  assert.ok(listed.loadError, 'the corrupt store reports a load error and fails closed');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'the original file is untouched by the failed load');
+  const out = store.resetWithArchive('tab-bad');
+  assert.equal(out.removed, true);
+  const archived = path.join(threadsDir, out.archived);
+  assert.ok(fs.existsSync(archived), 'the raw file is archived');
+  assert.equal(fs.readFileSync(archived, 'utf8'), raw, 'the archive is the original raw bytes, not an overwritten store');
+  assert.ok(!fs.existsSync(file), 'the active file is cleared only after the raw archive verified');
+  assert.deepEqual(store.list('tab-bad').leaves, [], 'the errored entry is dropped from memory');
+});

@@ -768,7 +768,7 @@ test('HAR-60: tail header-only thoughts survive torn frames, scroll-backs and sc
   const A = msg('user', '❯ A question');
   const B = msg('assistant', '● B reply');
   const tornRow = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
-  for (const hdr of ['∴ Thought for 12s', '∴ Thinking · ~273 tokens', '∴ Reasoning:']) {
+  for (const hdr of ['∴ Thought for 12s', '∴ Thinking · ~273 tokens', '∴ Thinking · 273 tokens', '∴ Reasoning:']) {
     const s1 = harness();
     let out = s1.accumulate([A, msg('thought', hdr)]);
     out = s1.accumulate([tornRow]);

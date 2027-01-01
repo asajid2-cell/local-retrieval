@@ -1060,7 +1060,8 @@
   // Tiny-token threshold for a header-only thinking tick ("∴ Thinking · ~1 tokens").
   var EPHEMERAL_MAX_TOKENS = 8;
   function thoughtTokenCount(text) {
-    var m = /~\s*(\d+(?:\.\d+)?)\s*tokens?\b/i.exec(String(text || ''));
+    // The tilde is optional: TUIs emit both "~273 tokens" and "273 tokens".
+    var m = /~?\s*(\d+(?:\.\d+)?)\s*tokens?\b/i.exec(String(text || ''));
     return m ? Number(m[1]) : NaN;
   }
   function isEphemeralThought(m) {
