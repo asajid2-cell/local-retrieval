@@ -155,7 +155,7 @@ function createThreadStore(stateDir) {
     }
     // A repaired v2 store is rewritten on disk, so retain and verify the ORIGINAL raw file first. If the
     // backup cannot be verified, fail closed: keep the original active file and do not persist repairs.
-    if (repairedAny && rawText) {
+    if (repairedAny && rawText && !migrated) {
       try {
         entry.repairBackup = archivePreRepair(name, rawText);
       } catch (error) {

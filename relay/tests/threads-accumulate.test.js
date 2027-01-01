@@ -745,6 +745,31 @@ test('HAR-60: thoughtBody unifies header forms and never turns a header-only tho
   // "∴ Thinking…\n\n." is the tick and must be dropped, not recorded as a body.
   const r = s.MuxThreads.mergeHistory([], [{ role: 'thought', text: '∴ Thinking…\n\n.' }], { keep: 2000, keepChars: 1000000, nextId: () => 't' });
   assert.equal(r.msgs.length, 0, 'a dot tick under the no-metrics header is still dropped');
+  // Header-only thoughts: ONLY tiny-token ticks may bridge a fragment join. "Thought for 3s", "Thinking…"
+  // and high-token collapsed headers are real thoughts: preserved and blocking.
+  const hf = T.segment([
+    row('● Reply 1', false, 0),
+    row('∴ Thought for 12s', false, 1),
+    row('● Reply 2', false, 2),
+  ]);
+  assert.equal(hf.filter(m => m.role === 'thought').length, 1, 'a collapsed "Thought for 12s" is preserved');
+  assert.equal(hf.filter(m => m.role === 'assistant').length, 2, 'a collapsed thought blocks the fragment join');
+  const hiTok = T.segment([
+    row('● Reply 1', false, 0),
+    row('∴ Thinking · ~273 tokens', false, 1),
+    row('● Reply 2', false, 2),
+  ]);
+  assert.equal(hiTok.filter(m => m.role === 'thought').length, 1, 'a collapsed high-token Thinking header stays');
+  assert.equal(hiTok.filter(m => m.role === 'assistant').length, 2, 'a high-token collapsed header blocks the join');
+  const plainHdr = T.segment([row('● Reply 1', false, 0), row('∴ Thinking…', false, 1), row('● Reply 2', false, 2)]);
+  assert.equal(plainHdr.filter(m => m.role === 'thought').length, 1, 'header-only "Thinking…" is preserved');
+  assert.equal(plainHdr.filter(m => m.role === 'assistant').length, 2, 'header-only "Thinking…" blocks the join');
+  const tinyHdr = T.segment([
+    row('● Reply 1', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('● Reply 2', false, 2),
+  ]);
+  assert.equal(tinyHdr.filter(m => m.role === 'assistant').length, 1, 'a header-only tiny-token tick is ephemeral and joins');
 });
 
 test('HAR-60: a clean-history older window and a scroll-back never truncate real history', () => {

@@ -907,7 +907,7 @@
       var body = thoughtBody(text);
       if (body) return 'thought|' + body;
       var hdr = collapseWs(stripLeadGlyph((text.split('\n')[0]) || ''));
-      hdr = hdr.replace(/\b\d+(?:\.\d+)?\s*(?:s|m|h|tokens?|tok\/s|left)\b/gi, '')
+      hdr = hdr.replace(/\b\d+(?:\.\d+)?\s*(?:s|m|h|tokens?|tok\/s|left|total)\b/gi, '')
                .replace(/~?\s*[·.:]\s*~?/g, ' ')
                .replace(/(?:\u2026|\.\.\.)+/g, '')
                .replace(/\s+/g, ' ').trim();
@@ -1049,10 +1049,21 @@
   // the tick then "● consolidated spec is in place ...", which rendered as bare "Leaf"/"Leaf 21's"/"v1.4"
   // bubbles plus repeated Thinking groups. ONLY a body-less or dot-only tick counts as ephemeral: any
   // real words - however short ("report.", "Do not deploy") - are reasoning and stay, blocking the join.
+  // Tiny-token threshold for a header-only thinking tick ("∴ Thinking · ~1 tokens").
+  var EPHEMERAL_MAX_TOKENS = 8;
+  function thoughtTokenCount(text) {
+    var m = /~\s*(\d+(?:\.\d+)?)\s*tokens?\b/i.exec(String(text || ''));
+    return m ? Number(m[1]) : NaN;
+  }
   function isEphemeralThought(m) {
     if (!m || (m.role || 'text') !== 'thought') return false;
     var tb = thoughtBody(m.text);
-    if (!tb) return true;   // header-only tick
+    if (!tb) {
+      // Header-only: ONLY a genuine tiny-token tick is ephemeral. "∴ Thinking…", "∴ Thought for 3s" and
+      // collapsed high-token headers ("~273 tokens") are real thoughts and block fragment joins.
+      var c = thoughtTokenCount(m.text);
+      return isFinite(c) && c <= EPHEMERAL_MAX_TOKENS;
+    }
     return tb.length <= 3 && tb.replace(/[.\s…·]+/g, '').length === 0;
   }
   // HAR-60: assistant-fragment join. Join two assistant messages ONLY when ephemeral thinking ticks are
