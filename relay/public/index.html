@@ -3870,6 +3870,10 @@ function installMobileInputDelta(){
     _taPreEdit = h.value || '';
     _taPreEditEv = ev;
     _taPreEditAt = Date.now();
+    // An edit's beforeinput and input are dispatched in the SAME task. A capture that no input consumed by
+    // the end of that task is an orphan (a canceled edit, an IME probe) and is dropped, so a later input
+    // after a silent reset can never pick up a stale snapshot - within the TTL or after it.
+    setTimeout(()=>{ if(_taPreEditEv===ev){ _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; } }, 0);
   }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;

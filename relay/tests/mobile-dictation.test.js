@@ -237,28 +237,38 @@ test('a canceled or expired beforeinput snapshot never authorises a dictation re
     assert.equal(field, 'heyy there', 'the field holds the new utterance');
     assert.ok(!out.includes('\x7f'), `a canceled pre-edit snapshot must not authorise deletes; got ${JSON.stringify(out)}`);
     assert.equal(applyBytes('hello', out), 'helloheyy there', 'the new utterance is appended to the stale line');
-    // An orphan beforeinput (never followed by an input) expires: a later input after a silent reset gets
-    // no usable evidence either.
-    const before2 = host.messages.length;
-    const typed2 = 'hey there';
-    await page.evaluate(typed2 => new Promise(res => {
-      const h = document.querySelector('#term .xterm-helper-textarea');
-      const orphan = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'x' });
-      h.dispatchEvent(orphan);
-      setTimeout(() => {
-        h.value = '';
-        h.value = typed2;
-        const input = new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: typed2 });
-        Object.defineProperty(input, 'inputType', { value: 'insertText' });
-        h.dispatchEvent(input);
-        res(null);
-      }, 700);
-    }), typed2);
-    await waitFor(() => inputSince(host, before2).length > 0, 'the expiring insert reaches the host');
-    const out2 = inputSince(host, before2);
-    assert.ok(!out2.includes('\x7f'), `an expired pre-edit snapshot must not authorise deletes; got ${JSON.stringify(out2)}`);
-    assert.equal(applyBytes('helloheyy there', out2), 'helloheyy there' + typed2,
+    // An ORPHAN beforeinput (uncanceled, never followed by an input): one within the TTL is dropped at the
+    // end of its task, and one older than the TTL expires. Both inserts are LONGER diverging same-prefix
+    // values (the shape that would otherwise pass the rewrite gate) after a silent reset.
+    const orphan = async (typed, delayMs) => {
+      const before2 = host.messages.length;
+      const f = await page.evaluate(({ typed, delayMs }) => new Promise(res => {
+        const h = document.querySelector('#term .xterm-helper-textarea');
+        const orphan = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'x' });
+        h.dispatchEvent(orphan);
+        setTimeout(() => {
+          h.value = '';
+          h.value = typed;
+          const input = new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: typed });
+          Object.defineProperty(input, 'inputType', { value: 'insertText' });
+          h.dispatchEvent(input);
+          res(h.value);
+        }, delayMs);
+      }), { typed, delayMs });
+      await waitFor(() => inputSince(host, before2).length > 0, 'the orphan-scenario insert reaches the host');
+      return { field: f, out: inputSince(host, before2) };
+    };
+    const withinTtl = await orphan('heyy theXX much longer', 30);   // longer than 'heyy there' (10 -> 22)
+    assert.equal(withinTtl.field, 'heyy theXX much longer', 'the field holds the new utterance');
+    assert.ok(!withinTtl.out.includes('\x7f'),
+      `an orphan pre-edit snapshot inside the TTL must not authorise deletes; got ${JSON.stringify(withinTtl.out)}`);
+    assert.equal(applyBytes('heyy there', withinTtl.out), 'heyy there' + 'heyy theXX much longer',
       'the new utterance is appended to the stale line');
+    const afterExpiry = await orphan('heyy theXX much longZZ and more', 700);   // 22 -> 32, diverges at cp 20
+    assert.ok(!afterExpiry.out.includes('\x7f'),
+      `an expired pre-edit snapshot must not authorise deletes; got ${JSON.stringify(afterExpiry.out)}`);
+    assert.equal(applyBytes('heyy theXX much longer', afterExpiry.out),
+      'heyy theXX much longer' + 'heyy theXX much longZZ and more', 'the new utterance is appended to the stale line');
   });
 });
 
