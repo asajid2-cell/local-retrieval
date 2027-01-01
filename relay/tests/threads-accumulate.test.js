@@ -519,3 +519,572 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   assert.equal(rt2.msgs[0].role, 'assistant', 'typed server survives an equal unled local duplicate');
   assert.equal(rt2.msgs[0].id, 81);
 });
+
+// HAR-60: the persisted live store for tab-2bf8 showed the SAME screen window appended over and over
+// ("● Leaf 21's" ×121, one reply ×131 ...): one torn frame broke the suffix-prefix overlap, after which
+// every later frame was appended whole. These cases replay the exact shapes.
+const STORE_FRAME = [
+  msg('assistant', "● Leaf 21's"),
+  msg('thought', '∴ Thinking · ~1 tokens\n\n.'),
+  msg('assistant', '● fixed-build simulator run got approved with a real mint (rg-c52e...) and is being verified now. On your side, the plan is still: click Check now on the open waiting page (not reload) and let me know'),
+  msg('tool', '⎿ Build76 live simulator join PASSED end-to-end with Leaf137 staged invite (req-ffb617bb43f44ceaef051188, grant rg-c52ee4ecf38f4d794f727ab3f5ea299b): inspect->join->poll approved->verify 5-key wrapper'),
+  msg('thought', '∴ Thinking · ~273 tokens\n\nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight'),
+  msg('thought', '∴ Thinking · ~31 tokens\n\nSimulator fixed-build approved; wait result. Brief operator: phone simulator approved grant; still need your screen. Short'),
+];
+const clone = (ms) => ms.map(m => ({ ...m }));
+
+test('HAR-60: a repainted window (re-wrapped thought, grown reply) is not appended again', () => {
+  const s = harness();
+  let out = s.accumulate(clone(STORE_FRAME));
+  assert.equal(out.length, 5, 'the 1-token dot thought is dropped; the rest of the frame is recorded once');
+  // Frame 2: same window; the thought header wrapped its body inline ("~273 tokens    \nPhone ...").
+  // Before HAR-60 the thought canonical keys differed and the whole frame re-appended.
+  const frame2 = clone(STORE_FRAME);
+  frame2[4] = msg('thought', '∴ Thinking · ~273 tokens    \nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight');
+  out = s.accumulate(frame2);
+  assert.equal(out.length, 5, 'the same window with a re-wrapped thought is not appended again');
+  // Frame 3: one reply grows (streaming) - updated in place, nothing repeated.
+  const frame3 = clone(frame2);
+  frame3[2] = msg('assistant', STORE_FRAME[2].text + ' when you see it.');
+  out = s.accumulate(frame3);
+  assert.equal(out.length, 5, 'a grown reply updates its slot in place');
+  const grown = out.find(m => /fixed-build/.test(m.text));
+  assert.match(grown.text, /when you see it./);
+});
+
+test('HAR-60: a torn frame does not poison the tail - held pending, discarded when the clean window returns', () => {
+  const s = harness();
+  s.accumulate(clone(STORE_FRAME));                       // clean window (5 messages after the dot thought)
+  const torn = [
+    msg('assistant', "●iLeafe21'sour screen. Shorteted. It reaches the"),
+    msg('peer', '→ePeer replydfromiLeaf 137: ingest-2ic (of session a78bc2c9-6ade-4d6c-9d80-b1d18c1f6680) (session 7bfdev-69546e3e059c41c99b1034dcb7609014; factr94 R'),
+  ];
+  let out = s.accumulate(torn);
+  assert.equal(out.length, 5, 'a no-overlap torn frame is held pending, not written into the record');
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn frame is not in the recorded history');
+  // The next CLEAN frame is the window recorded before: it does not corroborate the pending torn frame,
+  // so the pending frame is discarded and the clean window is recorded once (each message once).
+  out = s.accumulate(clone(STORE_FRAME));
+  assert.equal(out.length, 5, `pending torn frame discarded, clean window recorded once; got ${JSON.stringify(out.map(m => m.text.slice(0, 24)))}`);
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn frame is gone');
+  assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'one Leaf bubble, not two');
+});
+
+test('HAR-60: a torn pending frame promotes only the independently corroborated slots (R3 Dot)', () => {
+  const s = harness();
+  const baseline = msg('user', '❯ baseline question');
+  let out = s.accumulate([baseline]);
+  assert.equal(out.length, 1);
+  const intact = msg('assistant', '● Intact message that is long enough to corroborate later by key');
+  const garbled = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  out = s.accumulate([intact, garbled]);   // torn frame with no overlap -> held pending
+  assert.equal(out.length, 1, 'a torn frame is pending, nothing recorded');
+  out = s.accumulate([intact]);            // next clean frame corroborates ONLY the intact message
+  assert.equal(out.length, 2, 'only the corroborated intact message is promoted');
+  assert.ok(out.some(m => m.text === intact.text), 'the intact message is recorded');
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the garbled slot beside it is never promoted');
+});
+
+test('HAR-60: a torn frame with a valid overlap never appends its garbled remainder (R3 Dot)', () => {
+  const s = harness();
+  const base = msg('assistant', '● Valid recorded reply');
+  let out = s.accumulate([base]);
+  const garbled = msg('assistant', '→ePeer replydfromiLeaf 137: ingest-2ic');
+  out = s.accumulate([base, garbled]);     // valid overlap k=1, torn remainder
+  assert.equal(out.length, 1, 'the garbled remainder is held pending, not appended');
+  assert.ok(!out.some(m => /replydfrom/i.test(m.text)), 'no torn text enters the record');
+  out = s.accumulate([base]);              // clean frame returns -> pending discarded
+  assert.equal(out.length, 1, 'clean frame discards the pending torn remainder');
+  assert.ok(!out.some(m => /replydfrom/i.test(m.text)));
+  // The corroborated overlap is still recorded normally when the tail is well formed.
+  const next = msg('assistant', '● Next clean reply appended after the recorded one');
+  out = s.accumulate([base, next]);
+  assert.equal(out.length, 2, 'a clean extension of the overlap appends normally');
+});
+
+test('HAR-60: corroboration after a gap never pre-appends pending slots or duplicates the clean window (R4 Dot)', () => {
+  const s = harness();
+  const A = msg('user', '❯ A question');
+  const B = msg('assistant', '● B reply that is substantive enough for a later frame');
+  const C = msg('assistant', '● C later reply that the clean window also shows');
+  const torn = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  let out = s.accumulate([A]);
+  out = s.accumulate([C, torn]);           // torn frame, no overlap -> pending only
+  assert.deepEqual(Array.from(out, m => m.text), [A.text], 'nothing pre-appended while pending');
+  out = s.accumulate([A, B, C]);           // clean window overlaps the ORIGINAL record at A
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text],
+    'the clean window aligns at A and appends B,C once (no duplicate C, no destroyed overlap)');
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn slot never enters the record');
+});
+
+test('HAR-60: a well-formed emoji-led thought (💭 surrogate pair) is not mistaken for torn text (R4 Dot)', () => {
+  const s = harness();
+  const out = s.accumulate([msg('thought', '💭 Thinking · ~5 tokens\n\nA real reasoning body that must be recorded')]);
+  assert.equal(out.length, 1, 'an emoji-led thought is recorded normally');
+  assert.match(out[0].text, /A real reasoning body/);
+  const out2 = s.accumulate([msg('thought', '💭 Thinking · ~6 tokens\n\nA real reasoning body that must be recorded and continues further')]);
+  assert.equal(out2.length, 1, 'a grown emoji-led thought updates in place');
+  assert.match(out2[0].text, /continues further/);
+});
+
+test('HAR-60: stopping at the first torn slot keeps out gap-free so the next clean frame overlaps (R4 Gemini)', () => {
+  const s = harness();
+  const base = msg('assistant', '● Base recorded reply line');
+  const garbled = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  const after = msg('assistant', '● Later clean message after the garbled slot');
+  const fixed = msg('assistant', '● Corrected middle message in the clean frame');
+  let out = s.accumulate([base]);
+  out = s.accumulate([base, garbled, after]);   // overlap on base, torn in the remainder
+  assert.deepEqual(Array.from(out, m => m.text), [base.text],
+    'appending stops at the torn slot (no gap: "after" is not committed past it)');
+  out = s.accumulate([base, fixed, after]);     // next clean frame overlaps base and appends in order
+  assert.deepEqual(Array.from(out, m => m.text), [base.text, fixed.text, after.text],
+    'the clean frame aligns on base and appends the middle and tail exactly once');
+  // Same on the R === 0 baseline: a torn slot mid-baseline stops the baseline there.
+  const s2 = harness();
+  const c1 = msg('assistant', '● First clean baseline message');
+  const c3 = msg('assistant', '● Third clean baseline message');
+  let o2 = s2.accumulate([c1, garbled, c3]);
+  assert.deepEqual(Array.from(o2, m => m.text), [c1.text], 'baseline stops before the torn slot');
+  const c2 = msg('assistant', '● Second clean baseline message');
+  o2 = s2.accumulate([c1, c2, c3]);
+  assert.deepEqual(Array.from(o2, m => m.text), [c1.text, c2.text, c3.text],
+    'the next clean baseline frame aligns on c1 and appends c2, c3 once');
+});
+
+test('HAR-60: header-only thought captured at the tail does not poison alignment (AGY P1a)', () => {
+  const s = harness();
+  const A = msg('assistant', '● First reply recorded before the thinking header');
+  // (a) tiny-token header-only thought at the tail, then the dot-tick frame (tick dropped)
+  let out = s.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  assert.equal(out.length, 2, 'header-only thought is recorded from the live frame');
+  out = s.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens\n\n.')]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text],
+    'the dot-tick frame drops the transient header and leaves ONE clean reply (no whole-screen re-append)');
+  out = s.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens\n\n.')]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text], 'repeat of the tick frame still yields one clean reply');
+  // (b) "∴ Thinking…" header-only at the tail, then its body paints
+  const s2 = harness();
+  out = s2.accumulate([A, msg('thought', '∴ Thinking…')]);
+  assert.equal(out.length, 2);
+  out = s2.accumulate([A, msg('thought', '∴ Thinking…\n\nReport body here')]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, '∴ Thinking…\n\nReport body here'],
+    'the body replaces the transient header and the reply appears once');
+  // (c) header-only at the tail, then a clean next screen that no longer carries it
+  const s3 = harness();
+  const B = msg('assistant', '● Second reply after the header disappeared');
+  out = s3.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  out = s3.accumulate([A, B]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text],
+    'the clean next screen aligns at A and appends only B (no duplicate whole-screen append)');
+  // (d) unchanged repaint of the same header-only tail stays stable (no duplicate)
+  const s4 = harness();
+  out = s4.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  out = s4.accumulate([A, msg('thought', '∴ Thinking · ~1 tokens')]);
+  assert.equal(out.length, 2, 'an unchanged header-only repaint adds nothing');
+});
+
+test('HAR-60: bullet-led thought headers strip like ∴/💭 forms (AGY P1b)', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const k = (role, text) => T.canonicalKey({ role, text });
+  assert.equal(k('thought', '● Thinking…'), k('thought', '∴ Thinking…'),
+    '● Thinking… keys like ∴ Thinking…');
+  assert.equal(k('thought', '● Thinking · ~5 tokens'), k('thought', '∴ Thinking…'),
+    '● Thinking · ~N tokens keeps one header key');
+  assert.equal(k('thought', '● Thought for 3s'), k('thought', '∴ Thought for 5s'),
+    '● Thought for 3s keys like the ∴ form');
+  assert.equal(k('thought', '⏺ Reasoning: the same body'), k('thought', '∴ Reasoning: the same body'),
+    '⏺ Reasoning: strips its header like the ∴ form');
+  assert.equal(k('thought', '○ Thought for 1m 23s'), k('thought', '∴ Thought for 5s'));
+  assert.equal(k('thought', '● Thinking · ~2 tokens\n\nThe real body'), k('thought', '∴ Thinking · ~2 tokens\n\nThe real body'),
+    'bullet-led thought body keys identically across ticks');
+  // Inline body after a bullet-led header keeps its content (not mistaken for a header-only tick).
+  assert.equal(T.canonicalKey({ role: 'thought', text: '● Thinking · ~2 tokens 1. Check the value' }),
+    T.canonicalKey({ role: 'thought', text: '● Thinking · ~2 tokens\n\n1. Check the value' }));
+  // Segmenter classifies the bullet-led header as a thought and merge updates it in place across ticks.
+  const first = T.segment([row('● Thinking · ~1 tokens', false, 0), row('⏺ Reasoning:', false, 1)]);
+  assert.equal(first.filter(m => m.role === 'thought').length, 2, 'bullet-led thought headers classify as thoughts');
+  let out = s.accumulate([msg('thought', '● Thinking · ~1 tokens')]);
+  out = s.accumulate([msg('thought', '● Thinking · ~1 tokens\n\nReal reasoning body')]);
+  assert.equal(out.length, 1, 'a bullet-led thought grows in place from header-only to body');
+  assert.match(out[0].text, /Real reasoning body/);
+});
+
+test('HAR-60: joinAssistantFragments never joins a torn continuation (AGY P2)', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const msgs = T.segment([
+    row('● Clean fragment reply', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('  .', false, 2),
+    row("●iLeafe21'sour screen. Shorteted. It reaches the", false, 3),
+  ]);
+  assert.equal(msgs.filter(m => m.role === 'assistant').length, 2,
+    'the torn continuation is not joined into the clean fragment');
+  assert.ok(msgs.some(m => /iLeafe21/.test(m.text) && m.role === 'assistant'), 'the torn row stays a separate (torn) assistant message');
+  // Accumulation must not commit the torn continuation into the record.
+  const out = s.accumulate(msgs);
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'torn continuation never enters the record');
+  assert.ok(out.some(m => /Clean fragment reply/.test(m.text)), 'the clean fragment is recorded');
+  // A clean continuation after a tick still joins normally.
+  const joined = T.segment([
+    row('● Clean fragment reply', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('  .', false, 2),
+    row('● clean continuation is joined', false, 3),
+  ]);
+  assert.equal(joined.filter(m => m.role === 'assistant').length, 1, 'clean continuation still joins');
+});
+
+test('HAR-60: trailing collapsed thoughts are preserved on unrelated/older frames (R6 Dot P1)', () => {
+  const s = harness();
+  const A = msg('user', '❯ A question');
+  const B = msg('assistant', '● B reply');
+  // Recorded, then an OLDER scroll-back frame arrives: the substantive collapsed thought must survive.
+  for (const hdr of ['∴ Thinking · ~273 tokens', '∴ Thinking…', '● Thought for 3s']) {
+    const s2 = harness();
+    let out = s2.accumulate([A, B, msg('thought', hdr)]);
+    assert.equal(out.length, 3, `recorded with ${hdr}`);
+    assert.ok(out.some(m => m.role === 'thought'), 'the collapsed thought is recorded');
+    out = s2.accumulate([A]);   // scroll-back to an older window
+    assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, hdr],
+      `an older scroll-back frame never deletes the trailing collapsed thought (${hdr})`);
+  }
+  // An unrelated frame also leaves the collapsed thought alone.
+  const s3 = harness();
+  s3.accumulate([A, B, msg('thought', '∴ Thinking · ~273 tokens')]);
+  const unrelated = s3.accumulate([msg('user', '❯ Unrelated newer question'), msg('assistant', '● Unrelated reply')]);
+  assert.ok(unrelated.some(m => /Thinking · ~273 tokens/.test(m.text)), 'an unrelated frame keeps the collapsed thought');
+  // A PROVIDED-LATER body still replaces the transient header in place.
+  const s4 = harness();
+  s4.accumulate([A, B, msg('thought', '∴ Thinking…')]);
+  const grown = s4.accumulate([A, B, msg('thought', '∴ Thinking…\n\nThe real body paints now')]);
+  assert.equal(grown.length, 3, 'the body replaces the header in place');
+  assert.match(grown[2].text, /The real body paints now/);
+});
+
+test('HAR-60: tail header-only thoughts survive torn frames, scroll-backs and screen advances (R6 Gemini)', () => {
+  const A = msg('user', '❯ A question');
+  const B = msg('assistant', '● B reply');
+  const tornRow = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  for (const hdr of ['∴ Thought for 12s', '∴ Thinking · ~273 tokens', '∴ Thinking · 273 tokens', '∴ Reasoning:']) {
+    const s1 = harness();
+    let out = s1.accumulate([A, msg('thought', hdr)]);
+    out = s1.accumulate([tornRow]);
+    assert.deepEqual(Array.from(out, m => m.text), [A.text, hdr], `a torn frame never deletes the tail thought (${hdr})`);
+    const X = msg('user', '❯ X question');
+    const Y = msg('assistant', '● Y reply');
+    const s2 = harness();
+    out = s2.accumulate([X, Y, A, msg('thought', hdr)]);
+    out = s2.accumulate([X, Y]);
+    assert.deepEqual(Array.from(out, m => m.text), [X.text, Y.text, A.text, hdr],
+      `a scroll-back to an older window never deletes the tail thought (${hdr})`);
+    const s3 = harness();
+    out = s3.accumulate([A, msg('thought', hdr)]);
+    out = s3.accumulate([msg('user', '❯ Entirely new screen question'), msg('assistant', '● Entirely new screen reply')]);
+    assert.ok(out.some(m => m.text === hdr), `an unrelated screen advance keeps the settled thought (${hdr})`);
+  }
+  // An active transient header is also never stripped by a torn frame (fallback requires a clean frame).
+  const s4 = harness();
+  let o4 = s4.accumulate([A, msg('thought', '∴ Thinking…')]);
+  o4 = s4.accumulate([tornRow]);
+  assert.deepEqual(Array.from(o4, m => m.text), [A.text, '∴ Thinking…'], 'a torn frame never strips the transient tail header');
+  assert.ok(!o4.some(m => /iLeafe21/.test(m.text)), 'the torn frame is not recorded');
+  // A clean unrelated older frame preserves it too (no alignment -> no trim).
+  o4 = s4.accumulate([A]);
+  assert.deepEqual(Array.from(o4, m => m.text), [A.text], 'a clean frame aligned at A drops the transient header and yields one clean reply');
+});
+
+test('HAR-60: transient-header fallback delegates to the full matcher (Pass 2 + Pass 1b evidence) (R8 Gemini)', () => {
+  // (a) Pass 2: the top of A scrolls off (clipped leading fragment) on the same frame the tick T
+  // disappears and a new reply D paints. The fallback must align cand via Pass 2, not Pass 1 only.
+  const s = harness();
+  const A = msg('assistant', '● First answer line about the release\nSecond answer line about the release build');
+  const B = msg('user', '❯ B follow-up question');
+  const C = msg('assistant', '● C answer that is comfortably longer than twenty four chars');
+  const T = msg('thought', '∴ Thinking · ~1 tokens');
+  let out = s.accumulate([A, B, C, T]);
+  assert.equal(out.length, 4);
+  const clippedA = { role: 'text', lead: '', kind: 'text', clipped: true, text: '2 earlier lines hidden Second answer line about the release build' };
+  const D = msg('assistant', '● D new reply painted at the bottom after the tick vanished');
+  out = s.accumulate([clippedA, B, C, D]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text],
+    'clipped leading fragment aligns via Pass 2: tick dropped, B/C not duplicated, D appended once');
+  // (b) Pass 1b: an interior >=24-char message grows on the same frame the transient tick disappears
+  // and a new tail message follows.
+  const s2 = harness();
+  const Q = msg('user', '❯ question before the grown answer');
+  const Cg = msg('assistant', '● C answer that is comfortably longer');
+  let o2 = s2.accumulate([Q, Cg, T]);
+  assert.equal(o2.length, 3);
+  const Cg2 = msg('assistant', '● C answer that is comfortably longer than twenty four chars');
+  const E = msg('assistant', '● E new tail reply after the grown answer');
+  o2 = s2.accumulate([Q, Cg2, E]);
+  assert.deepEqual(Array.from(o2, m => m.text), [Q.text, Cg2.text, E.text],
+    'interior growth + new tail aligns via Pass 1b: tick dropped, grown answer updated in place, E appended');
+  // The settle-preservation invariants still hold: a scroll-back does not align cand and keeps the tick.
+  const s3 = harness();
+  let o3 = s3.accumulate([A, B, C, T]);
+  o3 = s3.accumulate([A]);   // older window; Pass 2/1b do not apply, cand does not align
+  assert.deepEqual(Array.from(o3, m => m.text), [A.text, B.text, C.text, T.text],
+    'a scroll-back keeps the recorded transient tick and the rest of history');
+});
+
+test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
+  const s = harness();
+  s.accumulate([msg('assistant', '● Approval')]);
+  let out = s.accumulate([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
+  assert.deepEqual(Array.from(out, m => m.text), ['● Approval', '● Phone'],
+    'two distinct short turns are both kept');
+  // "● Leaf" and "● Leaf 21's" share an opening shorter than the 24-char proof floor: never fused.
+  s.accumulate([msg('user', 'x')]);
+  out = s.accumulate([msg('user', 'x'), msg('assistant', "● Leaf 21's")]);
+  const before = out.slice();
+  out = s.accumulate([msg('user', 'x'), msg('assistant', '● Leaf 21\'s'), msg('assistant', '● Leaf')]);
+  assert.equal(out.filter(m => /Leaf/.test(m.text)).length, 2, 'a short fragment is not merged into a longer message');
+  assert.ok(out.length >= before.length);
+});
+
+test('HAR-60: repairHistory joins fragments and drops ticks but never deletes recorded turns', () => {
+  const s = harness();
+  const polluted = [];
+  for (let i = 0; i < 20; i++) polluted.push(...clone(STORE_FRAME));
+  // NO content-based dedupe: 20 frames of 5 entries become 20 × 4 = 80 messages (each frame's dot tick
+  // dropped and its split Leaf reply joined once). Repetition alone is ambiguous, never deleted.
+  const out = s.MuxThreads.repairHistory(polluted);
+  assert.equal(out.length, 80, `each frame cleaned, none deleted; got ${out.length}`);
+  assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 20, 'every recorded Leaf reply is kept');
+  assert.match(out[0].text, /^● Leaf 21's fixed-build simulator run got approved/,
+    'the fragment and its continuation are one reply again after repair');
+  const twoShort = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
+  assert.equal(twoShort.length, 2, 'genuinely distinct short assistant messages stay separate');
+});
+
+test('HAR-60: repairHistory preserves legitimate repeated single turns (no key-membership deletion)', () => {
+  const s = harness();
+  const out = s.MuxThreads.repairHistory([
+    msg('user', '❯ Continue'), msg('assistant', '● A message one'),
+    msg('user', '❯ Continue'), msg('assistant', '● B message two'),
+  ]);
+  assert.equal(out.length, 4, 'User Continue -> A -> User Continue -> B keeps both Continue turns');
+  const yes = s.MuxThreads.repairHistory([
+    msg('user', '❯ yes'), msg('assistant', '● ok'), msg('user', '❯ yes'), msg('assistant', '● done later'),
+  ]);
+  assert.equal(yes.length, 4, 'repeated short user confirmations are preserved');
+  const tools = s.MuxThreads.repairHistory([
+    msg('tool', '⎿  $ npm test\nPASS'), msg('tool', '⎿  $ git status\nclean'),
+    msg('tool', '⎿  $ npm test\nPASS'), msg('tool', '⎿  $ git status\nmodified'),
+  ]);
+  assert.equal(tools.length, 4, 'a repeated tool command with different surrounding output is not frame pollution');
+  const pairs = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
+  assert.equal(pairs.length, 2);
+  // ANY repeated turn/exchange is ambiguous by content alone and is preserved, however many times
+  // (Dot R3: four genuine Continue -> OK exchanges must not collapse, and chronology is never reordered).
+  const exchange = [msg('user', '❯ Continue'), msg('assistant', '● OK')];
+  for (const n of [2, 3, 4, 6]) {
+    const rep = [];
+    for (let i = 0; i < n; i++) rep.push(msg('user', '❯ Continue'), msg('assistant', '● OK'));
+    const outRep = s.MuxThreads.repairHistory(rep);
+    assert.equal(outRep.length, n * 2, `Continue -> OK repeated ${n}x keeps every turn in order`);
+    assert.deepEqual(Array.from(outRep, m => m.text), rep.map(m => m.text));
+  }
+  const window4 = [];
+  for (let i = 0; i < 4; i++) window4.push(msg('user', '❯ A'), msg('assistant', '● B'), msg('tool', '⎿  C'));
+  assert.equal(s.MuxThreads.repairHistory(window4).length, 12, 'a repeated 3-message window keeps every turn');
+});
+
+// HAR-60: live rows captured from tab-2bf8 (209x51) while the agent streamed. The TUI splits ONE
+// assistant reply into separate "● ..." text blocks around its presentation-only thinking tick:
+//   row 35 "● v1.4" / row 37 "∴ Thinking · ~1 tokens" / row 40 "  ." / row 41 "● consolidated spec ..."
+// which rendered as a bare "v1.4"/"Leaf" bubble plus a Thinking group. These are the exact row shapes.
+const row = (text, wrapped = false, i = 0) => ({ i, text, wrapped });
+test('HAR-60: segmenter joins an assistant reply split around a tiny thinking tick (live rows)', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const rows = [
+    row('● The fresh', false, 2),
+    row('', false, 3),
+    row('∴ Thinking · ~1 tokens', true, 4),
+    row('', false, 5),
+    row('  .', false, 6),
+    row('', false, 7),
+    row('● Orange review (morihitorii /u/1, Neon High) returned BLOCKER. The review found real issues in the spec:', true, 8),
+    row('  - 4 blockers: personal USK derivation/Freenet base64 not normative.', true, 10),
+  ];
+  const msgs = T.segment(rows);
+  assert.equal(msgs.length, 1, `one joined assistant message, got ${JSON.stringify(Array.from(msgs, m => m.role + ':' + m.text.slice(0, 30)))}`);
+  assert.equal(msgs[0].role, 'assistant');
+  assert.match(msgs[0].text, /^● The fresh Orange review \(morihitorii \/u\/1, Neon High\) returned BLOCKER/);
+  assert.match(msgs[0].text, /4 blockers: personal USK derivation/, 'the continuation body survives the join');
+
+  const second = T.segment([
+    row('● v1.4', false, 35),
+    row('', false, 36),
+    row('∴ Thinking · ~1 tokens', false, 37),
+    row('', false, 38),
+    row('  .', false, 39),
+    row('', false, 40),
+    row('● consolidated spec is in place (version-history header + precedence header lines 3-4).', false, 41),
+    row('  Vectors are regenerating.', false, 42),
+  ]);
+  assert.equal(second.length, 1);
+  assert.match(second[0].text, /^● v1\.4 consolidated spec is in place/);
+  assert.match(second[0].text, /Vectors are regenerating\./);
+
+  // Exact store-row shape: the "Leaf 21's" fragment + the 1-token tick + the continuation reply.
+  const third = T.segment([
+    row("● Leaf 21's", false, 0),
+    row('', false, 1),
+    row('∴ Thinking · ~1 tokens', false, 2),
+    row('', false, 3),
+    row('  .', false, 4),
+    row('', false, 5),
+    row('● fixed-build simulator run got approved with a real mint and is being verified now.', false, 6),
+  ]);
+  assert.equal(third.length, 1);
+  assert.match(third[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
+
+  // The joined frame then accumulates cleanly on every repaint (nothing torn or repeated).
+  let out = s.accumulate(T.segment(rows));
+  out = s.accumulate(T.segment(rows));
+  assert.equal(out.length, 1, 'a repaint of the joined frame does not append it again');
+});
+
+test('HAR-60: genuinely distinct short assistant messages and non-dot thoughts are not joined', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  // Plain neighbours with NO thinking tick between them are two real turns, never one split reply.
+  const two = T.segment([row('● Approval', false, 0), row('● Phone', false, 1)]);
+  assert.deepEqual(Array.from(two, m => m.text), ['● Approval', '● Phone']);
+  const two1 = T.segment([row('● Phone', false, 0), row('● Build 76 just passed its live simulator join.', false, 1)]);
+  assert.equal(two1.length, 2, 'a truthful "Phone" then "Build 76 ..." pair stays two messages');
+  // Any real words in the thought are reasoning, however short: never bridge them or drop them.
+  const words = T.segment([
+    row('● Leaf', false, 0),
+    row('∴ Thinking · ~4 tokens', false, 1),
+    row('  Do not deploy', false, 2),
+    row('● is confirmed server-side.', false, 3),
+  ]);
+  assert.equal(words.filter(m => m.role === 'thought').length, 1, 'the short real thought is preserved');
+  assert.match(words.find(m => m.role === 'thought').text, /Do not deploy/);
+  assert.equal(words.filter(m => m.role === 'assistant').length, 2, 'a non-dot thought does not join two replies');
+  // A substantively large thought between two assistant messages is real reasoning: never bridge it.
+  const substantial = T.segment([
+    row('● Leaf', false, 0),
+    row('∴ Thinking · ~273 tokens', false, 1),
+    row('', false, 2),
+    row('  Phone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight', false, 3),
+    row('● Something else entirely', false, 4),
+  ]);
+  assert.equal(substantial.filter(m => m.role === 'thought').length, 1, 'the real thought stays');
+  assert.equal(substantial.filter(m => m.role === 'assistant').length, 2, 'a substantive thought does not join two replies');
+  // A tool message blocks the join even around a tiny tick.
+  const withTool = T.segment([
+    row('● Approval', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('  .', false, 2),
+    row('⎿  $ npm test', false, 3),
+    row('● is confirmed server-side.', false, 4),
+  ]);
+  assert.equal(withTool.filter(m => m.role === 'assistant').length, 2, 'a tool between fragments blocks the join');
+  assert.equal(withTool.filter(m => m.role === 'tool').length, 1);
+});
+
+test('HAR-60: thoughtBody unifies header forms and never turns a header-only thought into a body', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const k = (role, text) => T.canonicalKey({ role, text });
+  assert.equal(k('thought', '∴ Thinking…'), k('thought', '∴ Thinking · ~5 tokens'),
+    'header-only forms (no metrics yet vs metrics) share one header key');
+  assert.equal(k('thought', '∴ Thinking…\n\nBody text here'), k('thought', '∴ Thinking · ~5 tokens\n\nBody text here'),
+    'the same thought body keys identically before and after metrics appear');
+  assert.equal(k('thought', '∴ Thought for 3s'), k('thought', '∴ Thought for 5s'));
+  assert.equal(k('thought', '∴ Thought for 1m 23s'), k('thought', '∴ Thought for 5s'), 'multi-unit durations strip whole');
+  assert.equal(k('thought', '∴ Thinking · ~2 tokens  1. Check the value'),
+    k('thought', '∴ Thinking · ~2 tokens\n\n1. Check the value'), 'an inline numeric body keeps its "1."');
+  // "∴ Thinking…\n\n." is the tick and must be dropped, not recorded as a body.
+  const r = s.MuxThreads.mergeHistory([], [{ role: 'thought', text: '∴ Thinking…\n\n.' }], { keep: 2000, keepChars: 1000000, nextId: () => 't' });
+  assert.equal(r.msgs.length, 0, 'a dot tick under the no-metrics header is still dropped');
+  // Header-only thoughts: ONLY tiny-token ticks may bridge a fragment join. "Thought for 3s", "Thinking…"
+  // and high-token collapsed headers are real thoughts: preserved and blocking.
+  const hf = T.segment([
+    row('● Reply 1', false, 0),
+    row('∴ Thought for 12s', false, 1),
+    row('● Reply 2', false, 2),
+  ]);
+  assert.equal(hf.filter(m => m.role === 'thought').length, 1, 'a collapsed "Thought for 12s" is preserved');
+  assert.equal(hf.filter(m => m.role === 'assistant').length, 2, 'a collapsed thought blocks the fragment join');
+  const hiTok = T.segment([
+    row('● Reply 1', false, 0),
+    row('∴ Thinking · ~273 tokens', false, 1),
+    row('● Reply 2', false, 2),
+  ]);
+  assert.equal(hiTok.filter(m => m.role === 'thought').length, 1, 'a collapsed high-token Thinking header stays');
+  assert.equal(hiTok.filter(m => m.role === 'assistant').length, 2, 'a high-token collapsed header blocks the join');
+  const plainHdr = T.segment([row('● Reply 1', false, 0), row('∴ Thinking…', false, 1), row('● Reply 2', false, 2)]);
+  assert.equal(plainHdr.filter(m => m.role === 'thought').length, 1, 'header-only "Thinking…" is preserved');
+  assert.equal(plainHdr.filter(m => m.role === 'assistant').length, 2, 'header-only "Thinking…" blocks the join');
+  const tinyHdr = T.segment([
+    row('● Reply 1', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('● Reply 2', false, 2),
+  ]);
+  assert.equal(tinyHdr.filter(m => m.role === 'assistant').length, 1, 'a header-only tiny-token tick is ephemeral and joins');
+});
+
+test('HAR-60: a clean-history older window and a scroll-back never truncate real history', () => {
+  const s = harness();
+  const A = msg('user', '❯ A question'); const B = msg('assistant', '● B answer');
+  const C = msg('user', '❯ C question'); const D = msg('assistant', '● D answer');
+  let out = s.accumulate([A, B, C, D]);
+  assert.equal(out.length, 4);
+  // The viewport scrolls up to the older [A, B] window: it is already recorded in order, so it is a no-op.
+  out = s.accumulate([A, B]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text],
+    'a clean scrolled-back older window must not delete the newer recorded turns');
+  // A well-formed new screen with no overlap is appended as recorded history, and a later scroll-back to
+  // the older [A,B] window must NOT delete it (Dot counterexample [A,B] -> [C,D] -> [A,B]).
+  const U1 = msg('assistant', '● Unmatched frame text one');
+  const U2 = msg('assistant', '● Unmatched frame text two');
+  out = s.accumulate([U1, U2]);
+  assert.equal(out.length, 6, 'a well-formed unmatched new screen is recorded whole');
+  out = s.accumulate([A, B]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text, U1.text, U2.text],
+    'a scroll-back to an older window never deletes recorded history');
+  assert.ok(out.some(m => /Unmatched frame text two/.test(m.text)), 'the recorded new screen is retained');
+});
+
+test('HAR-60: two short unrelated prefix pairs do not trigger a rewind', () => {
+  const s = harness();
+  const A = msg('assistant', '● Leaf'); const B = msg('assistant', '● Phone');
+  let out = s.accumulate([A, B]);            // verified baseline
+  out = s.accumulate([msg('assistant', '● Interleaved unmatched frame')]);
+  assert.equal(out.length, 3);
+  // Live carries short prefixes of A and B (a 4-char prefix match is only valid for the true live tail):
+  // the interior slot must not match "● Leaf" -> "● Leaf 21's ..." and rewrite the recorded pair.
+  const longA = msg('assistant', "● Leaf 21's report is long enough to be a different message");
+  const longB = msg('assistant', '● Phone Build 76 is a different second message');
+  out = s.accumulate([longA, longB]);
+  assert.equal(out.length, 5, 'the recorded pair and unmatched turn are kept; the new frame appends');
+  assert.ok(out.some(m => m.text === '● Leaf'), 'the recorded "● Leaf" turn is not rewritten');
+  assert.ok(out.some(m => /Interleaved unmatched frame/.test(m.text)), 'the earlier turn is kept');
+  assert.equal(out.filter(m => m.text === longA.text).length, 1, 'the new frame appended exactly once');
+});
+
+test('HAR-60: reconcileHistory joins pre-HAR-60 local fragments before aligning with the repaired server', () => {
+  const s = harness();
+  const serverMsg = Object.assign(msg('assistant', "● Leaf 21's fixed-build simulator run got approved with a real mint and is being verified now."), { id: 's0' });
+  const localRaw = [
+    Object.assign(msg('assistant', "● Leaf 21's"), { id: 10 }),
+    Object.assign(msg('thought', '∴ Thinking · ~1 tokens\n\n.'), { id: 11 }),
+    Object.assign(msg('assistant', '● fixed-build simulator run got approved with a real mint and is being verified now.'), { id: 12 }),
+    Object.assign(msg('user', '❯ next'), { id: 13 }),
+  ];
+  const r = s.MuxThreads.reconcileHistory([serverMsg], localRaw, { nextId: () => 'n' + Math.random() });
+  assert.equal(r.msgs.length, 2, 'local fragment pair is joined before alignment, so it matches the server reply');
+  assert.equal(r.msgs[0].role, 'assistant');
+  assert.match(r.msgs[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
+  assert.equal(r.orphans.length, 0, 'no spurious orphans from an unjoined local fragment');
+  assert.equal(r.msgs[1].text, '❯ next');
+});

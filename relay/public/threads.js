@@ -53,7 +53,7 @@
     return SPINNER.test(t) || SPINNER_DOT_RE.test(t);
   }
   // Explicit thought-trace headers emitted by agent TUIs.
-  var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:))/i;
+  var THOUGHT_HEADER = /^\s*(?:(?:\u2234|\ud83d\udcad)\s*\S*|(?:[\u23fa\u25cf\u25cb]\s+)?(?:Thinking(?:\u2026|\.\.\.|:|\s*[\u00b7.:]\s*~?\s*\d|\s*~?\s*\d+\s*(?:tokens?|tok\/s|s|m|h|total)\b)|Thought\s+for\s+\d|Reasoning:))/i;
   // Tool invocation headers (e.g. "⏺ Bash(ping -n 3 host)", "● Update(main.cpp)").
   var TOOLCALL_RE = /^\s*[\u23fa\u25cf\u25cb]\s+(?:(?:Bash|Read|Edit|Update|Write|MultiEdit|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|NotebookEdit|TodoWrite|ListDir|ViewFile|RunCommand|Search)\b|[A-Z][A-Za-z0-9_.-]{1,32}\()/;
   // The tool leaders (and thought marker ∴) are allowed to sit slightly indented; every other leader must be at column 0.
@@ -576,6 +576,8 @@
       if (/(?:…|\.\.\.)?\s*\d+\s+earlier lines hidden/i.test(m.text)) m.clipped = true;
       m.index = n;
     }
+    out = joinAssistantFragments(out);
+    for (var jn = 0; jn < out.length; jn++) out[jn].index = jn;
     return out.filter(function (m) { return m.text !== ''; });
   }
 
@@ -853,15 +855,70 @@
     if (v === 'fetching' || v === 'fetched') return 'fetch';
     return v;
   }
+  // HAR-60: the thought's BODY, whichever way the TUI wrapped its header on this repaint. The header
+  // ("∴ Thinking · ~N tokens") is chrome: the same thought shows as "∴ Thinking · ~2 tokens\n\nreport."
+  // one frame and "∴ Thinking · ~2 tokens    report." (body on the header line) the next. Keying on the
+  // text after the header unifies both; an empty body leaves only the header for the __hdr__ key.
+  // One unified header strip for EVERY prefixed form (glyph or not): "Thinking…", "Thinking · ~N tokens",
+  // "Thinking: body", "Thought for 3s" / "Thought for 1m 23s", "Reasoning: body". Metric counters require
+  // a unit so an inline numeric body ("∴ Thinking · ~2 tokens  1. Check") keeps its "1.".
+  function stripThoughtHeaderLine(ln) {
+    var s = String(ln || '');
+    // Optional bullet leader ([●⏺○] + space) is accepted BEFORE either a ∴/💭 marker or a bare header
+    // ("● Thinking…", "● Thought for 3s", "⏺ Reasoning:", "● ∴ Thinking…"), so bullet-led thoughts keep
+    // the same body/canonical key as their glyph-less and ∴ forms across ticks/transitions.
+    var lead = /^\s*(?:[●⏺○]\s+)?/.exec(s);
+    var rest = s.slice(lead ? lead[0].length : 0);
+    var glyphThought = /^(?:\u2234|\ud83d\udcad)\s*/.exec(rest);
+    var headerLike = /^(?:Thinking(?:\u2026|\.\.\.|:|\s*[·.:]\s*~?\s*\d|\s*~?\s*\d+\s*(?:tokens?|tok\/s|s|m|h|total)\b)|Thought\s+for\s+\d|Reasoning:)/i.test(rest);
+    if (glyphThought) {
+      s = rest.slice(glyphThought[0].length);
+    } else if (headerLike) {
+      s = rest;   // bullet-led or glyph-less header
+    } else {
+      return ln;   // an ordinary body line (or a bullet-led non-header line)
+    }
+    s = s.replace(/^\s+/, '');   // headers may be indented (detection allows leading whitespace)
+    var t = /^Thinking(?:\u2026|\.\.\.|:)?/i.exec(s);
+    if (t) {
+      s = s.slice(t[0].length);
+      var metric = /^(?:\s*[·.:]?\s*~?\s*\d+(?:\.\d+)?\s*(?:tokens?|tok\/s|s|m|h|left|total)\b)+/i;
+      var m = metric.exec(s);
+      if (m) s = s.slice(m[0].length);
+      return s;
+    }
+    var tf = /^Thought\s+for\s+(?:\d+(?:\.\d+)?\s*[smh]\b(?:\s*\d+\s*[smh]\b)*)/i.exec(s);
+    if (tf) return s.slice(tf[0].length);
+    var rr = /^Reasoning:/i.exec(s);
+    if (rr) return s.slice(rr[0].length);
+    return s;   // glyph followed by ordinary body text
+  }
+  function thoughtBody(text) {
+    var t = String(text || '');
+    var lines = t.split('\n');
+    var seenHeader = false;
+    var out = [];
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (!seenHeader) {
+        var stripped = stripThoughtHeaderLine(ln);
+        if (stripped !== ln) { seenHeader = true; ln = stripped; }
+      }
+      out.push(ln);
+    }
+    return collapseWs(out.join(' '));
+  }
   function canonicalKey(m) {
     var role = (m && m.role) || 'text';
     var text = String((m && m.text) || '');
     if (role === 'thought') {
-      var lines = text.split('\n');
-      var body = collapseWs(lines.slice(1).join(' '));
+      var body = thoughtBody(text);
       if (body) return 'thought|' + body;
-      var hdr = collapseWs(stripLeadGlyph(lines[0] || ''));
-      hdr = hdr.replace(/\b\d+(?:\.\d+)?\s*(?:s|m|h|tokens?|tok\/s|left)\b/gi, '').replace(/\s+/g, ' ').trim();
+      var hdr = collapseWs(stripLeadGlyph((text.split('\n')[0]) || ''));
+      hdr = hdr.replace(/\b\d+(?:\.\d+)?\s*(?:s|m|h|tokens?|tok\/s|left|total)\b/gi, '')
+               .replace(/~?\s*[·.:]\s*~?/g, ' ')
+               .replace(/(?:\u2026|\.\.\.)+/g, '')
+               .replace(/\s+/g, ' ').trim();
       return 'thought|__hdr__|' + hdr;
     }
     var norm = collapseWs(stripLeadGlyph(text));
@@ -873,8 +930,7 @@
     var role = (m && m.role) || 'text';
     var text = String((m && m.text) || '');
     if (role === 'thought') {
-      var lines = text.split('\n');
-      var body = collapseWs(lines.slice(1).join(' '));
+      var body = thoughtBody(text);
       if (body) return body;
     }
     return collapseWs(stripLeadGlyph(text)).replace(/(?:…|\.\.\.)$/, '');
@@ -911,20 +967,39 @@
       var rHdr = rk.indexOf('thought|__hdr__|') === 0, lHdr = lk.indexOf('thought|__hdr__|') === 0;
       if (rHdr !== lHdr) return true;
     }
-    // Prefix extension is only safe for the still-open tail message of a streamable role; interior
-    // settled messages must match their full substantive content (canonical key) exactly.
+    // Prefix extension is only safe for the still-open tail message of a streamable role; settled messages
+    // match their full substantive content (canonical key) exactly - EXCEPT for a streamable message whose
+    // repaint clipped its tail mid-word (HAR-60: "…JoinedLibra" vs "…JoinedLibrary at head /93…"): one
+    // normalised text being a prefix of the other proves the same slot when the shared opening is at least
+    // PREFIX_KIN_MIN characters (a bare "● Leaf" / "● Leaf 21's" is far too short to match this way).
     var a = textForMatch(recMsg), b = textForMatch(liveMsg);
     var streamable = rr === 'assistant' || rr === 'thought' || rr === 'tool' || rr === 'status';
     if (opts && opts.isTail && streamable) {
       if (a && b) {
         if (a === b) return true;
-        var shorter = a.length <= b.length ? a : b, longer = a.length <= b.length ? b : a;
-        if (shorter.length >= 4 && longer.indexOf(shorter) === 0) return true;
+        var shorterT = a.length <= b.length ? a : b, longerT = a.length <= b.length ? b : a;
+        if (shorterT.length >= 4 && longerT.indexOf(shorterT) === 0) return true;
       }
     }
+    if (streamable && prefixKin(a, b)) return true;
     if (rr === 'assistant' && progressFamily(recMsg.text || '') && progressFamily(recMsg.text || '') === progressFamily(liveMsg.text || '')) return true;
     if (opts && opts.isHead && rr === 'text' && !liveMsg.lead && b.length >= 16 && a.indexOf(b) >= 0) return true;
     return false;
+  }
+  var PREFIX_KIN_MIN = 24;
+  var REANCHOR_WINDOW = 400;
+  function prefixKin(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    var shorter = a.length <= b.length ? a : b, longer = a.length <= b.length ? b : a;
+    if (shorter.length < PREFIX_KIN_MIN) return false;
+    if (longer.indexOf(shorter) !== 0) return false;
+    // A clipped repaint stops MID-WORD ("…JoinedLibra" vs "…JoinedLibrary at head /93…"). Require the
+    // cut to land inside a word: two distinct settled replies that share a 24+ char opening up to a
+    // space boundary ("● Fix the sound every frame now" vs "● Fix the sound every frame now and more")
+    // are not proof of the same slot; a mid-word cut is the specific clipping shape HAR-60 repairs.
+    var last = shorter.charAt(shorter.length - 1), next = longer.charAt(shorter.length);
+    return /[A-Za-z0-9]/.test(last) && /[A-Za-z0-9]/.test(next);
   }
   // Streaming growth: the live copy is strictly an extension of the recorded copy. Safe to update in
   // place even when the message is not the tail (e.g. a run-summary status follows the reply).
@@ -968,7 +1043,82 @@
     if (!m || !String(m.text || '').trim()) return null;
     if (isTransientSpinner(m)) return null;
     if (isSpinnerDebris(m)) return null;
+    // HAR-60: a thought whose whole body is a dot ("∴ Thinking · ~1 tokens\n\n.") is a live TUI tick,
+    // not something the reader needs - it only ever produced noise bubbles.
+    if ((m.role || 'text') === 'thought') {
+      var tb = thoughtBody(m.text);
+      if (tb && tb.length <= 3 && tb.replace(/[.\s…·]+/g, '').length === 0) return null;
+    }
     return m;
+  }
+  // HAR-60: the streaming TUI splits ONE assistant reply into separate "● ..." text blocks around its
+  // presentation-only thinking tick ("∴ Thinking · ~1 tokens" whose body is just ".") whenever the model
+  // emits text -> thinking -> text in the same response. Live rows caught it mid-stream: "● v1.4" then
+  // the tick then "● consolidated spec is in place ...", which rendered as bare "Leaf"/"Leaf 21's"/"v1.4"
+  // bubbles plus repeated Thinking groups. ONLY a body-less or dot-only tick counts as ephemeral: any
+  // real words - however short ("report.", "Do not deploy") - are reasoning and stay, blocking the join.
+  // Tiny-token threshold for a header-only thinking tick ("∴ Thinking · ~1 tokens").
+  var EPHEMERAL_MAX_TOKENS = 8;
+  function thoughtTokenCount(text) {
+    // The tilde is optional: TUIs emit both "~273 tokens" and "273 tokens".
+    var m = /~?\s*(\d+(?:\.\d+)?)\s*tokens?\b/i.exec(String(text || ''));
+    return m ? Number(m[1]) : NaN;
+  }
+  function isEphemeralThought(m) {
+    if (!m || (m.role || 'text') !== 'thought') return false;
+    var tb = thoughtBody(m.text);
+    if (!tb) {
+      // Header-only: ONLY a genuine tiny-token tick is ephemeral. "∴ Thinking…", "∴ Thought for 3s" and
+      // collapsed high-token headers ("~273 tokens") are real thoughts and block fragment joins.
+      var c = thoughtTokenCount(m.text);
+      return isFinite(c) && c <= EPHEMERAL_MAX_TOKENS;
+    }
+    return tb.length <= 3 && tb.replace(/[.\s…·]+/g, '').length === 0;
+  }
+  // A header-only thought that is a TRANSIENT streaming placeholder rather than a completed collapsed
+  // thought: a tiny-token tick (<= 8) or an active "Thinking…"/"Thinking:" header with no token count.
+  // "Thought for Ns", "Reasoning:" and counted collapsed headers ("Thinking · ~273 tokens") are settled
+  // thoughts and are never treated as transient.
+  function isTransientStreamingHeader(m) {
+    if (!m || (m.role || 'text') !== 'thought' || thoughtBody(m.text)) return false;
+    if (isEphemeralThought(m)) return true;
+    var t = String(m.text || '');
+    if (/Thought\s+for\s+\d/i.test(t) || /Reasoning:/i.test(t)) return false;
+    if (isFinite(thoughtTokenCount(t))) return false;
+    return /Thinking/i.test(t);
+  }
+  // HAR-60: assistant-fragment join. Join two assistant messages ONLY when ephemeral thinking ticks are
+  // the ONLY thing between them (after HAR-60 drops those ticks they are adjacent). A substantive
+  // thought, a tool/toolcall, a user/peer turn, or two plain neighbours with no tick at all keeps them
+  // separate ("● Approval" then "● Phone" is two turns, not one split reply).
+  function joinAssistantFragments(msgs) {
+    var out = [], i = 0;
+    while (i < msgs.length) {
+      var m = msgs[i];
+      if (!m || (m.role || 'text') !== 'assistant') { out.push(m); i++; continue; }
+      // A torn message is never a join candidate: its glyph is fused to the next render's text.
+      if (isTornMessage(m)) { out.push(m); i++; continue; }
+      var work = m, j = i + 1;
+      for (;;) {
+        var k = j, ticks = 0;
+        while (k < msgs.length && isEphemeralThought(msgs[k])) { ticks++; k++; }
+        if (!ticks || k >= msgs.length) break;
+        var cont = msgs[k];
+        if (!cont || (cont.role || 'text') !== 'assistant') break;
+        if (isTornMessage(cont)) break;   // never strip/join a garbled continuation
+        var rest = String(cont.text || '').replace(/^[ \t]*[●⏺○]\s*/, '').replace(/^[ \t]+/, '');
+        if (!rest.trim()) break;
+        var joined = String(work.text || '').replace(/[ \t]+$/, '') + ' ' + rest;
+        var upd = { text: joined, kind: blockKind(joined) };
+        if (Array.isArray(work.lines)) upd.lines = joined.split('\n');
+        if (work.clipped || cont.clipped) upd.clipped = true;
+        work = Object.assign({}, work, upd);
+        j = k + 1;
+      }
+      out.push(work);
+      i = j;
+    }
+    return out;
   }
   function safeUpdateMessage(target, incoming) {
     var t = String(target.text || ''), i = String(incoming.text || '');
@@ -1006,6 +1156,46 @@
     }
     return cut ? msgs.slice(cut) : msgs;
   }
+  // HAR-60: repair a stored history NON-DESTRUCTIVELY. Repeated turns are ambiguous (a genuine
+  // Continue -> OK exchange repeated four times is indistinguishable from frame pollution by content
+  // alone), so repairHistory NEVER deletes a message by key, count or repetition. It only:
+  //   1. joins assistant fragments split around a tiny thinking tick (same rule as a fresh frame), and
+  //   2. drops presentation-only transient chrome (spinner debris, dot-only 1-token ticks).
+  // A polluted legacy store is cleaned by an explicit archive+reset of its file, not guessed here.
+  // repairHistory does NOT persist anything itself; thread-store backs up the raw store (verified)
+  // before writing a changed result.
+  function repairHistory(msgs) {
+    if (!Array.isArray(msgs)) return [];
+    // Join stored assistant fragments BEFORE sanitize drops their dot tick, so the persisted store is
+    // treated exactly like a fresh frame ("● Leaf 21's" + tick + "● fixed-build ...").
+    var raw = [];
+    for (var r = 0; r < msgs.length; r++) {
+      if (msgs[r] && String(msgs[r].text || '').trim()) raw.push(msgs[r]);
+    }
+    raw = joinAssistantFragments(raw);
+    var out = [];
+    for (var c = 0; c < raw.length; c++) {
+      var m = sanitizeMessage(raw[c]);
+      if (!m) continue;
+      out.push(m);
+    }
+    out._dropped = msgs.length - out.length;
+    return out;
+  }
+  // Does a later frame corroborate a frame that was held pending (it had NO overlap with the record)?
+  // Positive evidence only: an EXACT canonical-key match of a substantive message (>= 24 chars), or an
+  // exact contiguous run of >= 2 canonical keys.
+  // A frame painted mid-repaint interleaves two renders: a role glyph is immediately followed by the
+  // other render's character instead of its usual space ("●iLeafe21'sour screen", "→ePeer replydfrom").
+  // No well-formed message does that (a glyph is always followed by a space or end of line).
+  function isTornMessage(m) {
+    var t = String((m && m.text) || '').replace(/^\s+/, '');
+    return /^[●⏺○∴💭⎿❯→✻▪▸][^\s]/u.test(t);
+  }
+  function isTornFrame(live) {
+    for (var i = 0; i < live.length; i++) if (isTornMessage(live[i])) return true;
+    return false;
+  }
   function mergeHistory(rec, rawLive, opts) {
     opts = opts || {};
     var keep = opts.keep || 2000;
@@ -1026,83 +1216,174 @@
       var lm = sanitizeMessage(raw[li]);
       if (lm) live.push(lm);
     }
+    // Torn-frame messages are never recorded from a single observation: they are staged on a
+    // non-serialized _pending list for reference only and never pre-appended to the record. A clean
+    // live frame is always merged against the ORIGINAL recorded history (see below).
+    var pending = [];
+    if (Array.isArray(srcRec._pending)) {
+      for (var pi = 0; pi < srcRec._pending.length; pi++) {
+        var pm = sanitizeMessage(srcRec._pending[pi]);
+        if (pm) pending.push(pm);
+      }
+    }
     if (!live.length) {
       var trimmed0 = trimHistory(base, keep, keepChars);
       if (trimmed0.length !== base.length) changed = true;
+      if (pending.length) trimmed0._pending = pending.map(function (x) {
+        return { id: x.id, role: x.role || 'text', lead: x.lead || '', text: String(x.text || ''), kind: x.kind || 'text' };
+      });
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
     }
-    var R = base.length, M = live.length;
-    var found = { k: 0, liveStart: 0 };
-    // Pass 1: strict/normalized suffix-prefix (skip 0).
-    for (var k = Math.min(R, M); k >= 1; k--) {
-      var ok = true;
-      for (var i = 0; i < k; i++) {
-        if (!slotMatches(base[R - k + i], live[i], { isHead: i === 0, isTail: i === k - 1 })) { ok = false; break; }
+    // _pending is never pre-appended: a corroborating clean frame already carries those messages in
+    // their true position (pre-appending could destroy an overlap and duplicate the window).
+    pending = [];
+    var M = live.length;
+    function computeFound(bArr) {
+      var Rb = bArr.length;
+      var f = { k: 0, liveStart: 0 };
+      // Pass 1: strict/normalized suffix-prefix (skip 0).
+      for (var k = Math.min(Rb, M); k >= 1; k--) {
+        var ok = true;
+        for (var i = 0; i < k; i++) {
+          if (!slotMatches(bArr[Rb - k + i], live[i], { isHead: i === 0, isTail: i === M - 1 })) { ok = false; break; }
+        }
+        if (ok) { f = { k: k, liveStart: 0 }; break; }
       }
-      if (ok) { found = { k: k, liveStart: 0 }; break; }
-    }
-    // Pass 1b: one streaming-growth extension in an otherwise exact frame (reply is still being written
-    // even when a status line follows it). Only proven growth/continuity qualifies; arbitrary edits never do.
-    if (!found.k) {
-      for (var kg = Math.min(R, M); kg >= 1; kg--) {
-        var growIdx = -1, okG = true;
-        for (var ig = 0; ig < kg; ig++) {
-          if (slotMatches(base[R - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === kg - 1 })) continue;
-          if (growIdx < 0 && growthMatch(base[R - kg + ig], live[ig])) {
-            growIdx = ig; continue;
+      // Pass 1b: streaming-growth extensions in an otherwise exact frame. Growth in an INTERIOR slot
+      // needs BOTH a corroborating multi-slot window (kg >= 2) AND a substantive recorded body
+      // (>= 24 chars); only the true live tail may grow from a short prefix ("Working on it").
+      if (!f.k) {
+        for (var kg = Math.min(Rb, M); kg >= 1; kg--) {
+          var grew = 0, okG = true;
+          for (var ig = 0; ig < kg; ig++) {
+            if (slotMatches(bArr[Rb - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === M - 1 })) continue;
+            var tailSlot = ig === M - 1;
+            var canGrow = growthMatch(bArr[Rb - kg + ig], live[ig])
+              && (tailSlot || (kg >= 2 && textForMatch(bArr[Rb - kg + ig]).length >= PREFIX_KIN_MIN));
+            if (canGrow) { grew++; continue; }
+            okG = false; break;
           }
-          okG = false; break;
+          if (okG && grew > 0) { f = { k: kg, liveStart: 0 }; break; }
         }
-        if (okG && growIdx >= 0) { found = { k: kg, liveStart: 0 }; break; }
       }
+      // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
+      // proven to belong to the specific recorded message immediately before the aligned overlap.
+      if (!f.k && M >= 2 && isClippedFragment(live[0])) {
+        var fragText = clippedFragmentText(live[0]);
+        for (var k2 = Math.min(Rb, M - 1); k2 >= 1; k2--) {
+          var prevIdx = Rb - k2 - 1;
+          if (prevIdx < 0) continue;
+          var prevNorm = collapseWs(stripLeadGlyph(String((bArr[prevIdx] && bArr[prevIdx].text) || '')));
+          if (!fragText || fragText.length < 16 || prevNorm.indexOf(fragText) < 0) continue;
+          var ok2 = true;
+          for (var i2 = 0; i2 < k2; i2++) {
+            if (!slotMatches(bArr[Rb - k2 + i2], live[1 + i2], { isHead: i2 === 0, isTail: 1 + i2 === M - 1 })) { ok2 = false; break; }
+          }
+          if (!ok2) continue;
+          if (k2 === 1) {
+            var tailNorm = textForMatch(live[1]);
+            if (tailNorm.length < 24) continue;
+          }
+          f = { k: k2, liveStart: 1 };
+          break;
+        }
+      }
+      return f;
     }
-    // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
-    // proven to belong to the specific recorded message immediately before the aligned overlap.
-    if (!found.k && M >= 2 && isClippedFragment(live[0])) {
-      var fragText = clippedFragmentText(live[0]);
-      for (var k2 = Math.min(R, M - 1); k2 >= 1; k2--) {
-        var prevIdx = R - k2 - 1;
-        if (prevIdx < 0) continue;
-        var prevNorm = collapseWs(stripLeadGlyph(String((base[prevIdx] && base[prevIdx].text) || '')));
-        if (!fragText || fragText.length < 16 || prevNorm.indexOf(fragText) < 0) continue;
-        var ok2 = true;
-        for (var i2 = 0; i2 < k2; i2++) {
-          if (!slotMatches(base[R - k2 + i2], live[1 + i2], { isHead: i2 === 0, isTail: i2 === k2 - 1 })) { ok2 = false; break; }
+    var R = base.length;
+    var found = computeFound(base);
+    // P1a: a header-only TRANSIENT streaming thought at the recorded TAIL ("∴ Thinking · ~1 tokens",
+    // "∴ Thinking…") is captured before its body/dot paints; when a later frame no longer carries it,
+    // suffix-prefix overlap would fail at k=0 and append the WHOLE screen again. Runs only as a FALLBACK
+    // after the unmodified base failed every pass AND the live frame is not torn: strip trailing
+    // transient streaming headers and adopt the trimmed base ONLY when it actually aligns with live
+    // (suffix-prefix k >= 1) or empties an all-header-only base. Settled collapsed thoughts
+    // ("∴ Thought for 12s", "∴ Thinking · ~273 tokens", "Reasoning:") are never treated as transient,
+    // so torn frames, scroll-backs and unrelated screens never delete recorded thoughts.
+    if (!found.k && !isTornFrame(live)) {
+      var hdrStart = base.length;
+      while (hdrStart > 0 && isTransientStreamingHeader(base[hdrStart - 1])) hdrStart--;
+      if (hdrStart < base.length) {
+        var cand = base.slice(0, hdrStart);
+        // Delegate to the full matcher: Pass 1, Pass 1b's kg>=2 + >=24-char growth proof, and Pass 2's
+        // clipped-leading-fragment provenance all still return k = 0 on scroll-backs/unrelated frames.
+        var candFound = cand.length ? computeFound(cand) : { k: 0, liveStart: 0 };
+        if (cand.length === 0 || candFound.k > 0) {
+          base = cand;
+          R = base.length;
+          changed = true;
+          found = candFound;
         }
-        if (!ok2) continue;
-        if (k2 === 1) {
-          var tailNorm = textForMatch(live[1]);
-          if (tailNorm.length < 24) continue;
-        }
-        found = { k: k2, liveStart: 1 };
-        break;
       }
     }
     var out = base.slice();
-    var updated = 0, appended = 0;
+    var updated = 0, appended = 0, staged = null;
+    function stageMsg(sm) {
+      if (!staged) staged = [];
+      staged.push({ id: sm.id != null ? sm.id : nextId(), role: sm.role || 'text', lead: sm.lead || '', text: String(sm.text || ''), kind: sm.kind || 'text' });
+    }
     if (found.k) {
       for (var iu = 0; iu < found.k; iu++) {
         var idx = R - found.k + iu;
         var src = live[found.liveStart + iu];
+        if (isTornMessage(src)) continue;   // torn text never overwrites a recorded slot
         var upm = safeUpdateMessage(out[idx], src);
         if (upm !== out[idx]) { out[idx] = upm; updated++; }
       }
       for (var ia = found.liveStart + found.k; ia < M; ia++) {
         var nm = live[ia];
+        // Torn-frame guard BEFORE committing new messages: a garbled remainder is held pending, never
+        // appended, even when the frame had a valid suffix-prefix overlap. STOP at the first torn slot
+        // (break, not continue): appending a later clean message past a skipped garbled one would leave
+        // a gap in out and make the next clean frame fail to overlap (duplicating the whole frame).
+        if (isTornMessage(nm)) { stageMsg(nm); break; }
         out.push({ id: nm.id != null ? nm.id : nextId(), role: nm.role || 'text', lead: nm.lead || '', text: String(nm.text || ''), kind: nm.kind || 'text' });
         appended++;
       }
-    } else {
-      for (var ja = 0; ja < M; ja++) {
-        var nm2 = live[ja];
-        out.push({ id: nm2.id != null ? nm2.id : nextId(), role: nm2.role || 'text', lead: nm2.lead || '', text: String(nm2.text || ''), kind: nm2.kind || 'text' });
+    } else if (R === 0) {
+      // First observation of an empty record: it IS the baseline (torn messages are still never recorded;
+      // stop at the first torn slot so the recorded prefix stays gap-free).
+      for (var b0 = 0; b0 < M; b0++) {
+        var bm = live[b0];
+        if (isTornMessage(bm)) { stageMsg(bm); break; }
+        out.push({ id: bm.id != null ? bm.id : nextId(), role: bm.role || 'text', lead: bm.lead || '', text: String(bm.text || ''), kind: bm.kind || 'text' });
         appended++;
+      }
+    } else {
+      // No overlap. Ignore a frame when it is an EXACT contiguous run already recorded (same canonical
+      // keys in order) - a repeated or scrolled-back window carries nothing new. Otherwise hold it
+      // PENDING instead of writing it; nothing recorded is ever deleted or rewritten on speculation.
+      var allKnown = false;
+      if (R > 0 && M > 0 && M <= R) {
+        var scanFrom = Math.max(0, R - REANCHOR_WINDOW);
+        for (var sp = R - M; sp >= scanFrom; sp--) {
+          var same = true;
+          for (var si2 = 0; si2 < M; si2++) {
+            if (canonicalKey(base[sp + si2]) !== canonicalKey(live[si2])) { same = false; break; }
+          }
+          if (same) { allKnown = true; break; }
+        }
+      }
+      if (!allKnown) {
+        if (isTornFrame(live)) {
+          // A torn frame is never written into the record on one observation: held PENDING, discarded
+          // unless the next frame corroborates it slot by slot. History is never deleted/truncated.
+          for (var ja = 0; ja < M; ja++) stageMsg(live[ja]);
+        } else {
+          // A well-formed new observation with no overlap is a genuine new screen/window: append it whole.
+          for (var jb = 0; jb < M; jb++) {
+            var nm3 = live[jb];
+            out.push({ id: nm3.id != null ? nm3.id : nextId(), role: nm3.role || 'text', lead: nm3.lead || '', text: String(nm3.text || ''), kind: nm3.kind || 'text' });
+            appended++;
+          }
+        }
       }
     }
     var trimmed = trimHistory(out, keep, keepChars);
     if (trimmed.length !== out.length) changed = true;
     if (updated || appended) changed = true;
-    return { msgs: trimmed, changed: changed, overlap: found.k, liveStart: found.liveStart, appended: appended, updated: updated };
+    if (staged) trimmed._pending = staged;
+    return { msgs: trimmed, changed: changed, overlap: found.k, liveStart: found.liveStart, appended: appended, updated: updated, staged: staged ? staged.length : 0 };
   }
   // Reconcile the relay's authoritative history with what this page observed while it was open. They are
   // independent observations: the relay may be ahead, the page may hold an older prefix the relay missed,
@@ -1115,8 +1396,11 @@
     var server = [], local = [];
     var sarr = Array.isArray(serverRaw) ? serverRaw : [];
     var larr = Array.isArray(localRaw) ? localRaw : [];
-    for (var si = 0; si < sarr.length; si++) { var sm = sanitizeMessage(sarr[si]); if (sm) server.push(sm); }
-    for (var li = 0; li < larr.length; li++) { var lm = sanitizeMessage(larr[li]); if (lm) local.push(lm); }
+    // repairHistory runs the fragment join BEFORE sanitize (which drops the dot tick), so both sides must
+    // be handed the RAW lists - pre-sanitizing here would strip local tick thoughts first and leave a
+    // pre-HAR-60 local list unjoined while the repaired server is joined, breaking alignment.
+    server = repairHistory(sarr);
+    local = repairHistory(larr);
     if (!server.length) return { msgs: local, orphans: [], overlap: 0, direction: 'local-only' };
     if (!local.length) return { msgs: server, orphans: [], overlap: 0, direction: 'server-only' };
     function strictPair(a, b) { return canonicalKey(a) === canonicalKey(b); }
@@ -1406,6 +1690,7 @@
     stripGatewayFooterLines: stripGatewayFooterLines,
     canonicalKey: canonicalKey,
     mergeHistory: mergeHistory,
+    repairHistory: repairHistory,
     reconcileHistory: reconcileHistory,
     classify: classify,
     bufferKind: bufferKind,
