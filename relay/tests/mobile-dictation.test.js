@@ -163,6 +163,7 @@ test('dictation revisions that rewrite the phrase replace the tail instead of ap
       { op: 'input', inputType: 'insertText', data: interim, isComposing: false, v: interim },
       { op: 'input', inputType: 'insertText', data: revised, isComposing: false, v: revised },
     ]);
+    await waitFor(() => inputSince(host, mark).includes('as you can see'), 'the revision reaches the host');
     const sent = inputSince(host, mark);
     assert.equal(field, revised, 'the field holds the last revision');
     assert.equal(applyBytes('', sent), revised,
@@ -186,6 +187,7 @@ test('a dictation commit that rewrites the phrase from a stale baseline also rep
       { op: 'input', inputType: 'insertCompositionText', data: revised, isComposing: true, v: revised },
       { type: 'compositionend', data: revised },
     ]);
+    await waitFor(() => inputSince(host, mark).includes('prompt bar'), 'the commit reaches the host');
     const sent = inputSince(host, mark);
     assert.equal(field, revised, 'the field holds the committed revision');
     assert.equal(applyBytes('', sent), revised,
@@ -209,6 +211,7 @@ test('a reset with no shared prefix still re-anchors instead of deleting (HAR-24
       { op: 'value', v: '' },
       { op: 'input', inputType: 'insertText', data: ' ', isComposing: false, v: ' ' },
     ]);
+    await waitFor(() => inputSince(host, before).length > 0, 'the reset insert reaches the host');
     const out = inputSince(host, before);
     assert.equal(sent, ' ', 'the field holds only the new insert');
     assert.ok(!out.includes('\x7f'), `a reset insert must not emit backspaces; got ${JSON.stringify(out)}`);
