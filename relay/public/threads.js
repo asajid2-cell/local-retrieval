@@ -1164,26 +1164,35 @@
   // A frame painted mid-repaint interleaves two renders: a role glyph is immediately followed by the
   // other render's character instead of its usual space ("●iLeafe21'sour screen", "→ePeer replydfrom").
   // No well-formed message does that (a glyph is always followed by a space or end of line).
+  function isTornMessage(m) {
+    var t = String((m && m.text) || '').replace(/^\s+/, '');
+    return /^[●⏺○∴💭⎿❯→✻▪▸][^\s]/.test(t);
+  }
   function isTornFrame(live) {
-    for (var i = 0; i < live.length; i++) {
-      var t = String((live[i] && live[i].text) || '').replace(/^\s+/, '');
-      if (/^[●⏺○∴💭⎿❯→✻▪▸][^\s]/.test(t)) return true;
-    }
+    for (var i = 0; i < live.length; i++) if (isTornMessage(live[i])) return true;
     return false;
   }
-  function corroboratedByPending(pending, live) {
+  // Per-slot corroboration of a pending frame by a later live frame: a pending slot is proven only when
+  // (a) an exact canonical-key equal live message is substantive (>= 24 chars), or (b) it belongs to an
+  // exact contiguous canonical-key run of >= 2 keys aligned in live. A torn slot beside one intact
+  // message is NOT proven and is discarded; the intact slot alone is committed.
+  function pendingCorroboration(pending, live) {
+    var flags = [];
+    for (var z = 0; z < pending.length; z++) flags.push(false);
     for (var i = 0; i < pending.length; i++) {
+      if (isTornMessage(pending[i])) continue;
       var pk = canonicalKey(pending[i]);
       for (var j = 0; j < live.length; j++) {
         if (canonicalKey(live[j]) !== pk) continue;
-        if (textForMatch(pending[i]).length >= PREFIX_KIN_MIN) return true;
+        if (textForMatch(pending[i]).length >= PREFIX_KIN_MIN) flags[i] = true;
         var k = 0;
         while (i + k < pending.length && j + k < live.length
+               && !isTornMessage(pending[i + k]) && !isTornMessage(live[j + k])
                && canonicalKey(pending[i + k]) === canonicalKey(live[j + k])) k++;
-        if (k >= 2) return true;
+        if (k >= 2) for (var t = 0; t < k; t++) flags[i + t] = true;
       }
     }
-    return false;
+    return flags;
   }
   function mergeHistory(rec, rawLive, opts) {
     opts = opts || {};
@@ -1205,10 +1214,10 @@
       var lm = sanitizeMessage(raw[li]);
       if (lm) live.push(lm);
     }
-    // A frame with NO overlap is not written to the record straight away: it is held PENDING on the
+    // Torn-frame messages are NEVER written to the record on observation: they are held PENDING on the
     // returned array (non-serialized, ignored by JSON). A torn/transient repaint disappears on the next
-    // observation and is discarded; a genuine new screen is corroborated by the next frame and committed.
-    // Recorded history is therefore NEVER truncated or rewritten by a later frame.
+    // observation and is discarded; only slots a later clean frame independently corroborates are
+    // promoted. Recorded history is never truncated or rewritten by a later frame.
     var pending = [];
     if (Array.isArray(srcRec._pending)) {
       for (var pi = 0; pi < srcRec._pending.length; pi++) {
@@ -1225,12 +1234,14 @@
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
     }
     if (pending.length) {
-      if (!isTornFrame(live) && corroboratedByPending(pending, live)) {
+      if (!isTornFrame(live)) {
+        var pflags = pendingCorroboration(pending, live);
         for (var cp = 0; cp < pending.length; cp++) {
+          if (!pflags[cp]) continue;   // promote ONLY independently corroborated slots
           var cm = pending[cp];
           base.push({ id: cm.id != null ? cm.id : nextId(), role: cm.role || 'text', lead: cm.lead || '', text: String(cm.text || ''), kind: cm.kind || 'text' });
+          changed = true;
         }
-        changed = true;
       }
       pending = [];
     }
@@ -1285,22 +1296,31 @@
     }
     var out = base.slice();
     var updated = 0, appended = 0, staged = null;
+    function stageMsg(sm) {
+      if (!staged) staged = [];
+      staged.push({ id: sm.id != null ? sm.id : nextId(), role: sm.role || 'text', lead: sm.lead || '', text: String(sm.text || ''), kind: sm.kind || 'text' });
+    }
     if (found.k) {
       for (var iu = 0; iu < found.k; iu++) {
         var idx = R - found.k + iu;
         var src = live[found.liveStart + iu];
+        if (isTornMessage(src)) continue;   // torn text never overwrites a recorded slot
         var upm = safeUpdateMessage(out[idx], src);
         if (upm !== out[idx]) { out[idx] = upm; updated++; }
       }
       for (var ia = found.liveStart + found.k; ia < M; ia++) {
         var nm = live[ia];
+        // Torn-frame guard BEFORE committing new messages: a garbled remainder is held pending, never
+        // appended, even when the frame had a valid suffix-prefix overlap.
+        if (isTornMessage(nm)) { stageMsg(nm); continue; }
         out.push({ id: nm.id != null ? nm.id : nextId(), role: nm.role || 'text', lead: nm.lead || '', text: String(nm.text || ''), kind: nm.kind || 'text' });
         appended++;
       }
     } else if (R === 0) {
-      // First observation of an empty record: it IS the baseline.
+      // First observation of an empty record: it IS the baseline (torn messages are still never recorded).
       for (var b0 = 0; b0 < M; b0++) {
         var bm = live[b0];
+        if (isTornMessage(bm)) { stageMsg(bm); continue; }
         out.push({ id: bm.id != null ? bm.id : nextId(), role: bm.role || 'text', lead: bm.lead || '', text: String(bm.text || ''), kind: bm.kind || 'text' });
         appended++;
       }
@@ -1322,12 +1342,8 @@
       if (!allKnown) {
         if (isTornFrame(live)) {
           // A torn frame is never written into the record on one observation: held PENDING, discarded
-          // unless the next frame corroborates it. Recorded history is never deleted or truncated.
-          staged = [];
-          for (var ja = 0; ja < M; ja++) {
-            var nm2 = live[ja];
-            staged.push({ id: nm2.id != null ? nm2.id : nextId(), role: nm2.role || 'text', lead: nm2.lead || '', text: String(nm2.text || ''), kind: nm2.kind || 'text' });
-          }
+          // unless the next frame corroborates it slot by slot. History is never deleted/truncated.
+          for (var ja = 0; ja < M; ja++) stageMsg(live[ja]);
         } else {
           // A well-formed new observation with no overlap is a genuine new screen/window: append it whole.
           for (var jb = 0; jb < M; jb++) {

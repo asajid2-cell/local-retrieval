@@ -570,6 +570,38 @@ test('HAR-60: a torn frame does not poison the tail - held pending, discarded wh
   assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'one Leaf bubble, not two');
 });
 
+test('HAR-60: a torn pending frame promotes only the independently corroborated slots (R3 Dot)', () => {
+  const s = harness();
+  const baseline = msg('user', '❯ baseline question');
+  let out = s.accumulate([baseline]);
+  assert.equal(out.length, 1);
+  const intact = msg('assistant', '● Intact message that is long enough to corroborate later by key');
+  const garbled = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  out = s.accumulate([intact, garbled]);   // torn frame with no overlap -> held pending
+  assert.equal(out.length, 1, 'a torn frame is pending, nothing recorded');
+  out = s.accumulate([intact]);            // next clean frame corroborates ONLY the intact message
+  assert.equal(out.length, 2, 'only the corroborated intact message is promoted');
+  assert.ok(out.some(m => m.text === intact.text), 'the intact message is recorded');
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the garbled slot beside it is never promoted');
+});
+
+test('HAR-60: a torn frame with a valid overlap never appends its garbled remainder (R3 Dot)', () => {
+  const s = harness();
+  const base = msg('assistant', '● Valid recorded reply');
+  let out = s.accumulate([base]);
+  const garbled = msg('assistant', '→ePeer replydfromiLeaf 137: ingest-2ic');
+  out = s.accumulate([base, garbled]);     // valid overlap k=1, torn remainder
+  assert.equal(out.length, 1, 'the garbled remainder is held pending, not appended');
+  assert.ok(!out.some(m => /replydfrom/i.test(m.text)), 'no torn text enters the record');
+  out = s.accumulate([base]);              // clean frame returns -> pending discarded
+  assert.equal(out.length, 1, 'clean frame discards the pending torn remainder');
+  assert.ok(!out.some(m => /replydfrom/i.test(m.text)));
+  // The corroborated overlap is still recorded normally when the tail is well formed.
+  const next = msg('assistant', '● Next clean reply appended after the recorded one');
+  out = s.accumulate([base, next]);
+  assert.equal(out.length, 2, 'a clean extension of the overlap appends normally');
+});
+
 test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
   const s = harness();
   s.accumulate([msg('assistant', '● Approval')]);
