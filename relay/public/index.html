@@ -3751,11 +3751,11 @@ hardenHelperTextarea();
 // stopPropagation, and xterm never sees the event at all. Special keys (Enter/Escape/Tab/arrows/Ctrl chords)
 // are left to xterm untouched — we only own plain text and the Android keyCode-229 "Unidentified" soft-key
 // events. Desktop is untouched (on() is false, nothing is stopped). Opt out with ?legacyinput=1.
-let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null;
+let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null, _taPreEditEv=null, _taPreEditAt=0;
 let mobileDeltaInstalled=false;
 const _mobileDeltaOn = !/[?&]legacyinput=1/.test(location.search);
 function resetTaDelta(clear){
-  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null;
+  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0;
   if(clear){ try{ const h=$('#term').querySelector('.xterm-helper-textarea'); if(h) h.value=''; }catch(e){} }
 }
 // A delta is an EDIT, and the event says which edit it was. Diffing the field alone cannot tell a real
@@ -3775,9 +3775,8 @@ const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
 // ("hello" -> "Hello" on auto-capitalisation, auto-punctuation, or a corrected word) looks like a lost
 // baseline, so the deletions are dropped and the new word is APPENDED - the host line becomes "helloHello".
-function taFlushDelta(h, ev, trusted){
+function taFlushDelta(h, ev, trusted, preEdit){
   const v = h.value || '', prev = _taLast;
-  const preEdit = _taPreEdit; _taPreEdit = null;
   const inputType = (ev && ev.inputType) || '';
   let cp=0; const L=Math.min(v.length, prev.length);
   while(cp<L && v.charCodeAt(cp)===prev.charCodeAt(cp)) cp++;
@@ -3794,11 +3793,13 @@ function taFlushDelta(h, ev, trusted){
   // insertText inputType (operator 2026-12-31: "voice typing directly into the prompt bar just duplicates
   // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. It takes four
   // facts together to accept it as a rewrite: the field still shares a prefix with the baseline (cp > 0),
-  // the PRE-EDIT field was the baseline itself (_taPreEdit === prev - the edit is being applied to the
-  // text the forwarder already sent, not to a silently reset field), the event's data IS the whole new
-  // field (ev.data === v), and the rewrite does not shrink the field (v.length > prev.length). A silent
-  // reset followed by typing - even a longer phrase that happens to start with the stale baseline's first
-  // chars - has a pre-edit value that is not the baseline, so it stays on the append-only re-anchor
+  // the PRE-EDIT field was the baseline itself (the edit is being applied to the text the forwarder
+  // already sent, not to a silently reset field), the event's data IS the whole new field (ev.data === v),
+  // and the rewrite does not shrink the field (v.length > prev.length). The pre-edit value is only usable
+  // as evidence when it comes from the beforeinput that IMMEDIATELY precedes this edit and was not canceled
+  // (see the input listener: one-shot, fresh, uncanceled). A silent reset followed by typing - even a
+  // longer phrase that happens to start with the stale baseline's first chars - has a pre-edit value that
+  // is not the baseline (or no usable evidence at all), so it stays on the append-only re-anchor
   // (the HAR-24 DEL-burst guard).
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
     const dictationRewrite = cp > 0 && preEdit === prev && ev && typeof ev.data === 'string' && ev.data === v && v.length > prev.length;
@@ -3852,7 +3853,7 @@ function installMobileInputDelta(){
     // text, so a non-empty field is the case this trust is for.
     const trusted = _taComposingFromBaseline && (h.value||'').length > 0;
     _taComposingFromBaseline=false;
-    taFlushDelta(h, ev, trusted);
+    taFlushDelta(h, ev, trusted, null);
     _taCommittedValue=h.value||'';
     _taCommittedAt=Date.now();
     ev.stopPropagation();
@@ -3861,12 +3862,22 @@ function installMobileInputDelta(){
   // dictation re-transcription path in taFlushDelta) is only accepted when that pre-edit state is still
   // the baseline the forwarder recorded; if the field was silently cleared behind our back the pre-edit
   // value is NOT the baseline ('' or a fresh line), so the diverging insert stays an append-only re-anchor.
+  // The snapshot is evidence for ONE edit only: the input listener consumes it on every path (including its
+  // early returns), it is discarded when the beforeinput was canceled (defaultPrevented) and it expires.
+  const TA_PREEDIT_TTL_MS = 500;
   document.addEventListener('beforeinput', ev=>{
     if(!mine(ev)) return;
     _taPreEdit = h.value || '';
+    _taPreEditEv = ev;
+    _taPreEditAt = Date.now();
   }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;
+    // Consume the pre-edit snapshot FIRST, on every input path: it can only describe the edit that
+    // immediately follows its own (uncanceled, fresh) beforeinput. Anything else - a canceled beforeinput,
+    // a stale capture, an input with no beforeinput at all - leaves no usable evidence and fails closed.
+    const freshPreEdit = (_taPreEdit !== null && _taPreEditEv && !_taPreEditEv.defaultPrevented && Date.now()-_taPreEditAt < TA_PREEDIT_TTL_MS) ? _taPreEdit : null;
+    _taPreEdit = null; _taPreEditEv = null; _taPreEditAt = 0;
     // The browser's own commit of a composition is NOT a paste: it is the same text the compositionend
     // above already forwarded, and clearing the field for it would lose the dictated line (and make the
     // next projection re-send it). It falls through to the normal delta/commit-suppression path below.
@@ -3881,7 +3892,7 @@ function installMobileInputDelta(){
       return;
     }
     _taCommittedValue='';
-    taFlushDelta(h, ev);
+    taFlushDelta(h, ev, false, freshPreEdit);
     ev.stopPropagation();
   }, true);
   document.addEventListener('keydown', ev=>{

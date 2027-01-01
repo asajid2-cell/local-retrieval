@@ -208,6 +208,60 @@ test('a longer, same-prefix insertion after a silent reset stays an append-only 
   });
 });
 
+// HAR-53 PR #28 review (Dot Round 3): the pre-edit snapshot is evidence for ONE edit only. A canceled
+// beforeinput (defaultPrevented), or a snapshot an input never followed, must not be consumed by a later
+// input that arrives with no beforeinput of its own after a silent reset.
+test('a canceled or expired beforeinput snapshot never authorises a dictation rewrite (HAR-53 r6)', async t => {
+  await withPhone(t, async ({ host, page }) => {
+    await page.evaluate(() => resetTaDelta(true));
+    const mark = host.messages.length;
+    await dictate(page, [{ op: 'input', inputType: 'insertText', data: 'hello', isComposing: false, v: 'hello' }]);
+    await waitFor(() => inputSince(host, mark).includes('hello'), 'the baseline reaches the host');
+    const before = host.messages.length;
+    const field = await page.evaluate(() => {
+      const h = document.querySelector('#term .xterm-helper-textarea');
+      // a beforeinput the page CANCELS - its snapshot must not survive as edit evidence
+      const cancel = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'x' });
+      h.dispatchEvent(cancel); cancel.preventDefault();
+      // the field is cleared silently, then one insert arrives with NO beforeinput of its own
+      h.value = '';
+      const typed = 'heyy there';
+      h.value = typed;
+      const input = new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: typed });
+      Object.defineProperty(input, 'inputType', { value: 'insertText' });
+      h.dispatchEvent(input);
+      return h.value;
+    });
+    await waitFor(() => inputSince(host, before).length > 0, 'the insert reaches the host');
+    const out = inputSince(host, before);
+    assert.equal(field, 'heyy there', 'the field holds the new utterance');
+    assert.ok(!out.includes('\x7f'), `a canceled pre-edit snapshot must not authorise deletes; got ${JSON.stringify(out)}`);
+    assert.equal(applyBytes('hello', out), 'helloheyy there', 'the new utterance is appended to the stale line');
+    // An orphan beforeinput (never followed by an input) expires: a later input after a silent reset gets
+    // no usable evidence either.
+    const before2 = host.messages.length;
+    const typed2 = 'hey there';
+    await page.evaluate(typed2 => new Promise(res => {
+      const h = document.querySelector('#term .xterm-helper-textarea');
+      const orphan = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'x' });
+      h.dispatchEvent(orphan);
+      setTimeout(() => {
+        h.value = '';
+        h.value = typed2;
+        const input = new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: typed2 });
+        Object.defineProperty(input, 'inputType', { value: 'insertText' });
+        h.dispatchEvent(input);
+        res(null);
+      }, 700);
+    }), typed2);
+    await waitFor(() => inputSince(host, before2).length > 0, 'the expiring insert reaches the host');
+    const out2 = inputSince(host, before2);
+    assert.ok(!out2.includes('\x7f'), `an expired pre-edit snapshot must not authorise deletes; got ${JSON.stringify(out2)}`);
+    assert.equal(applyBytes('helloheyy there', out2), 'helloheyy there' + typed2,
+      'the new utterance is appended to the stale line');
+  });
+});
+
 test('a reset with no shared prefix still re-anchors instead of deleting (HAR-24 rule unchanged)', async t => {
   await withPhone(t, async ({ host, page }) => {
     await page.evaluate(() => resetTaDelta(true));
