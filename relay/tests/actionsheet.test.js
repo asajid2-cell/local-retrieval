@@ -821,6 +821,112 @@ test('a reload with the keyboard still up does not drop kb-open (iOS 26.4.2)', a
     'a real dismissal turns kb-open off');
 });
 
+test('a keyboard rise on the terminal prompt defers the shell height write (HAR-53 r6)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  // Resting sample at the 14 Pro layout height: the shell is 699px, kb-open off.
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  // The terminal prompt (xterm's helper textarea) holds focus, as after a tap on the prompt line.
+  await page.evaluate(() => document.querySelector('#term .xterm-helper-textarea').focus());
+  assert.equal(await helperFocused(page), true, 'the terminal prompt holds focus');
+  const before = await page.evaluate(() => document.getElementById('app').style.height);
+  // The keyboard rises to 385 of the 699 layout. Dispatch and read in the SAME task, the way the page's own
+  // resize listener runs: iOS Safari blurs the focused helper textarea when the shell height changes
+  // synchronously inside this event, so the write must be deferred out of it (measured on the 14 Pro,
+  // iOS 26.4.2: rsz kb=1 -> focusout ~20 ms later -> keyboard closed). kb-open still engages synchronously.
+  const immediate = await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 385, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 699, configurable: true });
+    Object.defineProperty(document.documentElement, 'clientHeight', { value: 699, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    return {
+      appH: document.getElementById('app').style.height,
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+      focused: document.activeElement && document.activeElement.classList.contains('xterm-helper-textarea'),
+    };
+  });
+  assert.equal(immediate.kbOpen, true, 'kb-open still engages synchronously in the resize event');
+  assert.equal(immediate.appH, before, 'the shell height write is deferred out of the resize event');
+  assert.equal(immediate.focused, true, 'focus stays on the terminal prompt');
+  await page.waitForTimeout(60);
+  assert.equal(await page.evaluate(() => document.getElementById('app').style.height), before,
+    'the write waits past the keyboard settle (the blur lands a frame after the resize)');
+  await page.waitForTimeout(320);
+  const settled = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+  }));
+  assert.equal(settled.appH, '385px', 'the shell is then sized to the visible height');
+  assert.equal(settled.kbOpen, true, 'kb-open stays on');
+  assert.equal(await helperFocused(page), true, 'the prompt keeps focus through the deferred write');
+  // Dismissal while the prompt is still focused: kb-open turns off at once and the restore write applies
+  // after the same settle.
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(60);
+  const dismissing = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+  }));
+  assert.equal(dismissing.kbOpen, false, 'a real dismissal turns kb-open off immediately');
+  assert.equal(dismissing.appH, '385px', 'the restore write is deferred too');
+  await page.waitForTimeout(260);
+  assert.equal(await page.evaluate(() => document.getElementById('app').style.height), '699px',
+    'the shell is restored to the visible height after the settle');
+});
+
+test('a dismissal before the settle cancels the pending terminal shell height write', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  await page.evaluate(() => document.querySelector('#term .xterm-helper-textarea').focus());
+  // Keyboard rises and is dismissed again inside the settle window.
+  await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 385, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 699, configurable: true });
+    Object.defineProperty(document.documentElement, 'clientHeight', { value: 699, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    Object.defineProperty(vv, 'height', { value: 699, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForTimeout(320);
+  const st = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+  }));
+  assert.equal(st.kbOpen, false, 'the dismissal sample is the last word on kb-open');
+  assert.equal(st.appH, '699px', 'a pending 385px write must not land after the keyboard went away');
+});
+
+test('the Type prompt bar keeps the synchronous shell height write (HAR-53 r6)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await openSheet(page);   // opens on Type with #sheettext focused (the sheet prompt bar)
+  assert.equal(await textFocused(page), true, 'the sheet prompt bar holds focus');
+  const immediate = await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 504, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+    Object.defineProperty(document.documentElement, 'clientHeight', { value: 844, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    return {
+      appH: document.getElementById('app').style.height,
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+    };
+  });
+  assert.equal(immediate.kbOpen, true, 'kb-open engages');
+  assert.equal(immediate.appH, '504px',
+    'the sheet prompt bar path writes the shell height synchronously (verified live keeping focus on the 14 Pro)');
+  assert.equal(await textFocused(page), true, 'the sheet prompt bar keeps focus');
+});
+
 test('a reset Safari ignores is bounded per keyboard presentation and refills on the next one', async t => {
   const ctx = await boot(t); if (!ctx) return;
   const { page } = ctx;

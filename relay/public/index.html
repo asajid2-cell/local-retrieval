@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-31-har53-threads-composer-r5';</script>
+<script>window.__muxBuild='2026-12-31-har53-terminal-prompt-r6';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -3701,7 +3701,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-31-har53-threads-composer-r5';
+window.__muxBuild = window.__muxBuild || '2026-12-31-har53-terminal-prompt-r6';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -3751,11 +3751,11 @@ hardenHelperTextarea();
 // stopPropagation, and xterm never sees the event at all. Special keys (Enter/Escape/Tab/arrows/Ctrl chords)
 // are left to xterm untouched — we only own plain text and the Android keyCode-229 "Unidentified" soft-key
 // events. Desktop is untouched (on() is false, nothing is stopped). Opt out with ?legacyinput=1.
-let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0;
+let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null, _taPreEditEv=null, _taPreEditAt=0, _taPreEditType='', _taPreEditData=null;
 let mobileDeltaInstalled=false;
 const _mobileDeltaOn = !/[?&]legacyinput=1/.test(location.search);
 function resetTaDelta(clear){
-  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0;
+  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; _taPreEditType=''; _taPreEditData=null;
   if(clear){ try{ const h=$('#term').querySelector('.xterm-helper-textarea'); if(h) h.value=''; }catch(e){} }
 }
 // A delta is an EDIT, and the event says which edit it was. Diffing the field alone cannot tell a real
@@ -3766,14 +3766,16 @@ function resetTaDelta(clear){
 // "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fx" for the single character "x ".
 //
 // The rule: DELETES COME ONLY FROM A DELETE EVENT. For any insert-ish inputType the forwarder emits just the
-// inserted text and re-anchors the baseline; the only exception is a genuine replacement (autocorrect), where
-// the event's own replacementText says the earlier chars are being swapped rather than appended.
+// inserted text and re-anchors the baseline; the exception is a genuine replacement - an autocorrect
+// (insertReplacementText), a composition commit, or a dictation re-transcription (the whole new phrase in
+// ev.data, applied to the untouched baseline field, longer than it and still sharing its prefix) - where
+// the earlier chars are really being swapped rather than appended.
 const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // `trusted` marks an IME composition commit: at compositionend the field is the IME's own committed text,
 // and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
 // ("hello" -> "Hello" on auto-capitalisation, auto-punctuation, or a corrected word) looks like a lost
 // baseline, so the deletions are dropped and the new word is APPENDED - the host line becomes "helloHello".
-function taFlushDelta(h, ev, trusted){
+function taFlushDelta(h, ev, trusted, preEdit){
   const v = h.value || '', prev = _taLast;
   const inputType = (ev && ev.inputType) || '';
   let cp=0; const L=Math.min(v.length, prev.length);
@@ -3782,10 +3784,26 @@ function taFlushDelta(h, ev, trusted){
   let add = v.slice(cp);
   // An INSERT never deletes. If the field does not simply extend the baseline, the baseline was lost (a
   // reset, a blur) - so re-anchor to what is really in the field and send only the new text. A true
-  // replacement - an autocorrect input event, or a composition commit that started from the baseline -
-  // is the case where the earlier characters really are being swapped out.
+  // replacement - an autocorrect input event, a composition commit that started from the baseline, or a
+  // dictation re-transcription - is the case where the earlier characters really are being swapped out.
+  //
+  // DICTATION RE-TRANSCRIPTION IS A REWRITE, NOT A RESET. iOS dictation re-transcribes the whole utterance
+  // on every update: the field goes "this is me voice typing into the prom" -> "this is me, voice typing into
+  // the prompt bar as you can see" and the input event carries the FULL new phrase in ev.data with an
+  // insertText inputType (operator 2026-12-31: "voice typing directly into the prompt bar just duplicates
+  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. It takes four
+  // facts together to accept it as a rewrite: the field still shares a prefix with the baseline (cp > 0),
+  // the PRE-EDIT field was the baseline itself (the edit is being applied to the text the forwarder
+  // already sent, not to a silently reset field), the event's data IS the whole new field (ev.data === v),
+  // and the rewrite does not shrink the field (v.length > prev.length). The pre-edit value is only usable
+  // as evidence when it comes from the beforeinput that IMMEDIATELY precedes this edit and was not canceled
+  // (see the input listener: one-shot, fresh, uncanceled). A silent reset followed by typing - even a
+  // longer phrase that happens to start with the stale baseline's first chars - has a pre-edit value that
+  // is not the baseline (or no usable evidence at all), so it stays on the append-only re-anchor
+  // (the HAR-24 DEL-burst guard).
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
-    const replacing = trusted === true || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
+    const dictationRewrite = cp > 0 && preEdit === prev && ev && typeof ev.data === 'string' && ev.data === v && v.length > prev.length;
+    const replacing = trusted === true || dictationRewrite || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
     if(!replacing){
       logMobileInputEvent('delta-reanchor', { v, prev, inputType, dropped: back });
       back = 0;
@@ -3835,13 +3853,39 @@ function installMobileInputDelta(){
     // text, so a non-empty field is the case this trust is for.
     const trusted = _taComposingFromBaseline && (h.value||'').length > 0;
     _taComposingFromBaseline=false;
-    taFlushDelta(h, ev, trusted);
+    taFlushDelta(h, ev, trusted, null);
     _taCommittedValue=h.value||'';
     _taCommittedAt=Date.now();
     ev.stopPropagation();
   }, true);
+  // BEFOREINPUT records the field state the edit is about to be applied to. A rewrite of known text (the
+  // dictation re-transcription path in taFlushDelta) is only accepted when that pre-edit state is still
+  // the baseline the forwarder recorded; if the field was silently cleared behind our back the pre-edit
+  // value is NOT the baseline ('' or a fresh line), so the diverging insert stays an append-only re-anchor.
+  // The snapshot is evidence for ONE edit only: the input listener consumes it on every path (including its
+  // early returns), it is discarded when the beforeinput was canceled (defaultPrevented) and it expires.
+  const TA_PREEDIT_TTL_MS = 500;
+  document.addEventListener('beforeinput', ev=>{
+    if(!mine(ev)) return;
+    _taPreEdit = h.value || '';
+    _taPreEditEv = ev;
+    _taPreEditAt = Date.now();
+    _taPreEditType = ev.inputType || '';
+    _taPreEditData = (typeof ev.data === 'string') ? ev.data : null;
+    // An edit's beforeinput and input are dispatched in the SAME task. A capture that no input consumed by
+    // the end of that task is an orphan (a canceled edit, an IME probe) and is dropped, so a later input
+    // after a silent reset can never pick up a stale snapshot - within the TTL or after it.
+    setTimeout(()=>{ if(_taPreEditEv===ev){ _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; _taPreEditType=''; _taPreEditData=null; } }, 0);
+  }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;
+    // Consume the pre-edit snapshot FIRST, on every input path: it can only describe the edit that
+    // immediately follows its own (uncanceled, fresh) beforeinput. Anything else - a canceled beforeinput,
+    // a stale capture, an input with no beforeinput at all - leaves no usable evidence and fails closed.
+    const sameType = _taPreEditType === (ev.inputType || '');
+    const sameData = _taPreEditData === ((typeof ev.data === 'string') ? ev.data : null);
+    const freshPreEdit = (_taPreEdit !== null && _taPreEditEv && !_taPreEditEv.defaultPrevented && sameType && sameData && Date.now()-_taPreEditAt < TA_PREEDIT_TTL_MS) ? _taPreEdit : null;
+    _taPreEdit = null; _taPreEditEv = null; _taPreEditAt = 0; _taPreEditType = ''; _taPreEditData = null;
     // The browser's own commit of a composition is NOT a paste: it is the same text the compositionend
     // above already forwarded, and clearing the field for it would lose the dictated line (and make the
     // next projection re-send it). It falls through to the normal delta/commit-suppression path below.
@@ -3856,7 +3900,7 @@ function installMobileInputDelta(){
       return;
     }
     _taCommittedValue='';
-    taFlushDelta(h, ev);
+    taFlushDelta(h, ev, false, freshPreEdit);
     ev.stopPropagation();
   }, true);
   document.addEventListener('keydown', ev=>{
@@ -4992,6 +5036,7 @@ let pendingViewportKey='', pendingViewportCount=0, pendingViewportKeyAt=0, lastV
 let _lastViewportResizeAt=0;
 // Keyboard animation can emit viewport events every frame; repeat geometry would otherwise thrash the grid.
 let _lastViewportGeometry='';
+let _shellDeferTimer = 0, _shellDeferHeight = '';
 function terminalSurfaceVisible(){
   const host=$('#term');
   if(!host || !host.isConnected || host.offsetParent===null) return false;
@@ -5141,15 +5186,43 @@ function updateKeyboardInset(){
 }
 // The shell takes the visible height: vv.height when unzoomed, or innerHeight minus the keyboard inset when
 // pinch-zoomed (vv.height is divided by the pinched scale). Writes only on change, so repeat samples are free.
+// EXCEPT while the terminal's prompt owns focus: see the settle below.
 function syncShellHeight(inset, vv){
   const app=$('#app');
   if(!app || !vv || !(vv.height>0)) return;
   const zoomed = vv.scale > 1.01;
   const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
-  if(height!==_lastViewportGeometry){
-    _lastViewportGeometry=height;
-    app.style.height=height;
+  if(height===_lastViewportGeometry){
+    // Back to the applied height (a dismissal before the settle): drop any pending write.
+    if(_shellDeferTimer){ clearTimeout(_shellDeferTimer); _shellDeferTimer=0; _shellDeferHeight=''; }
+    return;
   }
+  if(isMobile() && termHasFocus()){ _shellDeferWrite(app, height); return; }
+  if(_shellDeferTimer){ clearTimeout(_shellDeferTimer); _shellDeferTimer=0; }
+  _shellDeferHeight='';
+  _lastViewportGeometry=height;
+  app.style.height=height;
+}
+// THE TERMINAL PROMPT'S KEYBOARD RISE MUST NOT RESIZE THE SHELL IN THE SAME TASK. Tapping the terminal
+// prompt focuses xterm's helper textarea and iOS raises the soft keyboard (a visualViewport 'resize').
+// Writing #app's height from inside that resize event makes iOS Safari blur the focused helper textarea a
+// frame later (measured on the iPhone 14 Pro, iOS 26.4.2, live r5: EV rsz kb=1 -> focusout -> kb=0, no JS
+// blur and no new focus target), and the keyboard closes as fast as it opened - the operator's "click on
+// the prompt bar, it doesn't pull up the keyboard". Measured ablations on the same device: the kb-open
+// class toggle alone does not blur, the xterm fit alone does not blur, the synchronous height write does,
+// and deferring the write past the keyboard settle (60 ms) keeps the keyboard up. So while the terminal's
+// helper textarea is the active field the write is debounced past the settle; the Type sheet's prompt bar
+// and the Threads composer keep the synchronous write that already holds their focus.
+const SHELL_HEIGHT_SETTLE_MS = 120;
+function _shellDeferWrite(app, height){
+  if(height===_shellDeferHeight) return;
+  _shellDeferHeight=height;
+  if(_shellDeferTimer) clearTimeout(_shellDeferTimer);
+  _shellDeferTimer=setTimeout(()=>{
+    _shellDeferTimer=0;
+    const h=_shellDeferHeight; _shellDeferHeight='';
+    if(h && h!==_lastViewportGeometry){ _lastViewportGeometry=h; app.style.height=h; }
+  }, SHELL_HEIGHT_SETTLE_MS);
 }
 
 // A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to
