@@ -1305,19 +1305,14 @@
       while (hdrStart > 0 && isTransientStreamingHeader(base[hdrStart - 1])) hdrStart--;
       if (hdrStart < base.length) {
         var cand = base.slice(0, hdrStart);
-        var aligned = cand.length === 0;
-        for (var ak = Math.min(cand.length, M); !aligned && ak >= 1; ak--) {
-          var okA = true;
-          for (var ai = 0; ai < ak; ai++) {
-            if (!slotMatches(cand[cand.length - ak + ai], live[ai], { isHead: ai === 0, isTail: ai === M - 1 })) { okA = false; break; }
-          }
-          if (okA) aligned = true;
-        }
-        if (aligned) {
+        // Delegate to the full matcher: Pass 1, Pass 1b's kg>=2 + >=24-char growth proof, and Pass 2's
+        // clipped-leading-fragment provenance all still return k = 0 on scroll-backs/unrelated frames.
+        var candFound = cand.length ? computeFound(cand) : { k: 0, liveStart: 0 };
+        if (cand.length === 0 || candFound.k > 0) {
           base = cand;
           R = base.length;
           changed = true;
-          found = computeFound(base);
+          found = candFound;
         }
       }
     }

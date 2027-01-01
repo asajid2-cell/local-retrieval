@@ -796,6 +796,41 @@ test('HAR-60: tail header-only thoughts survive torn frames, scroll-backs and sc
   assert.deepEqual(Array.from(o4, m => m.text), [A.text], 'a clean frame aligned at A drops the transient header and yields one clean reply');
 });
 
+test('HAR-60: transient-header fallback delegates to the full matcher (Pass 2 + Pass 1b evidence) (R8 Gemini)', () => {
+  // (a) Pass 2: the top of A scrolls off (clipped leading fragment) on the same frame the tick T
+  // disappears and a new reply D paints. The fallback must align cand via Pass 2, not Pass 1 only.
+  const s = harness();
+  const A = msg('assistant', '● First answer line about the release\nSecond answer line about the release build');
+  const B = msg('user', '❯ B follow-up question');
+  const C = msg('assistant', '● C answer that is comfortably longer than twenty four chars');
+  const T = msg('thought', '∴ Thinking · ~1 tokens');
+  let out = s.accumulate([A, B, C, T]);
+  assert.equal(out.length, 4);
+  const clippedA = { role: 'text', lead: '', kind: 'text', clipped: true, text: '2 earlier lines hidden Second answer line about the release build' };
+  const D = msg('assistant', '● D new reply painted at the bottom after the tick vanished');
+  out = s.accumulate([clippedA, B, C, D]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text],
+    'clipped leading fragment aligns via Pass 2: tick dropped, B/C not duplicated, D appended once');
+  // (b) Pass 1b: an interior >=24-char message grows on the same frame the transient tick disappears
+  // and a new tail message follows.
+  const s2 = harness();
+  const Q = msg('user', '❯ question before the grown answer');
+  const Cg = msg('assistant', '● C answer that is comfortably longer');
+  let o2 = s2.accumulate([Q, Cg, T]);
+  assert.equal(o2.length, 3);
+  const Cg2 = msg('assistant', '● C answer that is comfortably longer than twenty four chars');
+  const E = msg('assistant', '● E new tail reply after the grown answer');
+  o2 = s2.accumulate([Q, Cg2, E]);
+  assert.deepEqual(Array.from(o2, m => m.text), [Q.text, Cg2.text, E.text],
+    'interior growth + new tail aligns via Pass 1b: tick dropped, grown answer updated in place, E appended');
+  // The settle-preservation invariants still hold: a scroll-back does not align cand and keeps the tick.
+  const s3 = harness();
+  let o3 = s3.accumulate([A, B, C, T]);
+  o3 = s3.accumulate([A]);   // older window; Pass 2/1b do not apply, cand does not align
+  assert.deepEqual(Array.from(o3, m => m.text), [A.text, B.text, C.text, T.text],
+    'a scroll-back keeps the recorded transient tick and the rest of history');
+});
+
 test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
   const s = harness();
   s.accumulate([msg('assistant', '● Approval')]);
