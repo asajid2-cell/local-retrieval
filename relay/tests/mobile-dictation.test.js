@@ -120,6 +120,7 @@ test('a commit that rewrites the dictated word replaces it on the host, never ap
       { op: 'input', inputType: 'insertCompositionText', data: 'Hello', isComposing: true, v: 'Hello' },
       { type: 'compositionend', data: 'Hello' },
     ]);
+    await waitFor(() => inputSince(host, mark).includes('Hello'), 'the corrected word reaches the host');
     const sent = inputSince(host, mark);
     assert.equal(field, 'Hello', 'the field holds the keyboard\'s final text');
     assert.equal(applyBytes('', sent), 'Hello',
@@ -217,5 +218,25 @@ test('a reset with no shared prefix still re-anchors instead of deleting (HAR-24
     assert.ok(!out.includes('\x7f'), `a reset insert must not emit backspaces; got ${JSON.stringify(out)}`);
     assert.equal(applyBytes('hello world', out), 'hello world ', 'the stale line is extended, never eaten');
     assert.ok(inputSince(host, mark).length > 0);
+    // HAR-53 PR #28 review (Gemini Web Neon High): the reset insert can also START WITH the same character
+    // as the stale baseline (after an HAR-24 re-anchor the baseline even starts with a space). That shares a
+    // prefix (cp > 0) but its data is the single typed char, not a longer phrase - it must stay an
+    // append-only re-anchor, never a DEL burst.
+    const baseline2 = host.messages.length;
+    await dictate(page, [
+      { op: 'value', v: ' hello world' },
+      { op: 'input', inputType: 'insertText', data: ' hello world', isComposing: false, v: ' hello world' },
+    ]);
+    await waitFor(() => host.messages.slice(baseline2).some(m => m && m.t === 'i'), 'the second phrase reaches the host');
+    const before2 = host.messages.length;
+    const sent2 = await dictate(page, [
+      { op: 'value', v: '' },
+      { op: 'input', inputType: 'insertText', data: ' ', isComposing: false, v: ' ' },
+    ]);
+    await waitFor(() => inputSince(host, before2).length > 0, 'the same-first-char reset insert reaches the host');
+    const out2 = inputSince(host, before2);
+    assert.equal(sent2, ' ', 'the field holds only the new insert');
+    assert.ok(!out2.includes('\x7f'), `a same-first-char reset insert must not emit backspaces; got ${JSON.stringify(out2)}`);
+    assert.equal(applyBytes(' hello world', out2), ' hello world ', 'the stale line is extended, never eaten');
   });
 });

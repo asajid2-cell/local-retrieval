@@ -3767,9 +3767,9 @@ function resetTaDelta(clear){
 //
 // The rule: DELETES COME ONLY FROM A DELETE EVENT. For any insert-ish inputType the forwarder emits just the
 // inserted text and re-anchors the baseline; the exception is a genuine replacement - an autocorrect
-// (insertReplacementText), a composition commit, or a rewrite of the tail that still shares a prefix with
-// the baseline (iOS dictation re-transcribes the whole phrase on every update) - where the earlier chars
-// are really being swapped rather than appended.
+// (insertReplacementText), a composition commit, or a dictation re-transcription (the whole new phrase in
+// ev.data, longer than the baseline and still sharing its prefix) - where the earlier chars are really
+// being swapped rather than appended.
 const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // `trusted` marks an IME composition commit: at compositionend the field is the IME's own committed text,
 // and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
@@ -3785,19 +3785,21 @@ function taFlushDelta(h, ev, trusted){
   // An INSERT never deletes. If the field does not simply extend the baseline, the baseline was lost (a
   // reset, a blur) - so re-anchor to what is really in the field and send only the new text. A true
   // replacement - an autocorrect input event, a composition commit that started from the baseline, or a
-  // rewrite that still shares a prefix with the baseline - is the case where the earlier characters
-  // really are being swapped out.
+  // dictation re-transcription - is the case where the earlier characters really are being swapped out.
   //
-  // THE SHARED PREFIX IS THE TEST FOR A REWRITE. iOS dictation re-transcribes the whole utterance on
-  // every update: the field goes "this is me voice typing into the prom" -> "this is me, voice typing into
+  // DICTATION RE-TRANSCRIPTION IS A REWRITE, NOT A RESET. iOS dictation re-transcribes the whole utterance
+  // on every update: the field goes "this is me voice typing into the prom" -> "this is me, voice typing into
   // the prompt bar as you can see" and the input event carries the FULL new phrase in ev.data with an
   // insertText inputType (operator 2026-12-31: "voice typing directly into the prompt bar just duplicates
-  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. When the field
-  // still shares a prefix with the baseline (cp > 0) it is a rewrite of the tail, so apply the diff
-  // (backspaces + new tail). Only a value that shares NOTHING with the baseline (cp === 0 - the field was
-  // reset) stays on the append-only re-anchor path (the "space after a word" burst).
+  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. A dictation
+  // update is recognised by three facts together: the field still shares a prefix with the baseline
+  // (cp > 0), the event's data IS the whole new field (ev.data === v), and the rewrite is not a shrink
+  // (v.length > prev.length). A silent reset followed by typing a character that happens to match the
+  // stale baseline's first character (the HAR-24 "space after a word" case: baseline ' ', then ' ') has
+  // cp > 0 too, but its data is the typed char, not a longer phrase - it stays on the append-only re-anchor.
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
-    const replacing = trusted === true || cp > 0 || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
+    const dictationRewrite = cp > 0 && ev && typeof ev.data === 'string' && ev.data === v && v.length > prev.length;
+    const replacing = trusted === true || dictationRewrite || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
     if(!replacing){
       logMobileInputEvent('delta-reanchor', { v, prev, inputType, dropped: back });
       back = 0;
