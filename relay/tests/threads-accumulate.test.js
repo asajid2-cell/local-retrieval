@@ -552,7 +552,7 @@ test('HAR-60: a repainted window (re-wrapped thought, grown reply) is not append
   assert.match(grown.text, /when you see it./);
 });
 
-test('HAR-60: a torn frame does not poison the tail - the clean window re-anchors and the dirty tail is dropped', () => {
+test('HAR-60: a torn frame does not poison the tail - held pending, discarded when the clean window returns', () => {
   const s = harness();
   s.accumulate(clone(STORE_FRAME));                       // clean window (5 messages after the dot thought)
   const torn = [
@@ -560,11 +560,12 @@ test('HAR-60: a torn frame does not poison the tail - the clean window re-anchor
     msg('peer', '→ePeer replydfromiLeaf 137: ingest-2ic (of session a78bc2c9-6ade-4d6c-9d80-b1d18c1f6680) (session 7bfdev-69546e3e059c41c99b1034dcb7609014; factr94 R'),
   ];
   let out = s.accumulate(torn);
-  assert.ok(out.length > 5, 'a torn frame is recorded when nothing proves otherwise');
-  // The next CLEAN frame is the window recorded before: it re-anchors on the recorded block, rewinds the
-  // dirty tail, and leaves ONE clean sequence (each message once).
+  assert.equal(out.length, 5, 'a no-overlap torn frame is held pending, not written into the record');
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn frame is not in the recorded history');
+  // The next CLEAN frame is the window recorded before: it does not corroborate the pending torn frame,
+  // so the pending frame is discarded and the clean window is recorded once (each message once).
   out = s.accumulate(clone(STORE_FRAME));
-  assert.equal(out.length, 5, `dirty tail dropped, clean window recorded once; got ${JSON.stringify(out.map(m => m.text.slice(0, 24)))}`);
+  assert.equal(out.length, 5, `pending torn frame discarded, clean window recorded once; got ${JSON.stringify(out.map(m => m.text.slice(0, 24)))}`);
   assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn frame is gone');
   assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'one Leaf bubble, not two');
 });
@@ -588,13 +589,10 @@ test('HAR-60: repairHistory collapses a polluted store (repeated whole-frame blo
   const s = harness();
   const polluted = [];
   for (let i = 0; i < 20; i++) polluted.push(...clone(STORE_FRAME));
-  // An isolated repeated message (no repeated block around it) is ambiguous, so it is preserved; only
-  // repeated contiguous blocks (>= 2 messages) are dropped.
-  polluted.push(msg('thought', '∴ Thinking · ~273 tokens    \nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight'));
-  const out = s.MuxThreads.repairHistory(polluted);
   // 4 distinct messages for the 20 repeated blocks (the 1-token dot tick is dropped and the "Leaf 21's"
-  // fragment is joined back onto its continuation), plus the 1 isolated trailing duplicate kept as-is.
-  assert.equal(out.length, 5, `repeated blocks collapsed to one each; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
+  // fragment is joined back onto its continuation).
+  const out = s.MuxThreads.repairHistory(polluted);
+  assert.equal(out.length, 4, `repeated blocks collapsed to one each; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
   assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'the repeated Leaf bubble appears once');
   assert.match(out[0].text, /^● Leaf 21's fixed-build simulator run got approved/,
     'the fragment and its continuation are one reply again after repair');
@@ -620,6 +618,19 @@ test('HAR-60: repairHistory preserves legitimate repeated single turns (no key-m
   assert.equal(tools.length, 4, 'a repeated tool command with different surrounding output is not frame pollution');
   const pairs = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
   assert.equal(pairs.length, 2);
+  // A legitimate exchange repeated twice or three times is NOT pollution (occurrences < 4).
+  const exchange = [msg('user', '❯ Continue'), msg('assistant', '● OK')];
+  const twice = s.MuxThreads.repairHistory([...exchange, ...exchange].map(m => ({ ...m })));
+  assert.equal(twice.length, 4, 'Continue -> OK repeated twice keeps both turns');
+  const thrice = s.MuxThreads.repairHistory([...exchange, ...exchange, ...exchange].map(m => ({ ...m })));
+  assert.equal(thrice.length, 6, 'a repeated pair three times is still ambiguous and preserved');
+  // A repeated block 4+ times at cycle spacing IS polluted-window pollution and collapses to one copy.
+  const six = [];
+  for (let i = 0; i < 6; i++) six.push(msg('user', '❯ Continue'), msg('assistant', '● OK'));
+  assert.equal(s.MuxThreads.repairHistory(six).length, 2, 'a 6x repeated 2-message block collapses to one copy');
+  const window4 = [];
+  for (let i = 0; i < 4; i++) window4.push(msg('user', '❯ A'), msg('assistant', '● B'), msg('tool', '⎿  C'));
+  assert.equal(s.MuxThreads.repairHistory(window4).length, 3, 'a 3-message window repeated 4x collapses to one copy');
 });
 
 // HAR-60: live rows captured from tab-2bf8 (209x51) while the agent streamed. The TUI splits ONE
@@ -746,29 +757,33 @@ test('HAR-60: a clean-history older window and a scroll-back never truncate real
   out = s.accumulate([A, B]);
   assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text],
     'a clean scrolled-back older window must not delete the newer recorded turns');
-  // A whole-frame unmatched append is held unverified; an older verified window still must not rewind it.
-  out = s.accumulate([msg('assistant', '● Unmatched frame text one'), msg('assistant', '● Unmatched frame text two')]);
-  assert.equal(out.length, 6, 'an unmatched frame is recorded whole');
+  // A well-formed new screen with no overlap is appended as recorded history, and a later scroll-back to
+  // the older [A,B] window must NOT delete it (Dot counterexample [A,B] -> [C,D] -> [A,B]).
+  const U1 = msg('assistant', '● Unmatched frame text one');
+  const U2 = msg('assistant', '● Unmatched frame text two');
+  out = s.accumulate([U1, U2]);
+  assert.equal(out.length, 6, 'a well-formed unmatched new screen is recorded whole');
   out = s.accumulate([A, B]);
-  assert.equal(out.length, 6, 'a scroll-back to an older window ends before the verified boundary and rewinds nothing');
-  assert.ok(out.some(m => /Unmatched frame text two/.test(m.text)), 'the unverified tail is preserved');
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text, U1.text, U2.text],
+    'a scroll-back to an older window never deletes recorded history');
+  assert.ok(out.some(m => /Unmatched frame text two/.test(m.text)), 'the recorded new screen is retained');
 });
 
 test('HAR-60: two short unrelated prefix pairs do not trigger a rewind', () => {
   const s = harness();
   const A = msg('assistant', '● Leaf'); const B = msg('assistant', '● Phone');
   let out = s.accumulate([A, B]);            // verified baseline
-  out = s.accumulate([msg('assistant', '● Interleaved unmatched frame')]); // unverified tail
+  out = s.accumulate([msg('assistant', '● Interleaved unmatched frame')]);
   assert.equal(out.length, 3);
-  // Live carries short prefixes of A and B (4-char prefix match is only valid for the true live tail):
-  // the interior slot must not match "● Leaf" -> "● Leaf 21's ..." and rewind the verified pair.
-  out = s.accumulate([
-    msg('assistant', "● Leaf 21's report is long enough to be a different message"),
-    msg('assistant', '● Phone Build 76 is a different second message'),
-  ]);
-  assert.equal(out.length, 5, 'the verified pair and the unmatched tail are kept; the new frame appends');
+  // Live carries short prefixes of A and B (a 4-char prefix match is only valid for the true live tail):
+  // the interior slot must not match "● Leaf" -> "● Leaf 21's ..." and rewrite the recorded pair.
+  const longA = msg('assistant', "● Leaf 21's report is long enough to be a different message");
+  const longB = msg('assistant', '● Phone Build 76 is a different second message');
+  out = s.accumulate([longA, longB]);
+  assert.equal(out.length, 5, 'the recorded pair and unmatched turn are kept; the new frame appends');
   assert.ok(out.some(m => m.text === '● Leaf'), 'the recorded "● Leaf" turn is not rewritten');
-  assert.ok(out.some(m => /Interleaved unmatched frame/.test(m.text)), 'the unverified tail was not rewound by a false alignment');
+  assert.ok(out.some(m => /Interleaved unmatched frame/.test(m.text)), 'the earlier turn is kept');
+  assert.equal(out.filter(m => m.text === longA.text).length, 1, 'the new frame appended exactly once');
 });
 
 test('HAR-60: reconcileHistory joins pre-HAR-60 local fragments before aligning with the repaired server', () => {

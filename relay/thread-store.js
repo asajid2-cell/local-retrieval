@@ -217,8 +217,8 @@ function createThreadStore(stateDir) {
       keepChars: KEEP_CHARS,
       nextId: () => ++leaf.nextId,
     });
+    if (result && Array.isArray(result.msgs) && result.msgs !== leaf.msgs) leaf.msgs = result.msgs;
     if (!result.changed) return false;
-    leaf.msgs = result.msgs || leaf.msgs || [];
     return true;
   }
 

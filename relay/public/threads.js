@@ -870,6 +870,7 @@
     } else if (!/^\s*(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:)/i.test(s)) {
       return ln;   // an ordinary body line (a glyph-less thought body)
     }
+    s = s.replace(/^\s+/, '');   // glyph-less headers may be indented (detection allows leading whitespace)
     var t = /^Thinking(?:\u2026|\.\.\.|:)?/i.exec(s);
     if (t) {
       s = s.slice(t[0].length);
@@ -1121,14 +1122,16 @@
     return cut ? msgs.slice(cut) : msgs;
   }
   // HAR-60: repair a POLLUTED accumulated history. A live screen that kept getting appended whole leaves
-  // the same screen block repeated back-to-back (tab-2bf8: "● Leaf 21's" ×121, one reply ×131). Drop ONLY
-  // a repeated CONTIGUOUS BLOCK of >= 2 messages whose canonical-key sequence matches an earlier kept
-  // block within REPAIR_BLOCK_WINDOW entries. A single repeated message is ambiguous ("yes", "ok",
-  // "$ npm test", a repeated short confirmation; User Continue -> A -> User Continue -> B) and is
-  // preserved, so legitimate repeats are never deleted by a key-membership rule. repairHistory also does
-  // NOT persist anything itself; thread-store backs up the raw store before writing a repaired one.
-  var REPAIR_BLOCK_WINDOW = 160;
-  var REPAIR_MAX_BLOCK = 64;
+  // the same screen window repeating at cycle spacing (tab-2bf8: one peer reply ×98, a tool line ×23),
+  // often with torn variants breaking an exact block repetition. A key is treated as pollution-cyclic
+  // ONLY when it recurs at least REPAIR_MIN_REPEATS times with cycle-spaced gaps (2..REPAIR_CYCLE_GAP
+  // apart) AND the record holds at least 2 cyclic keys (a repeated screen window is multi-message). Then
+  // only the FIRST copy of each cyclic key is kept. Legitimate repeats - a message or a short exchange
+  // two or three times, or a single key repeated on its own - are preserved. repairHistory does NOT
+  // persist anything itself; thread-store backs up the raw store (verified) before writing a repair.
+  var REPAIR_MIN_REPEATS = 4;
+  var REPAIR_CYCLE_GAP = 24;
+  var REPAIR_MIN_CYCLIC_KEYS = 2;
   function repairHistory(msgs) {
     if (!Array.isArray(msgs)) return [];
     // Join stored assistant fragments BEFORE sanitize drops their dot tick, so the persisted polluted
@@ -1145,24 +1148,67 @@
       clean.push(m);
       keys.push(canonicalKey(m));
     }
-    var out = [], keptKeys = [], dropped = 0, i = 0;
-    while (i < clean.length) {
-      var run = 0;
-      var from = Math.max(0, keptKeys.length - REPAIR_BLOCK_WINDOW);
-      for (var j = from; j < keptKeys.length; j++) {
-        if (keptKeys[j] !== keys[i]) continue;
-        var n = 0;
-        while (n < REPAIR_MAX_BLOCK && i + n < clean.length && j + n < keptKeys.length
-               && keys[i + n] === keptKeys[j + n]) n++;
-        if (n > run) run = n;
+    var occ = new Map();
+    for (var oi = 0; oi < keys.length; oi++) {
+      var k = keys[oi];
+      if (!occ.has(k)) occ.set(k, []);
+      occ.get(k).push(oi);
+    }
+    var cyclic = new Set();
+    occ.forEach(function (pos, key) {
+      if (pos.length < REPAIR_MIN_REPEATS) return;
+      var best = 1, cur = 1;
+      for (var t = 1; t < pos.length; t++) {
+        var gap = pos[t] - pos[t - 1];
+        if (gap >= 2 && gap <= REPAIR_CYCLE_GAP) {
+          cur++;
+          if (cur > best) best = cur;
+        } else cur = 1;
       }
-      if (run >= 2) { dropped += run; i += run; continue; }
-      out.push(clean[i]);
-      keptKeys.push(keys[i]);
-      i++;
+      if (best >= REPAIR_MIN_REPEATS) cyclic.add(key);
+    });
+    var out = [], dropped = 0;
+    if (cyclic.size >= REPAIR_MIN_CYCLIC_KEYS) {
+      var first = new Set();
+      for (var i = 0; i < clean.length; i++) {
+        if (cyclic.has(keys[i])) {
+          if (first.has(keys[i])) { dropped++; continue; }
+          first.add(keys[i]);
+        }
+        out.push(clean[i]);
+      }
+    } else {
+      for (var j = 0; j < clean.length; j++) out.push(clean[j]);
     }
     out._dropped = dropped;
     return out;
+  }
+  // Does a later frame corroborate a frame that was held pending (it had NO overlap with the record)?
+  // Positive evidence only: an EXACT canonical-key match of a substantive message (>= 24 chars), or an
+  // exact contiguous run of >= 2 canonical keys.
+  // A frame painted mid-repaint interleaves two renders: a role glyph is immediately followed by the
+  // other render's character instead of its usual space ("●iLeafe21'sour screen", "→ePeer replydfrom").
+  // No well-formed message does that (a glyph is always followed by a space or end of line).
+  function isTornFrame(live) {
+    for (var i = 0; i < live.length; i++) {
+      var t = String((live[i] && live[i].text) || '').replace(/^\s+/, '');
+      if (/^[●⏺○∴💭⎿❯→✻▪▸][^\s]/.test(t)) return true;
+    }
+    return false;
+  }
+  function corroboratedByPending(pending, live) {
+    for (var i = 0; i < pending.length; i++) {
+      var pk = canonicalKey(pending[i]);
+      for (var j = 0; j < live.length; j++) {
+        if (canonicalKey(live[j]) !== pk) continue;
+        if (textForMatch(pending[i]).length >= PREFIX_KIN_MIN) return true;
+        var k = 0;
+        while (i + k < pending.length && j + k < live.length
+               && canonicalKey(pending[i + k]) === canonicalKey(live[j + k])) k++;
+        if (k >= 2) return true;
+      }
+    }
+    return false;
   }
   function mergeHistory(rec, rawLive, opts) {
     opts = opts || {};
@@ -1178,21 +1224,40 @@
       if (clean !== srcRec[ri]) changed = true;
       base.push(clean);
     }
-    // Trailing messages appended from a NO-OVERLAP whole-frame observation are held UNVERIFIED on the
-    // returned array (non-serialized, so JSON stores ignore it). Only that unverified tail may be
-    // rewound when a later frame proves the verified history before it is still intact.
-    var prevUnverified = Math.max(0, Math.min(base.length, Number(srcRec._unverifiedTail) || 0));
     var live = [];
     var raw = Array.isArray(rawLive) ? rawLive : [];
     for (var li = 0; li < raw.length; li++) {
       var lm = sanitizeMessage(raw[li]);
       if (lm) live.push(lm);
     }
+    // A frame with NO overlap is not written to the record straight away: it is held PENDING on the
+    // returned array (non-serialized, ignored by JSON). A torn/transient repaint disappears on the next
+    // observation and is discarded; a genuine new screen is corroborated by the next frame and committed.
+    // Recorded history is therefore NEVER truncated or rewritten by a later frame.
+    var pending = [];
+    if (Array.isArray(srcRec._pending)) {
+      for (var pi = 0; pi < srcRec._pending.length; pi++) {
+        var pm = sanitizeMessage(srcRec._pending[pi]);
+        if (pm) pending.push(pm);
+      }
+    }
     if (!live.length) {
       var trimmed0 = trimHistory(base, keep, keepChars);
       if (trimmed0.length !== base.length) changed = true;
-      trimmed0._unverifiedTail = Math.min(trimmed0.length, prevUnverified);
+      if (pending.length) trimmed0._pending = pending.map(function (x) {
+        return { id: x.id, role: x.role || 'text', lead: x.lead || '', text: String(x.text || ''), kind: x.kind || 'text' };
+      });
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
+    }
+    if (pending.length) {
+      if (!isTornFrame(live) && corroboratedByPending(pending, live)) {
+        for (var cp = 0; cp < pending.length; cp++) {
+          var cm = pending[cp];
+          base.push({ id: cm.id != null ? cm.id : nextId(), role: cm.role || 'text', lead: cm.lead || '', text: String(cm.text || ''), kind: cm.kind || 'text' });
+        }
+        changed = true;
+      }
+      pending = [];
     }
     var R = base.length, M = live.length;
     var found = { k: 0, liveStart: 0 };
@@ -1204,19 +1269,18 @@
       }
       if (ok) { found = { k: k, liveStart: 0 }; break; }
     }
-    // Pass 1b: streaming-growth extensions in an otherwise exact frame - SEVERAL tail messages can grow in
-    // one repaint (HAR-60: a reply and its thought grow together). Only proven growth/continuity qualifies;
-    // arbitrary edits never do.
+    // Pass 1b: streaming-growth extensions in an otherwise exact frame. Growth in an INTERIOR slot needs
+    // BOTH a corroborating multi-slot window (kg >= 2) AND a substantive recorded body (>= 24 chars);
+    // only the true live tail may grow from a short prefix ("Working on it").
     if (!found.k) {
       for (var kg = Math.min(R, M); kg >= 1; kg--) {
         var grew = 0, okG = true;
         for (var ig = 0; ig < kg; ig++) {
           if (slotMatches(base[R - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === M - 1 })) continue;
-          // Growth in an interior slot needs a substantive recorded body (>= PREFIX_KIN_MIN chars); a
-          // 4-char "● Leaf" -> "● Leaf 21's ..." is a different message, not a streamed extension. Only
-          // the true live tail may grow from a short prefix.
-          if (growthMatch(base[R - kg + ig], live[ig])
-              && (ig === M - 1 || textForMatch(base[R - kg + ig]).length >= PREFIX_KIN_MIN)) { grew++; continue; }
+          var tailSlot = ig === M - 1;
+          var canGrow = growthMatch(base[R - kg + ig], live[ig])
+            && (tailSlot || (kg >= 2 && textForMatch(base[R - kg + ig]).length >= PREFIX_KIN_MIN));
+          if (canGrow) { grew++; continue; }
           okG = false; break;
         }
         if (okG && grew > 0) { found = { k: kg, liveStart: 0 }; break; }
@@ -1244,55 +1308,8 @@
         break;
       }
     }
-    // Pass 3 (HAR-60): TAIL RE-ANCHOR over an UNVERIFIED tail ONLY. A previous observation with NO
-    // overlap is appended whole as unverified (an agent TUI can paint a torn frame mid-stream). When the
-    // next observation aligns with the verified history ending exactly where that unverified tail began,
-    // the tail is proven to be an unverified duplicate/torn append and is rewound. Verified history is
-    // never truncated: a clean base has no unverified tail, and a scroll-back to an older window does
-    // not end at the verified boundary, so it is ignored instead of rewinding anything.
-    var reanchor = null;
-    if (!found.k && prevUnverified > 0) {
-      var verifiedEnd = R - prevUnverified;
-      if (verifiedEnd >= 2) {
-        var bestK = 0;
-        for (var rp = Math.max(0, verifiedEnd - M); rp < verifiedEnd; rp++) {
-          var rk = verifiedEnd - rp;
-          if (rk < 2 || rk > M) continue;
-          var okR = true;
-          for (var ri2 = 0; ri2 < rk; ri2++) {
-            // Growth proof is allowed only for the true live tail; interior slots must match by content
-            // (exact, or mid-word prefixKin >= 24). A 4-char "● Leaf" -> "● Leaf 21's ..." prefix is not
-            // proof of the same slot.
-            var rMatch = slotMatches(base[rp + ri2], live[ri2], { isHead: ri2 === 0, isTail: ri2 === M - 1 })
-              || (ri2 === M - 1 && growthMatch(base[rp + ri2], live[ri2]));
-            if (!rMatch) { okR = false; break; }
-          }
-          if (okR && rk > bestK) bestK = rk;
-        }
-        if (bestK >= 2) reanchor = { p: verifiedEnd - bestK, k: bestK };
-      }
-    }
-    if (reanchor) {
-      var reOut = base.slice(0, reanchor.p + reanchor.k);
-      var reUpdated = 0;
-      for (var ru = 0; ru < reanchor.k; ru++) {
-        var ridx = reanchor.p + ru;
-        var rsrc = live[ru];
-        var rum = safeUpdateMessage(reOut[ridx], rsrc);
-        if (rum !== reOut[ridx]) { reOut[ridx] = rum; reUpdated++; }
-      }
-      var reAppended = 0;
-      for (var ra = reanchor.k; ra < M; ra++) {
-        var rnm = live[ra];
-        reOut.push({ id: rnm.id != null ? rnm.id : nextId(), role: rnm.role || 'text', lead: rnm.lead || '', text: String(rnm.text || ''), kind: rnm.kind || 'text' });
-        reAppended++;
-      }
-      var reTrim = trimHistory(reOut, keep, keepChars);
-      reTrim._unverifiedTail = 0;
-      return { msgs: reTrim, changed: true, overlap: reanchor.k, liveStart: 0, appended: reAppended, updated: reUpdated, reanchored: true };
-    }
     var out = base.slice();
-    var updated = 0, appended = 0;
+    var updated = 0, appended = 0, staged = null;
     if (found.k) {
       for (var iu = 0; iu < found.k; iu++) {
         var idx = R - found.k + iu;
@@ -1305,12 +1322,17 @@
         out.push({ id: nm.id != null ? nm.id : nextId(), role: nm.role || 'text', lead: nm.lead || '', text: String(nm.text || ''), kind: nm.kind || 'text' });
         appended++;
       }
+    } else if (R === 0) {
+      // First observation of an empty record: it IS the baseline.
+      for (var b0 = 0; b0 < M; b0++) {
+        var bm = live[b0];
+        out.push({ id: bm.id != null ? bm.id : nextId(), role: bm.role || 'text', lead: bm.lead || '', text: String(bm.text || ''), kind: bm.kind || 'text' });
+        appended++;
+      }
     } else {
-      // No overlap and no anchor. Ignore a frame only when it is an EXACT contiguous run already recorded
-      // (same canonical keys, in order, inside the last REANCHOR_WINDOW messages) - a repeated or
-      // scrolled-back window carries nothing new. Membership alone is not proof: a genuinely repeated
-      // short turn must still append, so any unmatched frame is recorded whole and marked UNVERIFIED
-      // (a later frame that proves the verified history before it still holds may rewind that tail).
+      // No overlap. Ignore a frame when it is an EXACT contiguous run already recorded (same canonical
+      // keys in order) - a repeated or scrolled-back window carries nothing new. Otherwise hold it
+      // PENDING instead of writing it; nothing recorded is ever deleted or rewritten on speculation.
       var allKnown = false;
       if (R > 0 && M > 0 && M <= R) {
         var scanFrom = Math.max(0, R - REANCHOR_WINDOW);
@@ -1323,22 +1345,29 @@
         }
       }
       if (!allKnown) {
-        for (var ja = 0; ja < M; ja++) {
-          var nm2 = live[ja];
-          out.push({ id: nm2.id != null ? nm2.id : nextId(), role: nm2.role || 'text', lead: nm2.lead || '', text: String(nm2.text || ''), kind: nm2.kind || 'text' });
-          appended++;
+        if (isTornFrame(live)) {
+          // A torn frame is never written into the record on one observation: held PENDING, discarded
+          // unless the next frame corroborates it. Recorded history is never deleted or truncated.
+          staged = [];
+          for (var ja = 0; ja < M; ja++) {
+            var nm2 = live[ja];
+            staged.push({ id: nm2.id != null ? nm2.id : nextId(), role: nm2.role || 'text', lead: nm2.lead || '', text: String(nm2.text || ''), kind: nm2.kind || 'text' });
+          }
+        } else {
+          // A well-formed new observation with no overlap is a genuine new screen/window: append it whole.
+          for (var jb = 0; jb < M; jb++) {
+            var nm3 = live[jb];
+            out.push({ id: nm3.id != null ? nm3.id : nextId(), role: nm3.role || 'text', lead: nm3.lead || '', text: String(nm3.text || ''), kind: nm3.kind || 'text' });
+            appended++;
+          }
         }
       }
     }
     var trimmed = trimHistory(out, keep, keepChars);
-    var trimmedOff = out.length - trimmed.length;
-    if (trimmedOff) changed = true;
+    if (trimmed.length !== out.length) changed = true;
     if (updated || appended) changed = true;
-    var unv = found.k ? 0 : (appended ? prevUnverified + appended : prevUnverified);
-    if (R === 0) unv = 0;   // the first observation of an empty record is the baseline, not unverified
-    if (trimmedOff) unv = Math.max(0, unv - trimmedOff);
-    trimmed._unverifiedTail = Math.min(trimmed.length, unv);
-    return { msgs: trimmed, changed: changed, overlap: found.k, liveStart: found.liveStart, appended: appended, updated: updated };
+    if (staged) trimmed._pending = staged;
+    return { msgs: trimmed, changed: changed, overlap: found.k, liveStart: found.liveStart, appended: appended, updated: updated, staged: staged ? staged.length : 0 };
   }
   // Reconcile the relay's authoritative history with what this page observed while it was open. They are
   // independent observations: the relay may be ahead, the page may hold an older prefix the relay missed,
