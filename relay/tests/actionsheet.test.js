@@ -145,13 +145,23 @@ test('one popup: open/switch/close, pointer exclusivity, and zero bytes on open 
     await page.locator('#sheetbtn').click();
     await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
 
-    // A hardware Escape, when nothing is editable, is a plain way out.
+    // A hardware Escape on the Keys section is the APP'S key (HAR-54): one ESC byte to the session and the
+    // sheet stays open - the Keys surface IS the session's keyboard. On the other sections (Scroll, Pointer)
+    // a hardware Escape outside an editable field stays a plain way out of the sheet.
     await openSheet(page);
     await go(page, 'keys');
+    const mEsc = host.messages.length;
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(inputSince(host, mEsc), '\x1b', 'hardware Escape on the Keys section must reach the app as ONE ESC byte');
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').hidden), false,
+      'Escape on Keys must never double as close');
+    await go(page, 'scroll');
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
 
     // A view switch and a session switch both drop the sheet.
+    const markTraffic = host.messages.length;   // after the Keys-section ESC above; this part writes nothing
     await openSheet(page);
     await page.evaluate(() => setMobileView('threads'));
     await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
@@ -160,7 +170,7 @@ test('one popup: open/switch/close, pointer exclusivity, and zero bytes on open 
     await page.evaluate(() => connect('other'));
     await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
     await page.waitForTimeout(150);
-    assert.deepEqual(inputFrames(host, mark), [], 'state traffic alone must never write into a session');
+    assert.deepEqual(inputFrames(host, markTraffic), [], 'state traffic alone must never write into a session');
   } finally { /* boot registers teardown */ }
 });
 

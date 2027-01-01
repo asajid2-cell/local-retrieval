@@ -2974,7 +2974,13 @@ function initMobileViews(){
         // because past the command name the rest is arguments, not a second command.
         renderSlashTray(lastThreadChrome);
       });
-      ta.addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); } });
+      // ESCAPE GOES TO THE APP (HAR-54). The composer is a prompt surface like the sheet's prompt bar: a
+      // hardware Escape while typing is the session's key (cancel a menu, leave insert mode), never a
+      // swallowed keypress. Enter sends; Escape passes one lone ESC byte through the same signed seam.
+      ta.addEventListener('keydown', e=>{
+        if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); send('i','\x1b'); markActive(); return; }
+        if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); }
+      });
     }
     const attach=$('#threadattach');
     if(attach) attach.onclick=()=>{ try{ openUpload(); }catch(e){ flash('Attach is unavailable right now'); } };
@@ -8286,11 +8292,13 @@ function wireSheet(){
       ? 'The wheel goes to the app at the pointer when it has armed the mouse; otherwise this device scrolls.'
       : 'Scrolling stays on this device unless the app has taken the mouse and this box is ticked.';
   });
-  // A hardware Escape outside an editable field is a plain way out of the sheet. While typing it is the
-  // app's key (the textarea handler above), never a double-action close.
+  // A hardware Escape outside an editable field. On the KEYS section the sheet IS the session's keyboard,
+  // so Escape is the app's key exactly as it is while typing (HAR-54): it sends one ESC byte and the sheet
+  // stays open. On the other sections (Scroll, Pointer) it stays a plain way out of the sheet.
   document.addEventListener('keydown', e=>{
     if(sheetSection===null || e.key!=='Escape') return;
     if(sheetEditable()) return;                 // the textarea / terminal owns this Escape
+    if(sheetSection==='keys'){ e.preventDefault(); e.stopPropagation(); send('i','\x1b'); markActive(); return; }
     e.preventDefault(); e.stopPropagation(); sheetClose();
   }, true);
   buildSheetKeys();

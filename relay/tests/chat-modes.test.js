@@ -648,3 +648,25 @@ test('an incomplete passive transcript capture asks the PC for the full capture 
     assert.match(state.text, /complete transcript after refresh/);
   });
 });
+
+// HAR-54: a hardware Escape while typing in the Threads composer is the app's key, exactly as it is in the
+// sheet's prompt bar: one lone ESC byte to the session, and the composer keeps what the user typed.
+test('phone Threads composer passes a hardware Escape to the session (HAR-54)', async t => {
+  await withPage(t, { width: 390, height: 844 }, async ({ host, page }) => {
+    await page.evaluate(() => setMobileView('threads'));
+    await page.waitForTimeout(300);
+    const ta = page.locator('#threadinput');
+    await ta.fill('half typed');
+    await ta.focus();
+    const mark = host.messages.length;
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(200);
+    assert.equal(inputSince(host, mark), '\x1b', 'Escape in the Threads composer must reach the app as ONE ESC byte');
+    assert.equal(await ta.inputValue(), 'half typed', 'Escape must not clear the composer');
+    // Enter still sends as before: the Escape handler did not take the send path.
+    await ta.press('Enter');
+    await page.waitForTimeout(350);
+    assert.equal(inputSince(host, mark), '\x1b' + 'half typed\r',
+      'Enter still sends the composer text (text plus one CR) after an Escape');
+  });
+});
