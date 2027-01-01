@@ -585,15 +585,15 @@ test('HAR-60: genuinely different short assistant messages stay separate turns',
   assert.ok(out.length >= before.length);
 });
 
-test('HAR-60: repairHistory collapses a polluted store (repeated whole-frame blocks)', () => {
+test('HAR-60: repairHistory joins fragments and drops ticks but never deletes recorded turns', () => {
   const s = harness();
   const polluted = [];
   for (let i = 0; i < 20; i++) polluted.push(...clone(STORE_FRAME));
-  // 4 distinct messages for the 20 repeated blocks (the 1-token dot tick is dropped and the "Leaf 21's"
-  // fragment is joined back onto its continuation).
+  // NO content-based dedupe: 20 frames of 5 entries become 20 × 4 = 80 messages (each frame's dot tick
+  // dropped and its split Leaf reply joined once). Repetition alone is ambiguous, never deleted.
   const out = s.MuxThreads.repairHistory(polluted);
-  assert.equal(out.length, 4, `repeated blocks collapsed to one each; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
-  assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'the repeated Leaf bubble appears once');
+  assert.equal(out.length, 80, `each frame cleaned, none deleted; got ${out.length}`);
+  assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 20, 'every recorded Leaf reply is kept');
   assert.match(out[0].text, /^● Leaf 21's fixed-build simulator run got approved/,
     'the fragment and its continuation are one reply again after repair');
   const twoShort = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
@@ -618,19 +618,19 @@ test('HAR-60: repairHistory preserves legitimate repeated single turns (no key-m
   assert.equal(tools.length, 4, 'a repeated tool command with different surrounding output is not frame pollution');
   const pairs = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
   assert.equal(pairs.length, 2);
-  // A legitimate exchange repeated twice or three times is NOT pollution (occurrences < 4).
+  // ANY repeated turn/exchange is ambiguous by content alone and is preserved, however many times
+  // (Dot R3: four genuine Continue -> OK exchanges must not collapse, and chronology is never reordered).
   const exchange = [msg('user', '❯ Continue'), msg('assistant', '● OK')];
-  const twice = s.MuxThreads.repairHistory([...exchange, ...exchange].map(m => ({ ...m })));
-  assert.equal(twice.length, 4, 'Continue -> OK repeated twice keeps both turns');
-  const thrice = s.MuxThreads.repairHistory([...exchange, ...exchange, ...exchange].map(m => ({ ...m })));
-  assert.equal(thrice.length, 6, 'a repeated pair three times is still ambiguous and preserved');
-  // A repeated block 4+ times at cycle spacing IS polluted-window pollution and collapses to one copy.
-  const six = [];
-  for (let i = 0; i < 6; i++) six.push(msg('user', '❯ Continue'), msg('assistant', '● OK'));
-  assert.equal(s.MuxThreads.repairHistory(six).length, 2, 'a 6x repeated 2-message block collapses to one copy');
+  for (const n of [2, 3, 4, 6]) {
+    const rep = [];
+    for (let i = 0; i < n; i++) rep.push(msg('user', '❯ Continue'), msg('assistant', '● OK'));
+    const outRep = s.MuxThreads.repairHistory(rep);
+    assert.equal(outRep.length, n * 2, `Continue -> OK repeated ${n}x keeps every turn in order`);
+    assert.deepEqual(Array.from(outRep, m => m.text), rep.map(m => m.text));
+  }
   const window4 = [];
   for (let i = 0; i < 4; i++) window4.push(msg('user', '❯ A'), msg('assistant', '● B'), msg('tool', '⎿  C'));
-  assert.equal(s.MuxThreads.repairHistory(window4).length, 3, 'a 3-message window repeated 4x collapses to one copy');
+  assert.equal(s.MuxThreads.repairHistory(window4).length, 12, 'a repeated 3-message window keeps every turn');
 });
 
 // HAR-60: live rows captured from tab-2bf8 (209x51) while the agent streamed. The TUI splits ONE

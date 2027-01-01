@@ -1132,66 +1132,30 @@
     }
     return cut ? msgs.slice(cut) : msgs;
   }
-  // HAR-60: repair a POLLUTED accumulated history. A live screen that kept getting appended whole leaves
-  // the same screen window repeating at cycle spacing (tab-2bf8: one peer reply ×98, a tool line ×23),
-  // often with torn variants breaking an exact block repetition. A key is treated as pollution-cyclic
-  // ONLY when it recurs at least REPAIR_MIN_REPEATS times with cycle-spaced gaps (2..REPAIR_CYCLE_GAP
-  // apart) AND the record holds at least 2 cyclic keys (a repeated screen window is multi-message). Then
-  // only the FIRST copy of each cyclic key is kept. Legitimate repeats - a message or a short exchange
-  // two or three times, or a single key repeated on its own - are preserved. repairHistory does NOT
-  // persist anything itself; thread-store backs up the raw store (verified) before writing a repair.
-  var REPAIR_MIN_REPEATS = 4;
-  var REPAIR_CYCLE_GAP = 24;
-  var REPAIR_MIN_CYCLIC_KEYS = 2;
+  // HAR-60: repair a stored history NON-DESTRUCTIVELY. Repeated turns are ambiguous (a genuine
+  // Continue -> OK exchange repeated four times is indistinguishable from frame pollution by content
+  // alone), so repairHistory NEVER deletes a message by key, count or repetition. It only:
+  //   1. joins assistant fragments split around a tiny thinking tick (same rule as a fresh frame), and
+  //   2. drops presentation-only transient chrome (spinner debris, dot-only 1-token ticks).
+  // A polluted legacy store is cleaned by an explicit archive+reset of its file, not guessed here.
+  // repairHistory does NOT persist anything itself; thread-store backs up the raw store (verified)
+  // before writing a changed result.
   function repairHistory(msgs) {
     if (!Array.isArray(msgs)) return [];
-    // Join stored assistant fragments BEFORE sanitize drops their dot tick, so the persisted polluted
-    // store is repaired exactly like a fresh frame ("● Leaf 21's" + tick + "● fixed-build ...").
+    // Join stored assistant fragments BEFORE sanitize drops their dot tick, so the persisted store is
+    // treated exactly like a fresh frame ("● Leaf 21's" + tick + "● fixed-build ...").
     var raw = [];
     for (var r = 0; r < msgs.length; r++) {
       if (msgs[r] && String(msgs[r].text || '').trim()) raw.push(msgs[r]);
     }
     raw = joinAssistantFragments(raw);
-    var clean = [], keys = [];
+    var out = [];
     for (var c = 0; c < raw.length; c++) {
       var m = sanitizeMessage(raw[c]);
       if (!m) continue;
-      clean.push(m);
-      keys.push(canonicalKey(m));
+      out.push(m);
     }
-    var occ = new Map();
-    for (var oi = 0; oi < keys.length; oi++) {
-      var k = keys[oi];
-      if (!occ.has(k)) occ.set(k, []);
-      occ.get(k).push(oi);
-    }
-    var cyclic = new Set();
-    occ.forEach(function (pos, key) {
-      if (pos.length < REPAIR_MIN_REPEATS) return;
-      var best = 1, cur = 1;
-      for (var t = 1; t < pos.length; t++) {
-        var gap = pos[t] - pos[t - 1];
-        if (gap >= 2 && gap <= REPAIR_CYCLE_GAP) {
-          cur++;
-          if (cur > best) best = cur;
-        } else cur = 1;
-      }
-      if (best >= REPAIR_MIN_REPEATS) cyclic.add(key);
-    });
-    var out = [], dropped = 0;
-    if (cyclic.size >= REPAIR_MIN_CYCLIC_KEYS) {
-      var first = new Set();
-      for (var i = 0; i < clean.length; i++) {
-        if (cyclic.has(keys[i])) {
-          if (first.has(keys[i])) { dropped++; continue; }
-          first.add(keys[i]);
-        }
-        out.push(clean[i]);
-      }
-    } else {
-      for (var j = 0; j < clean.length; j++) out.push(clean[j]);
-    }
-    out._dropped = dropped;
+    out._dropped = msgs.length - out.length;
     return out;
   }
   // Does a later frame corroborate a frame that was held pending (it had NO overlap with the record)?

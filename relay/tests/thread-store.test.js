@@ -291,7 +291,7 @@ test('HAR-56 relay store: an existing unreadable path (EISDIR) fails closed and 
   assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-dir.legacy-v1.json'), 'utf8'), raw);
 });
 
-test('HAR-60 relay store: repairing a polluted v2 store backs up the raw file and collapses repeated blocks only', t => {
+test('HAR-60 relay store: repairing a v2 store joins fragments non-destructively and backs up the raw file', t => {
   const { createThreadStore } = require('../thread-store');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-prehar60-'));
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
@@ -311,14 +311,15 @@ test('HAR-60 relay store: repairing a polluted v2 store backs up the raw file an
   const store = createThreadStore(dir);
   const listed = store.list('tab-prehar60');
   const repaired = listed.leaves.flatMap(l => l.messages);
-  assert.equal(repaired.length, 2, '6 repeated 4-message blocks collapse to the 2 distinct messages (joined Leaf reply + Continue)');
+  assert.equal(repaired.length, 12, '6 repeated 4-message blocks become 6 × 2 messages (joined Leaf reply + Continue); nothing is deleted by repetition');
   assert.match(repaired[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
+  assert.equal(repaired.filter(m => /Continue/.test(m.text)).length, 6, 'every recorded Continue turn is preserved');
   const backup = path.join(threadsDir, 'tab-prehar60.pre-har60.json');
   assert.ok(fs.existsSync(backup), 'the raw pre-repair file is retained');
   assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the backup is byte-identical to the original');
   const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.equal(onDisk.leaves[''].msgs.length, 2, 'the repaired store is persisted after the verified backup');
+  assert.equal(onDisk.leaves[''].msgs.length, 12, 'the repaired store is persisted after the verified backup');
   const reloaded = createThreadStore(dir);
-  assert.equal(reloaded.list('tab-prehar60').leaves.flatMap(l => l.messages).length, 2, 'a reload keeps the repaired store stable');
+  assert.equal(reloaded.list('tab-prehar60').leaves.flatMap(l => l.messages).length, 12, 'a reload keeps the repaired store stable');
   assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the backup is untouched by later loads');
 });
