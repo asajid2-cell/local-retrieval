@@ -1166,33 +1166,11 @@
   // No well-formed message does that (a glyph is always followed by a space or end of line).
   function isTornMessage(m) {
     var t = String((m && m.text) || '').replace(/^\s+/, '');
-    return /^[●⏺○∴💭⎿❯→✻▪▸][^\s]/.test(t);
+    return /^[●⏺○∴💭⎿❯→✻▪▸][^\s]/u.test(t);
   }
   function isTornFrame(live) {
     for (var i = 0; i < live.length; i++) if (isTornMessage(live[i])) return true;
     return false;
-  }
-  // Per-slot corroboration of a pending frame by a later live frame: a pending slot is proven only when
-  // (a) an exact canonical-key equal live message is substantive (>= 24 chars), or (b) it belongs to an
-  // exact contiguous canonical-key run of >= 2 keys aligned in live. A torn slot beside one intact
-  // message is NOT proven and is discarded; the intact slot alone is committed.
-  function pendingCorroboration(pending, live) {
-    var flags = [];
-    for (var z = 0; z < pending.length; z++) flags.push(false);
-    for (var i = 0; i < pending.length; i++) {
-      if (isTornMessage(pending[i])) continue;
-      var pk = canonicalKey(pending[i]);
-      for (var j = 0; j < live.length; j++) {
-        if (canonicalKey(live[j]) !== pk) continue;
-        if (textForMatch(pending[i]).length >= PREFIX_KIN_MIN) flags[i] = true;
-        var k = 0;
-        while (i + k < pending.length && j + k < live.length
-               && !isTornMessage(pending[i + k]) && !isTornMessage(live[j + k])
-               && canonicalKey(pending[i + k]) === canonicalKey(live[j + k])) k++;
-        if (k >= 2) for (var t = 0; t < k; t++) flags[i + t] = true;
-      }
-    }
-    return flags;
   }
   function mergeHistory(rec, rawLive, opts) {
     opts = opts || {};
@@ -1233,18 +1211,12 @@
       });
       return { msgs: trimmed0, changed: changed, overlap: 0, liveStart: 0, appended: 0, updated: 0 };
     }
-    if (pending.length) {
-      if (!isTornFrame(live)) {
-        var pflags = pendingCorroboration(pending, live);
-        for (var cp = 0; cp < pending.length; cp++) {
-          if (!pflags[cp]) continue;   // promote ONLY independently corroborated slots
-          var cm = pending[cp];
-          base.push({ id: cm.id != null ? cm.id : nextId(), role: cm.role || 'text', lead: cm.lead || '', text: String(cm.text || ''), kind: cm.kind || 'text' });
-          changed = true;
-        }
-      }
-      pending = [];
-    }
+    // Pending slots are NEVER pre-appended to the record before the clean frame is processed against the
+    // ORIGINAL recorded history: a corroborating clean frame already carries those messages in their
+    // true position (pre-appending could destroy an overlap and duplicate the window). Whatever the
+    // clean frame genuinely shows is recorded by the normal merge below; a torn/transient pending frame
+    // that never returns is simply dropped.
+    pending = [];
     var R = base.length, M = live.length;
     var found = { k: 0, liveStart: 0 };
     // Pass 1: strict/normalized suffix-prefix (skip 0).
@@ -1311,16 +1283,19 @@
       for (var ia = found.liveStart + found.k; ia < M; ia++) {
         var nm = live[ia];
         // Torn-frame guard BEFORE committing new messages: a garbled remainder is held pending, never
-        // appended, even when the frame had a valid suffix-prefix overlap.
-        if (isTornMessage(nm)) { stageMsg(nm); continue; }
+        // appended, even when the frame had a valid suffix-prefix overlap. STOP at the first torn slot
+        // (break, not continue): appending a later clean message past a skipped garbled one would leave
+        // a gap in out and make the next clean frame fail to overlap (duplicating the whole frame).
+        if (isTornMessage(nm)) { stageMsg(nm); break; }
         out.push({ id: nm.id != null ? nm.id : nextId(), role: nm.role || 'text', lead: nm.lead || '', text: String(nm.text || ''), kind: nm.kind || 'text' });
         appended++;
       }
     } else if (R === 0) {
-      // First observation of an empty record: it IS the baseline (torn messages are still never recorded).
+      // First observation of an empty record: it IS the baseline (torn messages are still never recorded;
+      // stop at the first torn slot so the recorded prefix stays gap-free).
       for (var b0 = 0; b0 < M; b0++) {
         var bm = live[b0];
-        if (isTornMessage(bm)) { stageMsg(bm); continue; }
+        if (isTornMessage(bm)) { stageMsg(bm); break; }
         out.push({ id: bm.id != null ? bm.id : nextId(), role: bm.role || 'text', lead: bm.lead || '', text: String(bm.text || ''), kind: bm.kind || 'text' });
         appended++;
       }

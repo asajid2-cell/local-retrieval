@@ -602,6 +602,56 @@ test('HAR-60: a torn frame with a valid overlap never appends its garbled remain
   assert.equal(out.length, 2, 'a clean extension of the overlap appends normally');
 });
 
+test('HAR-60: corroboration after a gap never pre-appends pending slots or duplicates the clean window (R4 Dot)', () => {
+  const s = harness();
+  const A = msg('user', '❯ A question');
+  const B = msg('assistant', '● B reply that is substantive enough for a later frame');
+  const C = msg('assistant', '● C later reply that the clean window also shows');
+  const torn = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  let out = s.accumulate([A]);
+  out = s.accumulate([C, torn]);           // torn frame, no overlap -> pending only
+  assert.deepEqual(Array.from(out, m => m.text), [A.text], 'nothing pre-appended while pending');
+  out = s.accumulate([A, B, C]);           // clean window overlaps the ORIGINAL record at A
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text],
+    'the clean window aligns at A and appends B,C once (no duplicate C, no destroyed overlap)');
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn slot never enters the record');
+});
+
+test('HAR-60: a well-formed emoji-led thought (💭 surrogate pair) is not mistaken for torn text (R4 Dot)', () => {
+  const s = harness();
+  const out = s.accumulate([msg('thought', '💭 Thinking · ~5 tokens\n\nA real reasoning body that must be recorded')]);
+  assert.equal(out.length, 1, 'an emoji-led thought is recorded normally');
+  assert.match(out[0].text, /A real reasoning body/);
+  const out2 = s.accumulate([msg('thought', '💭 Thinking · ~6 tokens\n\nA real reasoning body that must be recorded and continues further')]);
+  assert.equal(out2.length, 1, 'a grown emoji-led thought updates in place');
+  assert.match(out2[0].text, /continues further/);
+});
+
+test('HAR-60: stopping at the first torn slot keeps out gap-free so the next clean frame overlaps (R4 Gemini)', () => {
+  const s = harness();
+  const base = msg('assistant', '● Base recorded reply line');
+  const garbled = msg('assistant', "●iLeafe21'sour screen. Shorteted.");
+  const after = msg('assistant', '● Later clean message after the garbled slot');
+  const fixed = msg('assistant', '● Corrected middle message in the clean frame');
+  let out = s.accumulate([base]);
+  out = s.accumulate([base, garbled, after]);   // overlap on base, torn in the remainder
+  assert.deepEqual(Array.from(out, m => m.text), [base.text],
+    'appending stops at the torn slot (no gap: "after" is not committed past it)');
+  out = s.accumulate([base, fixed, after]);     // next clean frame overlaps base and appends in order
+  assert.deepEqual(Array.from(out, m => m.text), [base.text, fixed.text, after.text],
+    'the clean frame aligns on base and appends the middle and tail exactly once');
+  // Same on the R === 0 baseline: a torn slot mid-baseline stops the baseline there.
+  const s2 = harness();
+  const c1 = msg('assistant', '● First clean baseline message');
+  const c3 = msg('assistant', '● Third clean baseline message');
+  let o2 = s2.accumulate([c1, garbled, c3]);
+  assert.deepEqual(Array.from(o2, m => m.text), [c1.text], 'baseline stops before the torn slot');
+  const c2 = msg('assistant', '● Second clean baseline message');
+  o2 = s2.accumulate([c1, c2, c3]);
+  assert.deepEqual(Array.from(o2, m => m.text), [c1.text, c2.text, c3.text],
+    'the next clean baseline frame aligns on c1 and appends c2, c3 once');
+});
+
 test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
   const s = harness();
   s.accumulate([msg('assistant', '● Approval')]);
