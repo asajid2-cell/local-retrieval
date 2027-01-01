@@ -588,12 +588,13 @@ test('HAR-60: repairHistory collapses a polluted store (repeated whole-frame blo
   const s = harness();
   const polluted = [];
   for (let i = 0; i < 20; i++) polluted.push(...clone(STORE_FRAME));
-  // A re-wrapped copy of the long thought has the same canonical body and is not a new message.
+  // An isolated repeated message (no repeated block around it) is ambiguous, so it is preserved; only
+  // repeated contiguous blocks (>= 2 messages) are dropped.
   polluted.push(msg('thought', '∴ Thinking · ~273 tokens    \nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight'));
   const out = s.MuxThreads.repairHistory(polluted);
-  // 4 distinct messages: the 1-token dot tick is dropped and the "Leaf 21's" fragment is joined back
-  // onto the "fixed-build ..." continuation it was split from (HAR-60 fragment join).
-  assert.equal(out.length, 4, `one of each distinct message kept; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
+  // 4 distinct messages for the 20 repeated blocks (the 1-token dot tick is dropped and the "Leaf 21's"
+  // fragment is joined back onto its continuation), plus the 1 isolated trailing duplicate kept as-is.
+  assert.equal(out.length, 5, `repeated blocks collapsed to one each; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
   assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'the repeated Leaf bubble appears once');
   assert.match(out[0].text, /^● Leaf 21's fixed-build simulator run got approved/,
     'the fragment and its continuation are one reply again after repair');
@@ -601,8 +602,28 @@ test('HAR-60: repairHistory collapses a polluted store (repeated whole-frame blo
   assert.equal(twoShort.length, 2, 'genuinely distinct short assistant messages stay separate');
 });
 
+test('HAR-60: repairHistory preserves legitimate repeated single turns (no key-membership deletion)', () => {
+  const s = harness();
+  const out = s.MuxThreads.repairHistory([
+    msg('user', '❯ Continue'), msg('assistant', '● A message one'),
+    msg('user', '❯ Continue'), msg('assistant', '● B message two'),
+  ]);
+  assert.equal(out.length, 4, 'User Continue -> A -> User Continue -> B keeps both Continue turns');
+  const yes = s.MuxThreads.repairHistory([
+    msg('user', '❯ yes'), msg('assistant', '● ok'), msg('user', '❯ yes'), msg('assistant', '● done later'),
+  ]);
+  assert.equal(yes.length, 4, 'repeated short user confirmations are preserved');
+  const tools = s.MuxThreads.repairHistory([
+    msg('tool', '⎿  $ npm test\nPASS'), msg('tool', '⎿  $ git status\nclean'),
+    msg('tool', '⎿  $ npm test\nPASS'), msg('tool', '⎿  $ git status\nmodified'),
+  ]);
+  assert.equal(tools.length, 4, 'a repeated tool command with different surrounding output is not frame pollution');
+  const pairs = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
+  assert.equal(pairs.length, 2);
+});
+
 // HAR-60: live rows captured from tab-2bf8 (209x51) while the agent streamed. The TUI splits ONE
-// assistant reply into separate "● ..." text blocks around a tiny thinking blip:
+// assistant reply into separate "● ..." text blocks around its presentation-only thinking tick:
 //   row 35 "● v1.4" / row 37 "∴ Thinking · ~1 tokens" / row 40 "  ." / row 41 "● consolidated spec ..."
 // which rendered as a bare "v1.4"/"Leaf" bubble plus a Thinking group. These are the exact row shapes.
 const row = (text, wrapped = false, i = 0) => ({ i, text, wrapped });
@@ -652,23 +673,13 @@ test('HAR-60: segmenter joins an assistant reply split around a tiny thinking ti
   assert.equal(third.length, 1);
   assert.match(third[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
 
-  // A tiny non-dot thinking blip between the two blocks (older live store rows: "report.") also joins.
-  const fourth = T.segment([
-    row('● Leaf', false, 0),
-    row('∴ Thinking · ~2 tokens', false, 1),
-    row('  report.', false, 2),
-    row('● 137also confirms the Build 76 simulator join PASS end-to-end.', false, 3),
-  ]);
-  assert.equal(fourth.length, 1);
-  assert.match(fourth[0].text, /^● Leaf 137also confirms the Build 76 simulator join PASS/);
-
   // The joined frame then accumulates cleanly on every repaint (nothing torn or repeated).
   let out = s.accumulate(T.segment(rows));
   out = s.accumulate(T.segment(rows));
   assert.equal(out.length, 1, 'a repaint of the joined frame does not append it again');
 });
 
-test('HAR-60: genuinely distinct short assistant messages are not joined', () => {
+test('HAR-60: genuinely distinct short assistant messages and non-dot thoughts are not joined', () => {
   const s = harness();
   const T = s.MuxThreads;
   // Plain neighbours with NO thinking tick between them are two real turns, never one split reply.
@@ -676,6 +687,16 @@ test('HAR-60: genuinely distinct short assistant messages are not joined', () =>
   assert.deepEqual(Array.from(two, m => m.text), ['● Approval', '● Phone']);
   const two1 = T.segment([row('● Phone', false, 0), row('● Build 76 just passed its live simulator join.', false, 1)]);
   assert.equal(two1.length, 2, 'a truthful "Phone" then "Build 76 ..." pair stays two messages');
+  // Any real words in the thought are reasoning, however short: never bridge them or drop them.
+  const words = T.segment([
+    row('● Leaf', false, 0),
+    row('∴ Thinking · ~4 tokens', false, 1),
+    row('  Do not deploy', false, 2),
+    row('● is confirmed server-side.', false, 3),
+  ]);
+  assert.equal(words.filter(m => m.role === 'thought').length, 1, 'the short real thought is preserved');
+  assert.match(words.find(m => m.role === 'thought').text, /Do not deploy/);
+  assert.equal(words.filter(m => m.role === 'assistant').length, 2, 'a non-dot thought does not join two replies');
   // A substantively large thought between two assistant messages is real reasoning: never bridge it.
   const substantial = T.segment([
     row('● Leaf', false, 0),
@@ -696,4 +717,73 @@ test('HAR-60: genuinely distinct short assistant messages are not joined', () =>
   ]);
   assert.equal(withTool.filter(m => m.role === 'assistant').length, 2, 'a tool between fragments blocks the join');
   assert.equal(withTool.filter(m => m.role === 'tool').length, 1);
+});
+
+test('HAR-60: thoughtBody unifies header forms and never turns a header-only thought into a body', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const k = (role, text) => T.canonicalKey({ role, text });
+  assert.equal(k('thought', '∴ Thinking…'), k('thought', '∴ Thinking · ~5 tokens'),
+    'header-only forms (no metrics yet vs metrics) share one header key');
+  assert.equal(k('thought', '∴ Thinking…\n\nBody text here'), k('thought', '∴ Thinking · ~5 tokens\n\nBody text here'),
+    'the same thought body keys identically before and after metrics appear');
+  assert.equal(k('thought', '∴ Thought for 3s'), k('thought', '∴ Thought for 5s'));
+  assert.equal(k('thought', '∴ Thought for 1m 23s'), k('thought', '∴ Thought for 5s'), 'multi-unit durations strip whole');
+  assert.equal(k('thought', '∴ Thinking · ~2 tokens  1. Check the value'),
+    k('thought', '∴ Thinking · ~2 tokens\n\n1. Check the value'), 'an inline numeric body keeps its "1."');
+  // "∴ Thinking…\n\n." is the tick and must be dropped, not recorded as a body.
+  const r = s.MuxThreads.mergeHistory([], [{ role: 'thought', text: '∴ Thinking…\n\n.' }], { keep: 2000, keepChars: 1000000, nextId: () => 't' });
+  assert.equal(r.msgs.length, 0, 'a dot tick under the no-metrics header is still dropped');
+});
+
+test('HAR-60: a clean-history older window and a scroll-back never truncate real history', () => {
+  const s = harness();
+  const A = msg('user', '❯ A question'); const B = msg('assistant', '● B answer');
+  const C = msg('user', '❯ C question'); const D = msg('assistant', '● D answer');
+  let out = s.accumulate([A, B, C, D]);
+  assert.equal(out.length, 4);
+  // The viewport scrolls up to the older [A, B] window: it is already recorded in order, so it is a no-op.
+  out = s.accumulate([A, B]);
+  assert.deepEqual(Array.from(out, m => m.text), [A.text, B.text, C.text, D.text],
+    'a clean scrolled-back older window must not delete the newer recorded turns');
+  // A whole-frame unmatched append is held unverified; an older verified window still must not rewind it.
+  out = s.accumulate([msg('assistant', '● Unmatched frame text one'), msg('assistant', '● Unmatched frame text two')]);
+  assert.equal(out.length, 6, 'an unmatched frame is recorded whole');
+  out = s.accumulate([A, B]);
+  assert.equal(out.length, 6, 'a scroll-back to an older window ends before the verified boundary and rewinds nothing');
+  assert.ok(out.some(m => /Unmatched frame text two/.test(m.text)), 'the unverified tail is preserved');
+});
+
+test('HAR-60: two short unrelated prefix pairs do not trigger a rewind', () => {
+  const s = harness();
+  const A = msg('assistant', '● Leaf'); const B = msg('assistant', '● Phone');
+  let out = s.accumulate([A, B]);            // verified baseline
+  out = s.accumulate([msg('assistant', '● Interleaved unmatched frame')]); // unverified tail
+  assert.equal(out.length, 3);
+  // Live carries short prefixes of A and B (4-char prefix match is only valid for the true live tail):
+  // the interior slot must not match "● Leaf" -> "● Leaf 21's ..." and rewind the verified pair.
+  out = s.accumulate([
+    msg('assistant', "● Leaf 21's report is long enough to be a different message"),
+    msg('assistant', '● Phone Build 76 is a different second message'),
+  ]);
+  assert.equal(out.length, 5, 'the verified pair and the unmatched tail are kept; the new frame appends');
+  assert.ok(out.some(m => m.text === '● Leaf'), 'the recorded "● Leaf" turn is not rewritten');
+  assert.ok(out.some(m => /Interleaved unmatched frame/.test(m.text)), 'the unverified tail was not rewound by a false alignment');
+});
+
+test('HAR-60: reconcileHistory joins pre-HAR-60 local fragments before aligning with the repaired server', () => {
+  const s = harness();
+  const serverMsg = Object.assign(msg('assistant', "● Leaf 21's fixed-build simulator run got approved with a real mint and is being verified now."), { id: 's0' });
+  const localRaw = [
+    Object.assign(msg('assistant', "● Leaf 21's"), { id: 10 }),
+    Object.assign(msg('thought', '∴ Thinking · ~1 tokens\n\n.'), { id: 11 }),
+    Object.assign(msg('assistant', '● fixed-build simulator run got approved with a real mint and is being verified now.'), { id: 12 }),
+    Object.assign(msg('user', '❯ next'), { id: 13 }),
+  ];
+  const r = s.MuxThreads.reconcileHistory([serverMsg], localRaw, { nextId: () => 'n' + Math.random() });
+  assert.equal(r.msgs.length, 2, 'local fragment pair is joined before alignment, so it matches the server reply');
+  assert.equal(r.msgs[0].role, 'assistant');
+  assert.match(r.msgs[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
+  assert.equal(r.orphans.length, 0, 'no spurious orphans from an unjoined local fragment');
+  assert.equal(r.msgs[1].text, '❯ next');
 });

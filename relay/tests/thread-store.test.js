@@ -290,3 +290,35 @@ test('HAR-56 relay store: an existing unreadable path (EISDIR) fails closed and 
   assert.equal(recovered.schemaVersion, 2, 'repairing the path allows a safe retry/migration');
   assert.equal(fs.readFileSync(path.join(threadsDir, 'tab-dir.legacy-v1.json'), 'utf8'), raw);
 });
+
+test('HAR-60 relay store: repairing a polluted v2 store backs up the raw file and collapses repeated blocks only', t => {
+  const { createThreadStore } = require('../thread-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-threads-prehar60-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const threadsDir = path.join(dir, 'threads');
+  fs.mkdirSync(threadsDir, { recursive: true });
+  const block = [
+    { id: 1, role: 'assistant', lead: '●', text: "● Leaf 21's", kind: 'text' },
+    { id: 2, role: 'thought', lead: '∴', text: '∴ Thinking · ~1 tokens\n\n.', kind: 'text' },
+    { id: 3, role: 'assistant', lead: '●', text: '● fixed-build simulator run got approved with a real mint and is being verified now.', kind: 'text' },
+    { id: 4, role: 'user', lead: '❯', text: '❯ Continue', kind: 'text' },
+  ];
+  const msgs = [];
+  for (let i = 0; i < 6; i++) msgs.push(...block.map(m => ({ ...m })));
+  const raw = JSON.stringify({ v: 1, schemaVersion: 2, build: 'old-build', leaves: { '': { nextId: 99, msgs } } });
+  const file = path.join(threadsDir, 'tab-prehar60.json');
+  fs.writeFileSync(file, raw);
+  const store = createThreadStore(dir);
+  const listed = store.list('tab-prehar60');
+  const repaired = listed.leaves.flatMap(l => l.messages);
+  assert.equal(repaired.length, 2, '6 repeated 4-message blocks collapse to the 2 distinct messages (joined Leaf reply + Continue)');
+  assert.match(repaired[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
+  const backup = path.join(threadsDir, 'tab-prehar60.pre-har60.json');
+  assert.ok(fs.existsSync(backup), 'the raw pre-repair file is retained');
+  assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the backup is byte-identical to the original');
+  const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(onDisk.leaves[''].msgs.length, 2, 'the repaired store is persisted after the verified backup');
+  const reloaded = createThreadStore(dir);
+  assert.equal(reloaded.list('tab-prehar60').leaves.flatMap(l => l.messages).length, 2, 'a reload keeps the repaired store stable');
+  assert.equal(fs.readFileSync(backup, 'utf8'), raw, 'the backup is untouched by later loads');
+});

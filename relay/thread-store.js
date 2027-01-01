@@ -57,19 +57,19 @@ function createThreadStore(stateDir) {
     } catch { return []; }
   }
 
-  // Archive a v1 file with a collision-safe identity and verify the durable copy before the active file is
-  // replaced. Any failure throws; callers must leave the original file untouched (fail closed).
-  function archiveLegacy(name, rawText) {
+  // Archive a store file with a collision-safe identity and verify the durable copy before the active
+  // file is replaced. Any failure throws; callers must leave the original file untouched (fail closed).
+  function archiveRaw(name, tag, rawText) {
     const file = fileFor(name);
-    const base = file.replace(/\.json$/, '.legacy-v1.json');
+    const base = file.replace(/\.json$/, '.' + tag + '.json');
     let target = base;
     if (fs.existsSync(target)) {
       if (fs.readFileSync(target, 'utf8') === rawText) return target;
       const hash = crypto.createHash('sha256').update(rawText).digest('hex').slice(0, 12);
-      target = file.replace(/\.json$/, '.legacy-v1-' + hash + '.json');
+      target = file.replace(/\.json$/, '.' + tag + '-' + hash + '.json');
       if (fs.existsSync(target)) {
         if (fs.readFileSync(target, 'utf8') === rawText) return target;
-        target = file.replace(/\.json$/, '.legacy-v1-' + hash + '-' + Date.now() + '.json');
+        target = file.replace(/\.json$/, '.' + tag + '-' + hash + '-' + Date.now() + '.json');
       }
     }
     const tmp = target + '.tmp-' + process.pid;
@@ -87,9 +87,11 @@ function createThreadStore(stateDir) {
       throw error;
     }
     const check = fs.readFileSync(target, 'utf8');
-    if (check !== rawText) throw new Error('legacy archive verification failed');
+    if (check !== rawText) throw new Error(tag + ' archive verification failed');
     return target;
   }
+  function archiveLegacy(name, rawText) { return archiveRaw(name, 'legacy-v1', rawText); }
+  function archivePreRepair(name, rawText) { return archiveRaw(name, 'pre-har60', rawText); }
 
   function load(name) {
     let entry = sessions.get(name);
@@ -99,6 +101,7 @@ function createThreadStore(stateDir) {
     entry.loadError = '';
     let migrated = false;
     let repairedAny = false;
+    let rawText = '';
     const file = fileFor(name);
     try {
       if (!fs.existsSync(file)) {
@@ -106,7 +109,7 @@ function createThreadStore(stateDir) {
         sessions.set(name, entry);
         return entry;
       }
-      const rawText = fs.readFileSync(file, 'utf8');
+      rawText = fs.readFileSync(file, 'utf8');
       const raw = JSON.parse(rawText);
       const legacy = !(Number(raw && raw.schemaVersion) >= SCHEMA_VERSION);
       if (legacy) {
@@ -149,6 +152,19 @@ function createThreadStore(stateDir) {
       entry.loaded = false;   // allow a later load to retry a transient archive failure
       sessions.set(name, entry);
       return entry;
+    }
+    // A repaired v2 store is rewritten on disk, so retain and verify the ORIGINAL raw file first. If the
+    // backup cannot be verified, fail closed: keep the original active file and do not persist repairs.
+    if (repairedAny && rawText) {
+      try {
+        entry.repairBackup = archivePreRepair(name, rawText);
+      } catch (error) {
+        entry.loadError = error && error.message ? error.message : String(error);
+        console.error('[threads] pre-repair archive failed for ' + name + ': ' + entry.loadError);
+        entry.loaded = false;
+        sessions.set(name, entry);
+        return entry;
+      }
     }
     entry.loaded = true;
     sessions.set(name, entry);
