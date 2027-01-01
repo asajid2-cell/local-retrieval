@@ -853,14 +853,36 @@
     if (v === 'fetching' || v === 'fetched') return 'fetch';
     return v;
   }
+  // HAR-60: the thought's BODY, whichever way the TUI wrapped its header on this repaint. The header
+  // ("∴ Thinking · ~N tokens") is chrome: the same thought shows as "∴ Thinking · ~2 tokens\n\nreport."
+  // one frame and "∴ Thinking · ~2 tokens    report." (body on the header line) the next. Keying on the
+  // text after the header unifies both; an empty body leaves only the header for the __hdr__ key.
+  function thoughtBody(text) {
+    var t = String(text || '');
+    var lines = t.split('\n');
+    var seenHeader = false;
+    var out = [];
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (!seenHeader && /^\s*(?:\u2234|\ud83d\udcad)/.test(ln)) {
+        seenHeader = true;
+        ln = ln.replace(/^\s*(?:\u2234|\ud83d\udcad)\s*/, '')
+               .replace(/^Thinking(?:\u2026|\.\.\.)?(?:(?:\s*[·.:]?\s*~?\s*\d+(?:\.\d+)?\s*(?:tokens?|tok\/s|s|m|h|left|total)?\s*)+)/i, '');
+      } else if (!seenHeader && /^\s*(?:Thinking(?:\u2026|\.\.\.|:)|Thought\s+for\s+\d|Reasoning:)/i.test(ln)) {
+        seenHeader = true;
+        ln = ln.replace(/^\s*(?:Thinking(?:\u2026|\.\.\.|:)\s*(?:(?:[·.:]?\s*~?\s*\d+(?:\.\d+)?\s*(?:tokens?|tok\/s|s|m|h|left|total)?\s*)+)?|Thought\s+for\s+\d+\S*|Reasoning:)/i, '');
+      }
+      out.push(ln);
+    }
+    return collapseWs(out.join(' '));
+  }
   function canonicalKey(m) {
     var role = (m && m.role) || 'text';
     var text = String((m && m.text) || '');
     if (role === 'thought') {
-      var lines = text.split('\n');
-      var body = collapseWs(lines.slice(1).join(' '));
+      var body = thoughtBody(text);
       if (body) return 'thought|' + body;
-      var hdr = collapseWs(stripLeadGlyph(lines[0] || ''));
+      var hdr = collapseWs(stripLeadGlyph((text.split('\n')[0]) || ''));
       hdr = hdr.replace(/\b\d+(?:\.\d+)?\s*(?:s|m|h|tokens?|tok\/s|left)\b/gi, '').replace(/\s+/g, ' ').trim();
       return 'thought|__hdr__|' + hdr;
     }
@@ -873,8 +895,7 @@
     var role = (m && m.role) || 'text';
     var text = String((m && m.text) || '');
     if (role === 'thought') {
-      var lines = text.split('\n');
-      var body = collapseWs(lines.slice(1).join(' '));
+      var body = thoughtBody(text);
       if (body) return body;
     }
     return collapseWs(stripLeadGlyph(text)).replace(/(?:…|\.\.\.)$/, '');
@@ -911,20 +932,34 @@
       var rHdr = rk.indexOf('thought|__hdr__|') === 0, lHdr = lk.indexOf('thought|__hdr__|') === 0;
       if (rHdr !== lHdr) return true;
     }
-    // Prefix extension is only safe for the still-open tail message of a streamable role; interior
-    // settled messages must match their full substantive content (canonical key) exactly.
+    // Prefix extension is only safe for the still-open tail message of a streamable role; settled messages
+    // match their full substantive content (canonical key) exactly - EXCEPT for a streamable message whose
+    // repaint clipped its tail mid-word (HAR-60: "…JoinedLibra" vs "…JoinedLibrary at head /93…"): one
+    // normalised text being a prefix of the other proves the same slot when the shared opening is at least
+    // PREFIX_KIN_MIN characters (a bare "● Leaf" / "● Leaf 21's" is far too short to match this way).
     var a = textForMatch(recMsg), b = textForMatch(liveMsg);
     var streamable = rr === 'assistant' || rr === 'thought' || rr === 'tool' || rr === 'status';
     if (opts && opts.isTail && streamable) {
       if (a && b) {
         if (a === b) return true;
-        var shorter = a.length <= b.length ? a : b, longer = a.length <= b.length ? b : a;
-        if (shorter.length >= 4 && longer.indexOf(shorter) === 0) return true;
+        var shorterT = a.length <= b.length ? a : b, longerT = a.length <= b.length ? b : a;
+        if (shorterT.length >= 4 && longerT.indexOf(shorterT) === 0) return true;
       }
     }
+    if (streamable && prefixKin(a, b)) return true;
     if (rr === 'assistant' && progressFamily(recMsg.text || '') && progressFamily(recMsg.text || '') === progressFamily(liveMsg.text || '')) return true;
     if (opts && opts.isHead && rr === 'text' && !liveMsg.lead && b.length >= 16 && a.indexOf(b) >= 0) return true;
     return false;
+  }
+  var PREFIX_KIN_MIN = 24;
+  var REANCHOR_WINDOW = 400;
+  var REANCHOR_DUP_WINDOW = 80;
+  function prefixKin(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    var shorter = a.length <= b.length ? a : b, longer = a.length <= b.length ? b : a;
+    if (shorter.length < PREFIX_KIN_MIN) return false;
+    return longer.indexOf(shorter) === 0;
   }
   // Streaming growth: the live copy is strictly an extension of the recorded copy. Safe to update in
   // place even when the message is not the tail (e.g. a run-summary status follows the reply).
@@ -968,6 +1003,12 @@
     if (!m || !String(m.text || '').trim()) return null;
     if (isTransientSpinner(m)) return null;
     if (isSpinnerDebris(m)) return null;
+    // HAR-60: a thought whose whole body is a dot ("∴ Thinking · ~1 tokens\n\n.") is a live TUI tick,
+    // not something the reader needs - it only ever produced noise bubbles.
+    if ((m.role || 'text') === 'thought') {
+      var tb = thoughtBody(m.text);
+      if (tb && tb.length <= 3 && tb.replace(/[.\s…·]+/g, '').length === 0) return null;
+    }
     return m;
   }
   function safeUpdateMessage(target, incoming) {
@@ -1006,6 +1047,26 @@
     }
     return cut ? msgs.slice(cut) : msgs;
   }
+  // HAR-60: repair a POLLUTED accumulated history. A live screen that kept getting appended whole leaves
+  // the same messages in near-duplicate blocks (tab-2bf8: "● Leaf 21's" ×121, one reply ×131). Drop a
+  // message whose canonical key was already kept within the last REPAIR_DUP_WINDOW kept entries; identical
+  // turns further apart stay (a genuinely repeated message is possible, a frame repeat is local).
+  var REPAIR_DUP_WINDOW = 60;
+  function repairHistory(msgs) {
+    if (!Array.isArray(msgs)) return [];
+    var out = [], lastSeen = Object.create(null), dropped = 0;
+    for (var i = 0; i < msgs.length; i++) {
+      var m = sanitizeMessage(msgs[i]);
+      if (!m) continue;
+      var k = canonicalKey(m);
+      var at = lastSeen[k];
+      if (at !== undefined && (out.length - at) <= REPAIR_DUP_WINDOW) { dropped++; continue; }
+      lastSeen[k] = out.length;
+      out.push(m);
+    }
+    out._dropped = dropped;
+    return out;
+  }
   function mergeHistory(rec, rawLive, opts) {
     opts = opts || {};
     var keep = opts.keep || 2000;
@@ -1041,19 +1102,18 @@
       }
       if (ok) { found = { k: k, liveStart: 0 }; break; }
     }
-    // Pass 1b: one streaming-growth extension in an otherwise exact frame (reply is still being written
-    // even when a status line follows it). Only proven growth/continuity qualifies; arbitrary edits never do.
+    // Pass 1b: streaming-growth extensions in an otherwise exact frame - SEVERAL tail messages can grow in
+    // one repaint (HAR-60: a reply and its thought grow together). Only proven growth/continuity qualifies;
+    // arbitrary edits never do.
     if (!found.k) {
       for (var kg = Math.min(R, M); kg >= 1; kg--) {
-        var growIdx = -1, okG = true;
+        var grew = 0, okG = true;
         for (var ig = 0; ig < kg; ig++) {
           if (slotMatches(base[R - kg + ig], live[ig], { isHead: ig === 0, isTail: ig === kg - 1 })) continue;
-          if (growIdx < 0 && growthMatch(base[R - kg + ig], live[ig])) {
-            growIdx = ig; continue;
-          }
+          if (growthMatch(base[R - kg + ig], live[ig])) { grew++; continue; }
           okG = false; break;
         }
-        if (okG && growIdx >= 0) { found = { k: kg, liveStart: 0 }; break; }
+        if (okG && grew > 0) { found = { k: kg, liveStart: 0 }; break; }
       }
     }
     // Pass 2: leading clipped fragment skip (window scrolled mid-message) only when the fragment is
@@ -1078,6 +1138,49 @@
         break;
       }
     }
+    // Pass 3 (HAR-60): TAIL RE-ANCHOR. A recorded tail can be dirtier/longer than any later live window
+    // (one torn frame appended wholesale poisoned every later overlap: found.k stayed 0 and the whole
+    // frame was appended again and again - 100+ copies). When no suffix-prefix overlap exists, look in
+    // the last REANCHOR_WINDOW recorded messages for the best contiguous alignment of the live window's
+    // head (proven: at least 2 slots, or one slot whose matched text is >= PREFIX_KIN_MIN chars). On a
+    // hit the recorded tail AFTER the alignment is dropped (rewrite) and the live remainder is appended.
+    var reanchor = null;
+    if (!found.k) {
+      var reFrom = Math.max(0, R - REANCHOR_WINDOW);
+      var bestK = 0, bestP = -1;
+      for (var rp = reFrom; rp < R; rp++) {
+        var maxK = Math.min(M, R - rp);
+        for (var rk = 1; rk <= maxK; rk++) {
+          var pi = rp + rk - 1, li = rk - 1;
+          var okR = slotMatches(base[pi], live[li], { isHead: li === 0, isTail: li === rk - 1 }) || growthMatch(base[pi], live[li]);
+          if (!okR) break;
+          if (rk > bestK || (rk === bestK && rp > bestP)) { bestK = rk; bestP = rp; }
+        }
+      }
+      // A ONE-slot re-anchor is never proof: a single repeated opening line ("Fix 2 - the sound every
+      // frame" said again on a later turn) is a new turn, not a window to rewind to (pinned by
+      // "two different turns that open the same way are not merged"). Two aligned slots are required.
+      var prove = bestK >= 2;
+      if (prove) reanchor = { p: bestP, k: bestK };
+    }
+    if (reanchor) {
+      var reOut = base.slice(0, reanchor.p + reanchor.k);
+      var reUpdated = 0;
+      for (var ru = 0; ru < reanchor.k; ru++) {
+        var ridx = reanchor.p + ru;
+        var rsrc = live[ru];
+        var rum = safeUpdateMessage(reOut[ridx], rsrc);
+        if (rum !== reOut[ridx]) { reOut[ridx] = rum; reUpdated++; }
+      }
+      var reAppended = 0;
+      for (var ra = reanchor.k; ra < M; ra++) {
+        var rnm = live[ra];
+        reOut.push({ id: rnm.id != null ? rnm.id : nextId(), role: rnm.role || 'text', lead: rnm.lead || '', text: String(rnm.text || ''), kind: rnm.kind || 'text' });
+        reAppended++;
+      }
+      var reTrim = trimHistory(reOut, keep, keepChars);
+      return { msgs: reTrim, changed: true, overlap: reanchor.k, liveStart: 0, appended: reAppended, updated: reUpdated, reanchored: true };
+    }
     var out = base.slice();
     var updated = 0, appended = 0;
     if (found.k) {
@@ -1093,10 +1196,20 @@
         appended++;
       }
     } else {
-      for (var ja = 0; ja < M; ja++) {
-        var nm2 = live[ja];
-        out.push({ id: nm2.id != null ? nm2.id : nextId(), role: nm2.role || 'text', lead: nm2.lead || '', text: String(nm2.text || ''), kind: nm2.kind || 'text' });
-        appended++;
+      // No overlap and no anchor: still refuse to grow the history with a WHOLE frame of content it
+      // already holds (every live message's canonical key is in the last REANCHOR_DUP_WINDOW recorded
+      // messages). A frame that carries anything new is appended whole as before - one repeated opening
+      // line inside a genuinely new screen is a new turn, never dropped.
+      var dupFrom = Math.max(0, R - REANCHOR_DUP_WINDOW);
+      var tailKeys = {};
+      for (var tk = dupFrom; tk < R; tk++) tailKeys[canonicalKey(base[tk])] = true;
+      var allKnown = R > 0 && live.length > 0 && live.every(function (lm) { return !!tailKeys[canonicalKey(lm)]; });
+      if (!allKnown) {
+        for (var ja = 0; ja < M; ja++) {
+          var nm2 = live[ja];
+          out.push({ id: nm2.id != null ? nm2.id : nextId(), role: nm2.role || 'text', lead: nm2.lead || '', text: String(nm2.text || ''), kind: nm2.kind || 'text' });
+          appended++;
+        }
       }
     }
     var trimmed = trimHistory(out, keep, keepChars);
@@ -1117,6 +1230,7 @@
     var larr = Array.isArray(localRaw) ? localRaw : [];
     for (var si = 0; si < sarr.length; si++) { var sm = sanitizeMessage(sarr[si]); if (sm) server.push(sm); }
     for (var li = 0; li < larr.length; li++) { var lm = sanitizeMessage(larr[li]); if (lm) local.push(lm); }
+    server = repairHistory(server); local = repairHistory(local);
     if (!server.length) return { msgs: local, orphans: [], overlap: 0, direction: 'local-only' };
     if (!local.length) return { msgs: server, orphans: [], overlap: 0, direction: 'server-only' };
     function strictPair(a, b) { return canonicalKey(a) === canonicalKey(b); }
@@ -1406,6 +1520,7 @@
     stripGatewayFooterLines: stripGatewayFooterLines,
     canonicalKey: canonicalKey,
     mergeHistory: mergeHistory,
+    repairHistory: repairHistory,
     reconcileHistory: reconcileHistory,
     classify: classify,
     bufferKind: bufferKind,

@@ -519,3 +519,78 @@ test('HAR-56 reconcileHistory aligns a clipped local head with a newer local tur
   assert.equal(rt2.msgs[0].role, 'assistant', 'typed server survives an equal unled local duplicate');
   assert.equal(rt2.msgs[0].id, 81);
 });
+
+// HAR-60: the persisted live store for tab-2bf8 showed the SAME screen window appended over and over
+// ("● Leaf 21's" ×121, one reply ×131 ...): one torn frame broke the suffix-prefix overlap, after which
+// every later frame was appended whole. These cases replay the exact shapes.
+const STORE_FRAME = [
+  msg('assistant', "● Leaf 21's"),
+  msg('thought', '∴ Thinking · ~1 tokens\n\n.'),
+  msg('assistant', '● fixed-build simulator run got approved with a real mint (rg-c52e...) and is being verified now. On your side, the plan is still: click Check now on the open waiting page (not reload) and let me know'),
+  msg('tool', '⎿ Build76 live simulator join PASSED end-to-end with Leaf137 staged invite (req-ffb617bb43f44ceaef051188, grant rg-c52ee4ecf38f4d794f727ab3f5ea299b): inspect->join->poll approved->verify 5-key wrapper'),
+  msg('thought', '∴ Thinking · ~273 tokens\n\nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight'),
+  msg('thought', '∴ Thinking · ~31 tokens\n\nSimulator fixed-build approved; wait result. Brief operator: phone simulator approved grant; still need your screen. Short'),
+];
+const clone = (ms) => ms.map(m => ({ ...m }));
+
+test('HAR-60: a repainted window (re-wrapped thought, grown reply) is not appended again', () => {
+  const s = harness();
+  let out = s.accumulate(clone(STORE_FRAME));
+  assert.equal(out.length, 5, 'the 1-token dot thought is dropped; the rest of the frame is recorded once');
+  // Frame 2: same window; the thought header wrapped its body inline ("~273 tokens    \nPhone ...").
+  // Before HAR-60 the thought canonical keys differed and the whole frame re-appended.
+  const frame2 = clone(STORE_FRAME);
+  frame2[4] = msg('thought', '∴ Thinking · ~273 tokens    \nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight');
+  out = s.accumulate(frame2);
+  assert.equal(out.length, 5, 'the same window with a re-wrapped thought is not appended again');
+  // Frame 3: one reply grows (streaming) - updated in place, nothing repeated.
+  const frame3 = clone(frame2);
+  frame3[2] = msg('assistant', STORE_FRAME[2].text + ' when you see it.');
+  out = s.accumulate(frame3);
+  assert.equal(out.length, 5, 'a grown reply updates its slot in place');
+  const grown = out.find(m => /fixed-build/.test(m.text));
+  assert.match(grown.text, /when you see it./);
+});
+
+test('HAR-60: a torn frame does not poison the tail - the clean window re-anchors and the dirty tail is dropped', () => {
+  const s = harness();
+  s.accumulate(clone(STORE_FRAME));                       // clean window (5 messages after the dot thought)
+  const torn = [
+    msg('assistant', "●iLeafe21'sour screen. Shorteted. It reaches the"),
+    msg('peer', '→ePeer replydfromiLeaf 137: ingest-2ic (of session a78bc2c9-6ade-4d6c-9d80-b1d18c1f6680) (session 7bfdev-69546e3e059c41c99b1034dcb7609014; factr94 R'),
+  ];
+  let out = s.accumulate(torn);
+  assert.ok(out.length > 5, 'a torn frame is recorded when nothing proves otherwise');
+  // The next CLEAN frame is the window recorded before: it re-anchors on the recorded block, rewinds the
+  // dirty tail, and leaves ONE clean sequence (each message once).
+  out = s.accumulate(clone(STORE_FRAME));
+  assert.equal(out.length, 5, `dirty tail dropped, clean window recorded once; got ${JSON.stringify(out.map(m => m.text.slice(0, 24)))}`);
+  assert.ok(!out.some(m => /iLeafe21/.test(m.text)), 'the torn frame is gone');
+  assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'one Leaf bubble, not two');
+});
+
+test('HAR-60: genuinely different short assistant messages stay separate turns', () => {
+  const s = harness();
+  s.accumulate([msg('assistant', '● Approval')]);
+  let out = s.accumulate([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
+  assert.deepEqual(Array.from(out, m => m.text), ['● Approval', '● Phone'],
+    'two distinct short turns are both kept');
+  // "● Leaf" and "● Leaf 21's" share an opening shorter than the 24-char proof floor: never fused.
+  s.accumulate([msg('user', 'x')]);
+  out = s.accumulate([msg('user', 'x'), msg('assistant', "● Leaf 21's")]);
+  const before = out.slice();
+  out = s.accumulate([msg('user', 'x'), msg('assistant', '● Leaf 21\'s'), msg('assistant', '● Leaf')]);
+  assert.equal(out.filter(m => /Leaf/.test(m.text)).length, 2, 'a short fragment is not merged into a longer message');
+  assert.ok(out.length >= before.length);
+});
+
+test('HAR-60: repairHistory collapses a polluted store (repeated whole-frame blocks)', () => {
+  const s = harness();
+  const polluted = [];
+  for (let i = 0; i < 20; i++) polluted.push(...clone(STORE_FRAME));
+  // A re-wrapped copy of the long thought has the same canonical body and is not a new message.
+  polluted.push(msg('thought', '∴ Thinking · ~273 tokens    \nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight'));
+  const out = s.MuxThreads.repairHistory(polluted);
+  assert.equal(out.length, 5, `one of each distinct message kept; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
+  assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'the repeated Leaf bubble appears once');
+});

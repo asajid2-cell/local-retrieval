@@ -98,6 +98,7 @@ function createThreadStore(stateDir) {
     entry.legacyError = '';
     entry.loadError = '';
     let migrated = false;
+    let repairedAny = false;
     const file = fileFor(name);
     try {
       if (!fs.existsSync(file)) {
@@ -123,7 +124,11 @@ function createThreadStore(stateDir) {
       } else if (raw && raw.leaves && typeof raw.leaves === 'object') {
         for (const [key, leaf] of Object.entries(raw.leaves)) {
           if (!leaf || !Array.isArray(leaf.msgs)) continue;
-          const msgs = leaf.msgs;
+          let msgs = leaf.msgs;
+          if (MuxThreads.repairHistory) {
+            const repaired = MuxThreads.repairHistory(msgs);
+            if (repaired.length !== msgs.length) { msgs = repaired; repairedAny = true; }
+          }
           let maxId = Number(leaf.nextId) | 0;
           for (const m of msgs) {
             const n = Number(m && m.id);
@@ -147,7 +152,7 @@ function createThreadStore(stateDir) {
     }
     entry.loaded = true;
     sessions.set(name, entry);
-    if (migrated) {
+    if (migrated || repairedAny) {
       entry.dirty = true;
       persist(name);
     }
