@@ -150,18 +150,23 @@ test('one popup: open/switch/close, pointer exclusivity, and zero bytes on open 
     // a hardware Escape outside an editable field stays a plain way out of the sheet.
     await openSheet(page);
     await go(page, 'keys');
+    // Everything since the first mark - section switches, the pointer handoff, the pad keyboard chip, the
+    // close button, the pinned toggle and this open on Keys - wrote ZERO input bytes.
+    assert.deepEqual(inputFrames(host, mark), [],
+      'pointer handoff, pad keyboard chip, close, the pinned toggle and opening on Keys must write zero input frames');
     const mEsc = host.messages.length;
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
     assert.equal(inputSince(host, mEsc), '\x1b', 'hardware Escape on the Keys section must reach the app as ONE ESC byte');
     assert.equal(await page.evaluate(() => document.getElementById('actionsheet').hidden), false,
       'Escape on Keys must never double as close');
+    // The Scroll-section hardware Escape (an ordinary way out) must write ZERO input bytes: mark it here.
+    const markTraffic = host.messages.length;
     await go(page, 'scroll');
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
 
     // A view switch and a session switch both drop the sheet.
-    const markTraffic = host.messages.length;   // after the Keys-section ESC above; this part writes nothing
     await openSheet(page);
     await page.evaluate(() => setMobileView('threads'));
     await page.waitForFunction(() => document.getElementById('actionsheet').hidden);
@@ -1359,4 +1364,42 @@ test('the sheet left open with the keyboard dismissed survives a background/fore
   await go(page, 'keys');
   await go(page, 'type');
   assert.equal(await textFocused(page), true, 'the Type tab still focuses the prompt bar after the app switch');
+});
+
+// HAR-54 review (AGY P1): a MODAL owns Escape while the Keys sheet is open. An open copy view / an open
+// dialog sets #app inert WITHOUT closing the sheet; the Keys Escape handler must not swallow Escape,
+// must not send ESC into the background PTY, and must not stop the modal from closing.
+test('a modal owns Escape while the Keys sheet is open (HAR-54 P1)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page, host } = ctx;
+  try {
+    await openSheet(page);
+    await go(page, 'keys');
+    const mark = host.messages.length;
+    // 1) The copy view (modal overlay, #app inert).
+    await page.evaluate(() => openCopyView());
+    assert.equal(await page.evaluate(() => document.getElementById('copyview').hidden), false, 'the copy view is open');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => document.getElementById('copyview').hidden), true, 'Escape closes the copy view');
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').hidden), false,
+      'the sheet stays open behind the copy view');
+    assert.deepEqual(inputFrames(host, mark), [], 'Escape in the copy view must not send ESC to the PTY');
+    // 2) An open dialog (openDialog sets #app inert and shows the modal dialog).
+    await page.evaluate(() => openDialog('#composedlg'));
+    assert.equal(await page.evaluate(() => !!document.querySelector('dialog[open]')), true, 'the dialog is open');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => !!document.querySelector('dialog[open]')), false, 'Escape closes the dialog');
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').hidden), false,
+      'the sheet stays open behind the dialog');
+    assert.deepEqual(inputFrames(host, mark), [], 'Escape in the dialog must not send ESC to the PTY');
+    // 3) With the modal gone (and nothing editable focused), Escape on Keys is the app's key again.
+    await page.evaluate(() => { const a = document.activeElement; if (a && a.blur) a.blur(); });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(inputSince(host, mark), '\x1b', 'Escape on Keys reaches the app once the modal is gone');
+    assert.equal(await page.evaluate(() => document.getElementById('actionsheet').hidden), false,
+      'the Keys sheet still stays open on Escape');
+  } finally { /* boot registers teardown */ }
 });

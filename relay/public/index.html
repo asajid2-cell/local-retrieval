@@ -2977,8 +2977,12 @@ function initMobileViews(){
       // ESCAPE GOES TO THE APP (HAR-54). The composer is a prompt surface like the sheet's prompt bar: a
       // hardware Escape while typing is the session's key (cancel a menu, leave insert mode), never a
       // swallowed keypress. Enter sends; Escape passes one lone ESC byte through the same signed seam.
+      // Not in the parked Transcript archive (no send target there) and never for an IME or a modified Escape.
       ta.addEventListener('keydown', e=>{
-        if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); send('i','\x1b'); markActive(); return; }
+        if(e.key==='Escape'){
+          if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || chatMode==='transcript' || !current) return;
+          e.preventDefault(); e.stopPropagation(); clearMods(); send('i','\x1b'); markActive(); return;
+        }
         if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); }
       });
     }
@@ -8295,10 +8299,15 @@ function wireSheet(){
   // A hardware Escape outside an editable field. On the KEYS section the sheet IS the session's keyboard,
   // so Escape is the app's key exactly as it is while typing (HAR-54): it sends one ESC byte and the sheet
   // stays open. On the other sections (Scroll, Pointer) it stays a plain way out of the sheet.
+  // A MODAL owns Escape: an open copy view / dialog / inert #app (the overlays set inert without closing the
+  // sheet) keep their own Escape - never send ESC into a background PTY and never stop their close.
   document.addEventListener('keydown', e=>{
     if(sheetSection===null || e.key!=='Escape') return;
     if(sheetEditable()) return;                 // the textarea / terminal owns this Escape
-    if(sheetSection==='keys'){ e.preventDefault(); e.stopPropagation(); send('i','\x1b'); markActive(); return; }
+    var appEl=$('#app'), copyEl=$('#copyview');
+    if((appEl && appEl.inert) || (copyEl && !copyEl.hidden) || document.querySelector('dialog[open]')) return;
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;   // an IME / modified Escape is not the app's Esc
+    if(sheetSection==='keys'){ e.preventDefault(); e.stopPropagation(); clearMods(); send('i','\x1b'); markActive(); return; }
     e.preventDefault(); e.stopPropagation(); sheetClose();
   }, true);
   buildSheetKeys();
