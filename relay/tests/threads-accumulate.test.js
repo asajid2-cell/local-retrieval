@@ -591,6 +591,109 @@ test('HAR-60: repairHistory collapses a polluted store (repeated whole-frame blo
   // A re-wrapped copy of the long thought has the same canonical body and is not a new message.
   polluted.push(msg('thought', '∴ Thinking · ~273 tokens    \nPhone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight'));
   const out = s.MuxThreads.repairHistory(polluted);
-  assert.equal(out.length, 5, `one of each distinct message kept; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
+  // 4 distinct messages: the 1-token dot tick is dropped and the "Leaf 21's" fragment is joined back
+  // onto the "fixed-build ..." continuation it was split from (HAR-60 fragment join).
+  assert.equal(out.length, 4, `one of each distinct message kept; got ${out.length}: ${JSON.stringify(out.map(m => m.text.slice(0, 20)))}`);
   assert.equal(out.filter(m => /Leaf 21/.test(m.text)).length, 1, 'the repeated Leaf bubble appears once');
+  assert.match(out[0].text, /^● Leaf 21's fixed-build simulator run got approved/,
+    'the fragment and its continuation are one reply again after repair');
+  const twoShort = s.MuxThreads.repairHistory([msg('assistant', '● Approval'), msg('assistant', '● Phone')]);
+  assert.equal(twoShort.length, 2, 'genuinely distinct short assistant messages stay separate');
+});
+
+// HAR-60: live rows captured from tab-2bf8 (209x51) while the agent streamed. The TUI splits ONE
+// assistant reply into separate "● ..." text blocks around a tiny thinking blip:
+//   row 35 "● v1.4" / row 37 "∴ Thinking · ~1 tokens" / row 40 "  ." / row 41 "● consolidated spec ..."
+// which rendered as a bare "v1.4"/"Leaf" bubble plus a Thinking group. These are the exact row shapes.
+const row = (text, wrapped = false, i = 0) => ({ i, text, wrapped });
+test('HAR-60: segmenter joins an assistant reply split around a tiny thinking tick (live rows)', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  const rows = [
+    row('● The fresh', false, 2),
+    row('', false, 3),
+    row('∴ Thinking · ~1 tokens', true, 4),
+    row('', false, 5),
+    row('  .', false, 6),
+    row('', false, 7),
+    row('● Orange review (morihitorii /u/1, Neon High) returned BLOCKER. The review found real issues in the spec:', true, 8),
+    row('  - 4 blockers: personal USK derivation/Freenet base64 not normative.', true, 10),
+  ];
+  const msgs = T.segment(rows);
+  assert.equal(msgs.length, 1, `one joined assistant message, got ${JSON.stringify(Array.from(msgs, m => m.role + ':' + m.text.slice(0, 30)))}`);
+  assert.equal(msgs[0].role, 'assistant');
+  assert.match(msgs[0].text, /^● The fresh Orange review \(morihitorii \/u\/1, Neon High\) returned BLOCKER/);
+  assert.match(msgs[0].text, /4 blockers: personal USK derivation/, 'the continuation body survives the join');
+
+  const second = T.segment([
+    row('● v1.4', false, 35),
+    row('', false, 36),
+    row('∴ Thinking · ~1 tokens', false, 37),
+    row('', false, 38),
+    row('  .', false, 39),
+    row('', false, 40),
+    row('● consolidated spec is in place (version-history header + precedence header lines 3-4).', false, 41),
+    row('  Vectors are regenerating.', false, 42),
+  ]);
+  assert.equal(second.length, 1);
+  assert.match(second[0].text, /^● v1\.4 consolidated spec is in place/);
+  assert.match(second[0].text, /Vectors are regenerating\./);
+
+  // Exact store-row shape: the "Leaf 21's" fragment + the 1-token tick + the continuation reply.
+  const third = T.segment([
+    row("● Leaf 21's", false, 0),
+    row('', false, 1),
+    row('∴ Thinking · ~1 tokens', false, 2),
+    row('', false, 3),
+    row('  .', false, 4),
+    row('', false, 5),
+    row('● fixed-build simulator run got approved with a real mint and is being verified now.', false, 6),
+  ]);
+  assert.equal(third.length, 1);
+  assert.match(third[0].text, /^● Leaf 21's fixed-build simulator run got approved/);
+
+  // A tiny non-dot thinking blip between the two blocks (older live store rows: "report.") also joins.
+  const fourth = T.segment([
+    row('● Leaf', false, 0),
+    row('∴ Thinking · ~2 tokens', false, 1),
+    row('  report.', false, 2),
+    row('● 137also confirms the Build 76 simulator join PASS end-to-end.', false, 3),
+  ]);
+  assert.equal(fourth.length, 1);
+  assert.match(fourth[0].text, /^● Leaf 137also confirms the Build 76 simulator join PASS/);
+
+  // The joined frame then accumulates cleanly on every repaint (nothing torn or repeated).
+  let out = s.accumulate(T.segment(rows));
+  out = s.accumulate(T.segment(rows));
+  assert.equal(out.length, 1, 'a repaint of the joined frame does not append it again');
+});
+
+test('HAR-60: genuinely distinct short assistant messages are not joined', () => {
+  const s = harness();
+  const T = s.MuxThreads;
+  // Plain neighbours with NO thinking tick between them are two real turns, never one split reply.
+  const two = T.segment([row('● Approval', false, 0), row('● Phone', false, 1)]);
+  assert.deepEqual(Array.from(two, m => m.text), ['● Approval', '● Phone']);
+  const two1 = T.segment([row('● Phone', false, 0), row('● Build 76 just passed its live simulator join.', false, 1)]);
+  assert.equal(two1.length, 2, 'a truthful "Phone" then "Build 76 ..." pair stays two messages');
+  // A substantively large thought between two assistant messages is real reasoning: never bridge it.
+  const substantial = T.segment([
+    row('● Leaf', false, 0),
+    row('∴ Thinking · ~273 tokens', false, 1),
+    row('', false, 2),
+    row('  Phone Build76 simulation join PASS! Need report operator; ask 21 finish commit/push and then what? Next: Build 76 TestFlight', false, 3),
+    row('● Something else entirely', false, 4),
+  ]);
+  assert.equal(substantial.filter(m => m.role === 'thought').length, 1, 'the real thought stays');
+  assert.equal(substantial.filter(m => m.role === 'assistant').length, 2, 'a substantive thought does not join two replies');
+  // A tool message blocks the join even around a tiny tick.
+  const withTool = T.segment([
+    row('● Approval', false, 0),
+    row('∴ Thinking · ~1 tokens', false, 1),
+    row('  .', false, 2),
+    row('⎿  $ npm test', false, 3),
+    row('● is confirmed server-side.', false, 4),
+  ]);
+  assert.equal(withTool.filter(m => m.role === 'assistant').length, 2, 'a tool between fragments blocks the join');
+  assert.equal(withTool.filter(m => m.role === 'tool').length, 1);
 });

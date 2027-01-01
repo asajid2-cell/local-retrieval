@@ -576,6 +576,8 @@
       if (/(?:…|\.\.\.)?\s*\d+\s+earlier lines hidden/i.test(m.text)) m.clipped = true;
       m.index = n;
     }
+    out = joinAssistantFragments(out);
+    for (var jn = 0; jn < out.length; jn++) out[jn].index = jn;
     return out.filter(function (m) { return m.text !== ''; });
   }
 
@@ -1011,6 +1013,52 @@
     }
     return m;
   }
+  // HAR-60: the streaming TUI splits ONE assistant reply into separate "● ..." text blocks around a
+  // tiny thinking tick ("∴ Thinking · ~1 tokens" / ".", "~2 tokens" / "report.", "~4 tokens" /
+  // ". Keep concise.") whenever the model emits text -> thinking -> text in the same response. Live rows
+  // caught it mid-stream: "● v1.4" then the tick then "● consolidated spec is in place ...", which
+  // rendered as bare "Leaf"/"Leaf 21's"/"v1.4" bubbles plus repeated Thinking groups. A tick with a tiny
+  // token count and a few words is never real reasoning; a substantive thought is.
+  function thoughtTokenCount(text) {
+    var m = /~\s*(\d+(?:\.\d+)?)\s*tokens?/i.exec(String(text || ''));
+    return m ? Number(m[1]) : Infinity;
+  }
+  function isEphemeralThought(m) {
+    if (!m || (m.role || 'text') !== 'thought') return false;
+    var tb = thoughtBody(m.text);
+    if (tb && tb.length <= 3 && tb.replace(/[.\s…·]+/g, '').length === 0) return true;
+    if (thoughtTokenCount(m.text) > 8) return false;
+    return tb ? tb.split(/\s+/).filter(Boolean).length <= 6 : true;
+  }
+  // HAR-60: assistant-fragment join. Join two assistant messages ONLY when ephemeral thinking ticks are
+  // the ONLY thing between them (after HAR-60 drops those ticks they are adjacent). A substantive
+  // thought, a tool/toolcall, a user/peer turn, or two plain neighbours with no tick at all keeps them
+  // separate ("● Approval" then "● Phone" is two turns, not one split reply).
+  function joinAssistantFragments(msgs) {
+    var out = [], i = 0;
+    while (i < msgs.length) {
+      var m = msgs[i];
+      if (!m || (m.role || 'text') !== 'assistant') { out.push(m); i++; continue; }
+      var work = m, j = i + 1;
+      for (;;) {
+        var k = j, ticks = 0;
+        while (k < msgs.length && isEphemeralThought(msgs[k])) { ticks++; k++; }
+        if (!ticks || k >= msgs.length) break;
+        var cont = msgs[k];
+        if (!cont || (cont.role || 'text') !== 'assistant') break;
+        var rest = String(cont.text || '').replace(/^[ \t]*[●⏺○]\s*/, '').replace(/^[ \t]+/, '');
+        if (!rest.trim()) break;
+        var joined = String(work.text || '').replace(/[ \t]+$/, '') + ' ' + rest;
+        var upd = { text: joined, kind: blockKind(joined) };
+        if (Array.isArray(work.lines)) upd.lines = joined.split('\n');
+        work = Object.assign({}, work, upd);
+        j = k + 1;
+      }
+      out.push(work);
+      i = j;
+    }
+    return out;
+  }
   function safeUpdateMessage(target, incoming) {
     var t = String(target.text || ''), i = String(incoming.text || '');
     if (!i.trim()) return target;
@@ -1054,9 +1102,16 @@
   var REPAIR_DUP_WINDOW = 60;
   function repairHistory(msgs) {
     if (!Array.isArray(msgs)) return [];
+    // Join stored assistant fragments BEFORE sanitize drops their 1-token dot tick, so the persisted
+    // polluted store is repaired exactly like a fresh frame ("● Leaf" + tick + "● 137also confirms...").
+    var raw = [];
+    for (var r = 0; r < msgs.length; r++) {
+      if (msgs[r] && String(msgs[r].text || '').trim()) raw.push(msgs[r]);
+    }
+    raw = joinAssistantFragments(raw);
     var out = [], lastSeen = Object.create(null), dropped = 0;
-    for (var i = 0; i < msgs.length; i++) {
-      var m = sanitizeMessage(msgs[i]);
+    for (var i = 0; i < raw.length; i++) {
+      var m = sanitizeMessage(raw[i]);
       if (!m) continue;
       var k = canonicalKey(m);
       var at = lastSeen[k];
