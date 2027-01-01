@@ -80,7 +80,7 @@ class ParseRealTranscriptTests(unittest.TestCase):
         self.assertNotIn("Reply expected.", peer_reply["text"])
 
     def test_multiblock_records_share_line_offset_and_keep_unique_ids(self):
-        rows = self.by_uuid["1edf4f8a-0f64-4152-ad8e-c721f7d16765"]
+        rows = [(e, s, x) for e, s, x in self.rows if e["id"].startswith("msg:msg_011CiXrxYFagxBV7vHFiHg2P#")]
         # empty thinking block is skipped; one text + two tool_use blocks remain
         self.assertEqual([e["role"] for e, _s, _e in rows], ["assistant", "toolcall", "toolcall"])
         self.assertEqual(len({s for _e, s, _x in rows}), 1, "all blocks of one record share one line start")
@@ -89,7 +89,7 @@ class ParseRealTranscriptTests(unittest.TestCase):
         self.assertEqual([e["toolName"] for e, _s, _x in rows[1:]], ["Bash", "Bash"])
         self.assertIn("waits for both relays", rows[0][0]["text"])
 
-        rows2 = self.by_uuid["cbb7d127-bc82-4e24-b18d-4b4409f744cc"]
+        rows2 = [(e, s, x) for e, s, x in self.rows if e["id"].startswith("msg:29f208a526e03a32d0fe54707ad2bc95#")]
         self.assertEqual([e["role"] for e, _s, _x in rows2], ["thought", "toolcall"])
 
     def test_compaction_boundary_and_summaries(self):
@@ -114,11 +114,10 @@ class ParseRealTranscriptTests(unittest.TestCase):
         replayed = [(0, multi_line), (len(multi_line) + 1, multi_line)]
         live_chat.reset_caches()
         out = live_chat._normalize_lines(replayed, "dup|stream")
-        self.assertEqual([e["id"] for e, _s, _e in out],
-                         ["1edf4f8a-0f64-4152-ad8e-c721f7d16765#0",
-                          "1edf4f8a-0f64-4152-ad8e-c721f7d16765#1",
-                          "1edf4f8a-0f64-4152-ad8e-c721f7d16765#2"])
+        ids = [e["id"] for e, _s, _e in out]
         self.assertEqual(len(out), 3, "replayed copy is collapsed to the same logical events")
+        self.assertEqual(len(set(ids)), 3)
+        self.assertTrue(all(i.startswith("msg:msg_011CiXrxYFagxBV7vHFiHg2P#") for i in ids))
 
     def test_process_identity_rejects_stale_started_at(self):
         import os
@@ -207,10 +206,10 @@ class PaginationTests(unittest.TestCase):
         key = "k"
         entries, _ = fixture_entries()
         full = live_chat._normalize_lines(entries, key)
-        blocks_by_record = {}
-        for event, _s, _e in full:
-            blocks_by_record.setdefault(event["id"].split("#")[0], set()).add(event["id"])
-        multi = [base for base, ids in blocks_by_record.items() if len(ids) > 1]
+        blocks_by_line = {}
+        for event, start, _end in full:
+            blocks_by_line.setdefault(start, set()).add(event["id"])
+        multi = [ids for ids in blocks_by_line.values() if len(ids) > 1]
         self.assertTrue(multi, "fixture carries real multi-block assistant records")
         pages = []
         tail = live_chat._read_tail(self.path, key, max_bytes=7000, max_events=1)
@@ -227,11 +226,11 @@ class PaginationTests(unittest.TestCase):
             if not page.get("hasOlder"):
                 break
         for page in pages:
-            ids = [e["id"] for e in page["events"]]
-            for base in multi:
-                in_page = {i for i in ids if i.split("#")[0] == base}
+            ids = {e["id"] for e in page["events"]}
+            for block_ids in multi:
+                in_page = ids & block_ids
                 if in_page:
-                    self.assertEqual(in_page, blocks_by_record[base],
+                    self.assertEqual(in_page, block_ids,
                                      "a page split a multi-block record at the cut boundary")
 
     def test_torn_trailing_record_is_ignored_until_complete(self):
@@ -474,6 +473,88 @@ class ResolverAndHandleTests(unittest.TestCase):
         r = self._resolve()
         self.assertFalse(r["ok"])
         self.assertEqual(r["code"], "unresolved-transcript")
+
+
+class RealClassifierTests(unittest.TestCase):
+    """Real records from live transcripts covering the non-operator user shapes Gemini flagged."""
+
+    @classmethod
+    def setUpClass(cls):
+        live_chat.reset_caches()
+        path = os.path.join(HERE, "fixtures", "har61-classifier-records.jsonl")
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        cls.entries, _ = live_chat._split_complete_lines(raw, 0)
+        cls.rows = live_chat._normalize_lines(cls.entries, "classifier|stream")
+        cls.events = [e for e, _s, _x in cls.rows]
+
+    def test_stop_hook_peer_is_peer_not_system_or_user(self):
+        peers = [e for e in self.events if e["role"] == "peer" and e["peer"].get("sender") == "chron"]
+        self.assertGreaterEqual(len(peers), 1, "Stop-hook delivered Gateway peer must parse as peer")
+        self.assertEqual(peers[0]["peer"]["kind"], "request")
+        self.assertIn("Persistent chron", peers[0]["peer"]["summary"])
+        self.assertFalse(any(e["role"] == "user" and "Stop hook feedback" in e["text"] for e in self.events))
+
+    def test_questions_rail_is_system_rail_not_operator(self):
+        rails = [e for e in self.events if e["role"] == "system" and e.get("kind") == "rail"]
+        self.assertEqual(len(rails), 1)
+        self.assertIn("Questions rail update", rails[0]["text"])
+        self.assertEqual(rails[0]["systemKind"], "rail")
+
+    def test_duplicate_message_id_text_blocks_collapse_to_one_event(self):
+        # Real records 217/272 in leaf 674546f0: same message.id/timestamp/text, fresh record uuids.
+        assistant_text = [e for e in self.events if e["role"] == "assistant" and "msg_011CiRbsMSnm8hf4fhhSismm" in e["id"]]
+        self.assertEqual(len(assistant_text), 1, "replayed identical assistant block renders once")
+        self.assertIn("On it. I'll merge the PR", assistant_text[0]["text"])
+
+    def test_stop_hook_multi_peer_batch_splits_into_peer_events(self):
+        multi = [e for e in self.events if e["role"] == "peer" and e["peer"].get("sender") == "Leaf 5: archor"]
+        self.assertGreaterEqual(len(multi), 1)
+        leaf5box = [e for e in self.events if e["role"] == "peer" and e["peer"].get("sender", "").startswith("Leaf 5: box")]
+        self.assertGreaterEqual(len(leaf5box), 1, "second peer in a batched Stop-hook record is its own peer event")
+        self.assertTrue(all(e["role"] != "user" for e in self.events if "Gateway peer" in e["text"]))
+
+    def test_synthetic_heartbeat_leaf_wire_sidechain_and_redaction(self):
+        live_chat.reset_caches()
+        raw_lines = [
+            json.dumps({"type": "user", "uuid": "hb-1", "timestamp": "2027-01-01T00:00:00Z",
+                        "message": {"role": "user", "content": "[heartbeat] wake up and check"}}),
+            json.dumps({"type": "user", "uuid": "leaf-1", "timestamp": "2027-01-01T00:00:01Z",
+                        "message": {"role": "user", "content": "Message from Leaf 21: report is ready\nLEAF_REPORT_BACK_LINE do not reply"}}),
+            json.dumps({"type": "assistant", "uuid": "side-1", "isSidechain": True, "timestamp": "2027-01-01T00:00:02Z",
+                        "message": {"id": "m-side", "role": "assistant", "content": [{"type": "text", "text": "subagent only"}]}}),
+            json.dumps({"type": "user", "uuid": "sec-1", "timestamp": "2027-01-01T00:00:03Z",
+                        "message": {"role": "user", "content": "curl -H 'Authorization: Bearer abcdefghijklmnop123456' --token=supersecret sk-ant-abcdef1234567890"}}),
+        ]
+        entries = [(i, line.encode()) for i, line in enumerate(raw_lines)]
+        events = [e for e, _s, _x in live_chat._normalize_lines(entries, "classifier|synthetic")]
+        by_uuid = {e["id"].split("#")[0]: e for e in events}
+        self.assertEqual(by_uuid["hb-1"]["role"], "system")
+        self.assertEqual(by_uuid["hb-1"]["kind"], "heartbeat")
+        self.assertEqual(by_uuid["leaf-1"]["role"], "peer")
+        self.assertEqual(by_uuid["leaf-1"]["peer"]["kind"], "leaf")
+        self.assertEqual(by_uuid["leaf-1"]["peer"]["sender"], "Leaf 21")
+        self.assertNotIn("LEAF_REPORT_BACK_LINE", by_uuid["leaf-1"]["text"])
+        self.assertFalse(any("subagent only" in e["text"] for e in events), "sidechain records are dropped")
+        sec = by_uuid["sec-1"]["text"]
+        self.assertNotIn("abcdefghijklmnop123456", sec)
+        self.assertNotIn("supersecret", sec)
+        self.assertNotIn("sk-ant-abcdef1234567890", sec)
+        self.assertIn("[redacted]", sec)
+
+    def test_base64_image_blocks_are_summarized_not_inlined(self):
+        live_chat.reset_caches()
+        blob = "A" * 50000
+        rec = {"type": "user", "uuid": "img-1", "timestamp": "2027-01-01T00:00:04Z",
+               "message": {"role": "user", "content": [
+                   {"type": "tool_result", "tool_use_id": "t1",
+                    "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": blob}}]},
+                   {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": blob}},
+               ]}}
+        events = [e for e, _s, _x in live_chat._normalize_lines([(0, json.dumps(rec).encode())], "classifier|img")]
+        self.assertTrue(any(e["role"] == "tool" and "image/png" in e["text"] for e in events))
+        self.assertTrue(any(e["role"] == "user" and "image/jpeg" in e["text"] for e in events))
+        self.assertFalse(any("AAAA" * 100 in e["text"] for e in events))
 
 
 if __name__ == "__main__":

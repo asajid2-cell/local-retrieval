@@ -101,6 +101,14 @@ PEER_FIELD_RE = re.compile(r"^(Kind|Message ID|Reply-to|Summary):\s*(.*)$")
 PEER_FOOTER_RE = re.compile(r"\n?Reply expected\. To reply:[\s\S]*$")
 ZERO_WIDTH = "\u200b\u200c\u200d\ufeff"
 
+# Secret shapes that must not travel from a transcript over the relay/browser. Mirrors Gateway's own
+# redactSecrets patterns (best-effort scrub of well-known credential shapes).
+_REDACT_AUTH_HEADERS = re.compile(r"\b(Authorization|Proxy-Authorization)\s*:\s*[^\r\n\"']+", re.I)
+_REDACT_BEARER = re.compile(r"\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=\-]{8,}", re.I)
+_REDACT_FLAGS = re.compile(r"(--(?:password|passwd|token|api-key|apikey|secret))(\s+|=)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)", re.I)
+_REDACT_ASSIGN = re.compile(r"\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|key)\b(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"'&;]+)", re.I)
+_REDACT_PREFIX = re.compile(r"\b(sk-ant-?|sk-|rk-|ghp_|gho_|ghu_|ghs_|xoxb-|xoxp-|AKIA|ASIA|AIza)[A-Za-z0-9_\-]{8,}\b")
+
 _TOOL_NAMES = {}  # streamKey -> { tool_use id -> name } bounded
 
 
@@ -257,7 +265,8 @@ def _gateway_session_root_candidates(descendants, config_home):
             mtime = entry.stat().st_mtime_ns
         except Exception:
             mtime = 0
-        out.append((pid, sid, mtime))
+        live_status = str(data.get("status") or peer.get("status") or "")
+        out.append((pid, sid, mtime, live_status))
     out.sort(key=lambda row: row[2], reverse=True)
     return out
 
@@ -374,7 +383,7 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
 
     # Choose the newest candidate whose transcript can be resolved (multiple gateways may share a tree).
     last_error = {"ok": False, "code": "no-gateway-session", "detail": "no Gateway session is running under this tab"}
-    for gw_pid, process_sid, _mtime in candidates:
+    for gw_pid, process_sid, _mtime, live_status in candidates:
         index_self = _index_entry(process_sid, config_home)
         family_root = str(index_self.get("rootSessionId") or "")
         if not _valid_sid(family_root):
@@ -423,6 +432,7 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
             "speaker": leaf["label"],
             "leaf": leaf,
             "gatewayPid": gw_pid,
+            "liveStatus": live_status,
             "transcriptPath": transcript,
         }
     return last_error
@@ -430,11 +440,24 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
 
 # ---- Transcript JSONL -> normalized events -------------------------------------------------------
 
+def _redact_secrets(text):
+    try:
+        text = _REDACT_AUTH_HEADERS.sub(lambda m: m.group(1) + ": [redacted]", text)
+        text = _REDACT_BEARER.sub(lambda m: m.group(1) + " [redacted]", text)
+        text = _REDACT_FLAGS.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+        text = _REDACT_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+        text = _REDACT_PREFIX.sub("[redacted-key]", text)
+        return text
+    except Exception:
+        return text
+
+
 def _clean_text(value, cap=MAX_EVENT_TEXT):
     text = str(value if value is not None else "")
     if text and any(ch in text for ch in ZERO_WIDTH):
         text = "".join(ch for ch in text if ch not in ZERO_WIDTH)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _redact_secrets(text)
     if len(text) > cap:
         return text[:cap].rstrip() + "\n… [" + str(len(text) - cap) + " more characters]"
     return text
@@ -442,6 +465,7 @@ def _clean_text(value, cap=MAX_EVENT_TEXT):
 
 def _one_line(value, cap=MAX_JSON_FIELD):
     text = re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+    text = _redact_secrets(text)
     return text if len(text) <= cap else text[:cap - 1] + "…"
 
 
@@ -450,6 +474,7 @@ def _json_stringify(value, cap=MAX_TOOL_INPUT):
         raw = json.dumps(value, ensure_ascii=False)
     except Exception:
         raw = str(value)
+    raw = _redact_secrets(raw)
     if len(raw) > cap:
         return raw[:cap] + "…"
     return raw
@@ -556,17 +581,29 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
         return []
     if not isinstance(record, dict):
         return []
+    if record.get("isSidechain") is True:
+        return []  # subagent sidechain records are not the main conversation
     rtype = str(record.get("type") or "")
     uuid = str(record.get("uuid") or "")
     base_id = uuid or fallback_id
     ts = str(record.get("timestamp") or "")
     message = record.get("message") if isinstance(record.get("message"), dict) else {}
+    message_id = str(message.get("id") or "")
     is_meta = bool(record.get("isMeta"))
     events = []
 
-    def push(role, kind, body, **extra):
+    def assistant_event_id(btype, sig_source):
+        # Assistant turns are written one content block per JSONL line, all sharing message.id, and
+        # resumed/forked history replays those blocks with fresh record uuids. Key on message.id +
+        # block type + content digest so every block is distinct and a replay is the SAME logical id.
+        if not message_id:
+            return ""
+        digest = hashlib.sha1(str(sig_source).encode("utf-8", "replace")).hexdigest()[:16]
+        return "msg:" + message_id + "#" + btype + ":" + digest
+
+    def push(role, kind, body, event_id=None, **extra):
         event = {
-            "id": base_id + "#" + str(len(events)),
+            "id": event_id or (base_id + "#" + str(len(events))),
             "role": role,
             "text": _clean_text(body),
             "ts": ts,
@@ -590,17 +627,21 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
                 if btype == "thinking":
                     thinking = _clean_text(block.get("thinking") or block.get("text") or "")
                     if thinking.strip():
-                        push("thought", "thought", thinking)
+                        push("thought", "thought", thinking,
+                             event_id=assistant_event_id("think", thinking))
                 elif btype == "text":
                     body = _clean_text(block.get("text") or "")
                     if body.strip():
-                        push("assistant", "text", body)
+                        push("assistant", "text", body,
+                             event_id=assistant_event_id("text", body))
                 elif btype == "tool_use":
                     tid = str(block.get("id") or "")
                     name = str(block.get("name") or "tool")
                     if tid:
                         tool_names[tid] = name
+                    sig = ("tool:" + tid) if tid else ("tool-" + name + "\x00" + _json_stringify(block.get("input"), MAX_TOOL_INPUT))
                     push("toolcall", "toolcall", _toolcall_summary(name, block.get("input")),
+                         event_id=assistant_event_id("tool", sig),
                          toolName=name, toolId=tid, input=_json_stringify(block.get("input"), MAX_TOOL_INPUT))
         return events
 
@@ -610,12 +651,49 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
             body = content.strip()
             if not body:
                 return events
-            if body.startswith("<<<OPERATOR_WORDS>>>"):
-                pushed = _clean_text(body)
-                push("compaction", "compaction_summary", pushed)
-                return events
-            if body.startswith("This session is being continued from a previous conversation"):
+            if record.get("isCompactSummary") is True or body.startswith("<<<OPERATOR_WORDS>>>") \
+                    or body.startswith("<<<COMPACT_BOUNDARY_POINTER>>>") \
+                    or body.startswith("This session is being continued from a previous conversation"):
                 push("compaction", "compaction_summary", _clean_text(body))
+                return events
+            body_class = body
+            if body.startswith("Stop hook feedback:"):
+                stop_rest = body[len("Stop hook feedback:"):].lstrip("\n ")
+                if stop_rest.startswith("Gateway peer "):
+                    blocks = re.split(r"\n(?=Gateway peer )", stop_rest)
+                    parsed = False
+                    leftovers = []
+                    for chunk in blocks:
+                        chunk = chunk.strip()
+                        if not chunk:
+                            continue
+                        peer = _parse_peer_header(chunk)
+                        if peer:
+                            push("peer", peer["kind"], peer["text"], peer=peer)
+                            parsed = True
+                        else:
+                            leftovers.append(chunk)
+                    if parsed:
+                        for chunk in leftovers:
+                            push("system", "meta", _clean_text(_one_line(chunk, 2000)), systemKind="stop-hook")
+                        return events
+                body_class = stop_rest
+            if body_class.startswith("Questions rail") or body_class.startswith("Question rail"):
+                push("system", "rail", _clean_text(_one_line(body_class, 2000)), systemKind="rail")
+                return events
+            if body_class.startswith("[heartbeat]"):
+                push("system", "heartbeat", _clean_text(_one_line(body_class, 2000)), systemKind="heartbeat")
+                return events
+            leaf_wire = re.match(r"^Message from Leaf\s*#?(\d+)\s*:?\s*(.*)$", body_class, re.S)
+            if leaf_wire:
+                leaf_text = re.sub(r"\nLEAF_REPORT_BACK_LINE[^\n]*$", "", leaf_wire.group(2)).rstrip()
+                peer = {"verb": "leaf message", "kind": "leaf",
+                        "sender": "Leaf " + leaf_wire.group(1), "senderSession": "",
+                        "messageId": "", "replyTo": "", "summary": "", "text": leaf_text}
+                push("peer", "leaf", leaf_text, peer=peer)
+                return events
+            if body.startswith("Stop hook feedback:"):
+                push("system", "meta", _clean_text(_one_line(body, 2000)), systemKind="transcript-meta")
                 return events
             cross = _parse_cross_session_message(body)
             if cross:
@@ -625,9 +703,9 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
             if peer:
                 push("peer", peer["kind"], peer["text"], peer=peer)
                 return events
-            if body.startswith("Stop hook feedback:") or body.startswith("<local-command") \
-                    or body.startswith("<command-") or body.startswith("<task-notification>") \
-                    or is_meta:
+            if body.startswith("<local-command") or body.startswith("<command-") \
+                    or body.startswith("<task-notification>") or body.startswith("<system-reminder>") \
+                    or body.startswith("[Request interrupted") or is_meta:
                 push("system", "meta", _clean_text(_one_line(body, 2000)), systemKind="transcript-meta")
                 return events
             push("user", "text", _clean_text(body))
@@ -644,12 +722,22 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
                     if isinstance(raw_content, list):
                         parts = []
                         for part in raw_content:
-                            if isinstance(part, dict) and part.get("type") == "text":
-                                parts.append(str(part.get("text") or ""))
-                            elif isinstance(part, dict):
-                                parts.append(_json_stringify(part, 1000))
-                            else:
+                            if not isinstance(part, dict):
                                 parts.append(str(part))
+                                continue
+                            ptype = part.get("type")
+                            if ptype == "text":
+                                parts.append(str(part.get("text") or ""))
+                            elif ptype == "image":
+                                src = part.get("source") if isinstance(part.get("source"), dict) else {}
+                                media = str(src.get("media_type") or "image")
+                                data = src.get("data")
+                                approx = int(len(data) * 3 / 4) if isinstance(data, str) else 0
+                                parts.append("[image %s ~%d bytes]" % (media, approx) if approx else "[image %s]" % media)
+                            elif ptype == "tool_reference":
+                                parts.append("[tool reference: " + str(part.get("tool_name") or "tool") + "]")
+                            else:
+                                parts.append(_json_stringify(part, 1000))
                         result_text = "\n".join(parts)
                     elif isinstance(raw_content, str):
                         result_text = raw_content
@@ -668,7 +756,12 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
                     else:
                         push("user", "text", body)
                 elif btype == "image":
-                    push("user", "attachment", "[image]")
+                    src = block.get("source") if isinstance(block.get("source"), dict) else {}
+                    media = str(src.get("media_type") or "image")
+                    data = src.get("data")
+                    approx = int(len(data) * 3 / 4) if isinstance(data, str) else 0
+                    push("user", "attachment",
+                         "[image %s ~%d bytes]" % (media, approx) if approx else "[image %s]" % media)
             return events
 
     if rtype == "system":
@@ -731,6 +824,8 @@ def _normalize_lines(entries, stream_key):
     for start, raw in entries:
         if not raw or not raw.strip():
             continue
+        if len(raw) > MAX_RECORD_BYTES:
+            continue  # explicit bound for a malformed/oversized single record
         fallback_id = "r" + str(start)
         events = _parse_jsonl_line(raw, fallback_id, tool_names)
         for idx, event in enumerate(events):
@@ -972,6 +1067,7 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
         "viewedSessionId": resolved["viewedSessionId"],
         "speaker": resolved["speaker"],
         "leaf": resolved["leaf"],
+        "liveStatus": resolved.get("liveStatus") or "",
         "fileSize": size,
         "fileId": file_id,
     }

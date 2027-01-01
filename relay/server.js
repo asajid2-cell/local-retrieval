@@ -888,13 +888,17 @@ function requestHostTail(name, lines) {
 // Structured live chat events (HAR-61): same request/response shape as tails, correlated by rid. The PC
 // answers `livechatr`; a missing capability or host is reported distinctly so the page can fall back
 // honestly instead of blaming the session.
-const pendingLiveChats = new Map(); let _liveChatRid = 0;
+const pendingLiveChats = new Map(); const liveChatFlights = new Map(); let _liveChatRid = 0;
 function requestHostLiveChat(name, opts = {}) {
   if (!hostUp()) return Promise.resolve({ ok: false, code: 'host-offline' });
   if (!hostSupportsCap('livechat')) return Promise.resolve({ ok: false, code: 'unsupported' });
+  const dedupeKey = JSON.stringify([name, opts.after ?? null, opts.before ?? null,
+    opts.key || '', opts.gen || '', opts.sig || '']);
+  const inflight = liveChatFlights.get(dedupeKey);
+  if (inflight) return inflight;
   if (pendingLiveChats.size >= 64) return Promise.resolve({ ok: false, code: 'busy' });
   const rid = 'lc' + (++_liveChatRid);
-  return new Promise(resolve => {
+  const flight = new Promise(resolve => {
     const to = setTimeout(() => { pendingLiveChats.delete(rid); resolve({ ok: false, code: 'timeout' }); }, 5000);
     pendingLiveChats.set(rid, (payload) => { clearTimeout(to); resolve(payload); });
     const msg = { t: 'livechat', s: name, rid };
@@ -909,6 +913,9 @@ function requestHostLiveChat(name, opts = {}) {
       resolve({ ok: false, code: 'host-offline' });
     }
   });
+  liveChatFlights.set(dedupeKey, flight);
+  flight.finally(() => { if (liveChatFlights.get(dedupeKey) === flight) liveChatFlights.delete(dedupeKey); });
+  return flight;
 }
 // NO SYNCHRONOUS SPAWN ON THE STREAMING LOOP. This used to be execSync, so every call FREEZED the event
 // loop -- no keystroke forwarded, no PTY output flushed, no ws frame written -- until the child exited.
@@ -1416,6 +1423,7 @@ function pickLiveChatResult(raw, rid) {
       label: String(raw.leaf.label || ''),
       isRoot: !!raw.leaf.isRoot,
     } : null,
+    liveStatus: String(raw.liveStatus || ''),
     fileSize: Number(raw.fileSize) || 0,
     startOffset: Number(raw.startOffset) || 0,
     endOffset: Number(raw.endOffset) || 0,
@@ -1431,6 +1439,8 @@ function pickLiveChatResult(raw, rid) {
   return out;
 }
 app.get('/api/livechat/:name', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.set('Pragma', 'no-cache');
   const name = strictMuxName(req.params.name);
   if (!name) return res.status(400).json({ ok: false, code: 'bad-name', error: 'invalid session name' });
   if (!requireHostProtocol(res, 'live chat events')) return;
@@ -4869,6 +4879,11 @@ wssHost.on('connection', (ws, req) => {
         pendingHostCreates.delete(rid);
         pending.finish({ ok: false, created: false, detail: 'PC mux host disconnected before acknowledgement', session: null });
       }
+      for (const [rid, finish] of pendingLiveChats) {
+        pendingLiveChats.delete(rid);
+        finish({ ok: false, code: 'host-offline' });
+      }
+      liveChatFlights.clear();
       console.log('[host] PC session host disconnected');
     }
   });

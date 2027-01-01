@@ -2564,7 +2564,7 @@ function liveEntry(name){
   if(!e){
     e={ status:'idle', events:[], ids:new Set(), streamKey:'', startOffset:0, endOffset:0, hasOlder:false,
         hasNewer:false, leaf:null, speaker:'', viewedSessionId:'', processSessionId:'', rootSessionId:'',
-        fileSize:0, fileId:'', startAnchor:'', endAnchor:'', detail:'', code:'', attemptedAt:0, inflight:false,
+        fileSize:0, fileId:'', startAnchor:'', endAnchor:'', liveStatus:'', detail:'', code:'', attemptedAt:0, inflight:false,
         loadingOlder:false, olderError:'', unseen:0, boundaryLabel:'', lastError:'', gen:0, loadGen:0 };
     liveChatState[name]=e;
   }
@@ -2606,7 +2606,8 @@ function setLiveEntryFromTail(e, d){
   e.hasOlder=!!d.hasOlder; e.hasNewer=!!d.hasNewer;
   e.leaf=d.leaf||null; e.speaker=String(d.speaker||''); e.viewedSessionId=String(d.viewedSessionId||'');
   e.processSessionId=String(d.processSessionId||''); e.rootSessionId=String(d.rootSessionId||'');
-  e.fileSize=Number(d.fileSize)||0; e.detail=''; e.code=''; e.lastError=''; e.olderError=''; e.loadingOlder=false;
+  e.fileSize=Number(d.fileSize)||0; e.liveStatus=String(d.liveStatus||'');
+  e.detail=''; e.code=''; e.lastError=''; e.olderError=''; e.loadingOlder=false;
   e.attemptedAt=Date.now(); e.gen=(e.gen||0)+1;
   if(prevKey && e.streamKey && prevKey!==e.streamKey){
     e.boundaryLabel='Now viewing '+(e.speaker || (e.leaf&&e.leaf.label) || e.viewedSessionId);
@@ -2626,7 +2627,8 @@ function liveChatStatusText(name){
   const e=liveChatState[name]; if(!e) return '';
   if(e.status==='ready'){
     const label=e.speaker || (e.leaf&&e.leaf.label) || 'agent';
-    return 'Live events · '+label+' · '+e.events.length+(e.loadingOlder?' · loading earlier':'')+(e.lastError?' · retrying':'');
+    return 'Live events · '+label+' · '+e.events.length+(e.liveStatus?' · '+e.liveStatus:'')
+      +(e.loadingOlder?' · loading earlier':'')+(e.lastError?' · retrying':'');
   }
   if(e.status==='loading') return 'Connecting live events…';
   if(e.status==='idle') return '';
@@ -2648,7 +2650,7 @@ function liveChatSkipHydration(name){
   return !!(e.code && ['unresolved-transcript','read-error','resolve-error','unknown-session'].includes(e.code));
 }
 function liveChatSig(name, e){
-  const parts=[name,e.status,e.streamKey,e.speaker||'',e.events.length,e.startOffset,e.endOffset,
+  const parts=[name,e.status,e.streamKey,e.speaker||'',e.liveStatus||'',e.events.length,e.startOffset,e.endOffset,
     e.hasOlder?'o':'',e.hasNewer?'n':'',e.loadingOlder?'l':'',e.olderError||'',e.boundaryLabel||'',e.unseen||0];
   const tail=e.events.map(ev=>String(ev.id||'')+':'+String(ev.role||'')+':'+String(ev.text||'').length+':'
     +threadSigHash(String(ev.text||'')+String((ev.peer&&ev.peer.summary)||''))).join(',');
@@ -2708,17 +2710,20 @@ function pollLiveChat(name){
       return;
     }
     const added=appendLiveEvents(e, d);
+    const prevStatus=e.liveStatus;
     e.endOffset=Number(d.endOffset)||e.endOffset;
     if(d.endAnchor!==undefined) e.endAnchor=String(d.endAnchor||'');
     e.hasNewer=!!d.hasNewer;
     if(d.speaker) e.speaker=d.speaker; if(d.leaf) e.leaf=d.leaf;
+    if(d.liveStatus!==undefined) e.liveStatus=String(d.liveStatus||'');
     e.lastError='';
-    if(added>0 || d.hasNewer){
+    if(added>0 || d.hasNewer || e.liveStatus!==prevStatus){
       if(added>0){
         const host=$('#threads');
         const stick=host ? (host.scrollHeight-host.scrollTop-host.clientHeight<80) : true;
         if(!stick) e.unseen=(e.unseen||0)+added;
       }
+      if(e.liveStatus!==prevStatus) liveChatRenderSig='';
       renderThreads(false);
     }
     if(d.hasNewer) setTimeout(()=>pollLiveChat(name), 30);
@@ -2826,22 +2831,38 @@ function renderLiveChatThreads(force, name){
   const wasAtBottom=forceBottomRender || !host.querySelector('.th-msg, .th-compaction, .th-empty')
     || (host.scrollHeight-host.scrollTop-host.clientHeight<80);
   let anchor=null;
-  if(!wasAtBottom && host.firstElementChild){
+  if(!wasAtBottom){
     const hostTop=host.getBoundingClientRect().top;
-    for(const n of host.children){
+    for(const n of host.querySelectorAll('.lc-list > *, .th-statusnote, .th-live-boundary, .th-empty')){
       const r=n.getBoundingClientRect();
-      if(r.bottom>hostTop+2){
+      if(r.height>0 && r.bottom>hostTop+2){
         anchor={ id:(n.dataset&&n.dataset.id)||'', text:(n.textContent||'').slice(0,60), viewportOffset:r.top-hostTop };
         break;
       }
     }
   }
-  const open=new Map();
-  host.querySelectorAll('details[data-open-key]').forEach(d=>open.set(d.dataset.openKey, d.open));
-  host.innerHTML='';
+  // Preserve the keyed event list container across renders; status rows are rebuilt around it so
+  // existing event DOM nodes keep open details, selection and scroll anchor.
+  let list=host.querySelector(':scope > .lc-list');
+  if(!list){
+    host.innerHTML='';
+    list=document.createElement('div'); list.className='lc-list';
+    list.style.display='flex'; list.style.flexDirection='column'; list.style.minWidth='0';
+    host.appendChild(list);
+  } else {
+    for(const ch of [...host.children]) if(ch!==list) ch.remove();
+  }
+  const headFrag=document.createDocumentFragment();
   if(e.boundaryLabel){
     const sep=document.createElement('div'); sep.className='th-compaction th-live-boundary'; sep.setAttribute('role','separator');
-    const sp=document.createElement('span'); sp.textContent=e.boundaryLabel; sep.appendChild(sp); host.appendChild(sep);
+    const sp=document.createElement('span'); sp.textContent=e.boundaryLabel; sep.appendChild(sp); headFrag.appendChild(sep);
+  }
+  if(e.liveStatus==='awaiting-approval'){
+    const note=document.createElement('div'); note.className='th-statusnote live-notice lc-approval';
+    const txt=document.createElement('span'); txt.textContent='Waiting for approval in terminal';
+    const b=document.createElement('button'); b.type='button'; b.className='tchip'; b.textContent='Open terminal';
+    b.onclick=()=>{ if(isMobile()) setMobileView('terminal'); else setDesktopChatView(false); };
+    note.appendChild(txt); note.appendChild(b); headFrag.appendChild(note);
   }
   if(e.hasOlder){
     const note=document.createElement('div'); note.className='th-statusnote live-notice';
@@ -2851,18 +2872,16 @@ function renderLiveChatThreads(force, name){
     btn.onclick=()=>{ markActive(); loadEarlierLiveChat(name); };
     note.appendChild(btn);
     if(e.olderError){ const er=document.createElement('span'); er.className='tstat'; er.textContent=e.olderError; note.appendChild(er); }
-    host.appendChild(note);
+    headFrag.appendChild(note);
   }
   if(!e.events.length){
     const d=document.createElement('div'); d.className='th-empty';
     d.textContent='No readable events in this transcript yet. New activity appears here automatically.';
-    host.appendChild(d);
+    headFrag.appendChild(d);
   }
-  host.appendChild(window.MuxLiveChat.buildList(document, e.events, {
+  if(headFrag.childNodes.length) host.insertBefore(headFrag, list);
+  window.MuxLiveChat.syncList(list, e.events, {
     agentLabel: e.speaker || (e.leaf&&e.leaf.label) || 'agent',
-  }));
-  host.querySelectorAll('details[data-open-key]').forEach(d=>{
-    if(open.has(d.dataset.openKey)) d.open=open.get(d.dataset.openKey);
   });
   if(wasAtBottom){
     e.unseen=0;
@@ -2876,7 +2895,7 @@ function renderLiveChatThreads(force, name){
     host.scrollTop=host.scrollHeight;
     forceBottomRender=false;
   } else if(anchor){
-    const nodes=[...host.querySelectorAll('.th-msg[data-id]')];
+    const nodes=[...host.querySelectorAll('.lc-list > *')];
     let node=null;
     if(anchor.id) node=nodes.find(n=>n.dataset.id===anchor.id) || null;
     if(!node && anchor.text) node=nodes.find(n=>(n.textContent||'').slice(0,60)===anchor.text) || null;

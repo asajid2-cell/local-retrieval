@@ -247,9 +247,87 @@
     return frag;
   }
 
+  // Keyed, incremental reconciliation for the live event list.
+  // Reuses each event's DOM node across polls/prepends so open <details>, text selection and scroll
+  // position survive a live tail update. Nodes are created only for new keys, replaced only when
+  // their derived presentation (speaker run label / assistant leaf label / role) changes, moved when
+  // history is prepended, and removed when a reset/rewrite drops them. Duplicate event ids collapse.
+  function syncList(container, events, ctx) {
+    var doc = (container && container.ownerDocument) || global.document;
+    var grouped = assignShowWho(events);
+    var base = ctx || {};
+    var prev = container.__lcNodes instanceof Map ? container.__lcNodes : new Map();
+    var next = new Map();
+    var desired = [];
+    var seen = Object.create(null);
+    var lastDay = '';
+
+    function pushItem(item) {
+      if (seen[item.key]) return;
+      seen[item.key] = true;
+      var p = prev.get(item.key);
+      var reuse = false;
+      if (p && p.kind === item.kind) {
+        if (item.kind === 'date') reuse = p.day === item.day;
+        else {
+          reuse = p.event === item.event && p.showWho === item.showWho
+            && p.agentLabel === item.agentLabel && p.role === item.role;
+        }
+      }
+      var node;
+      if (reuse) node = p.node;
+      else if (item.kind === 'date') node = el(doc, 'div', 'th-date', item.day);
+      else node = nodeFor(item.event, {
+        doc: doc,
+        showWho: item.showWho,
+        agentLabel: item.agentLabel,
+      });
+      if (!node) return;
+      next.set(item.key, {
+        node: node, kind: item.kind, day: item.day,
+        event: item.event, showWho: item.showWho, agentLabel: item.agentLabel, role: item.role,
+      });
+      desired.push(node);
+    }
+
+    for (var i = 0; i < grouped.length; i++) {
+      var entry = grouped[i];
+      var ev = entry.event || {};
+      var ts = String(ev.ts || '');
+      var day = ts.slice(0, 10);
+      if (day && day !== lastDay && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        lastDay = day;
+        pushItem({ key: 'date:' + day, kind: 'date', day: day });
+      }
+      pushItem({
+        key: 'event:' + String(ev.id || ('idx:' + i)),
+        kind: 'event', event: ev, showWho: !!entry.showWho,
+        agentLabel: base.agentLabel, role: ev.role || 'text',
+      });
+    }
+
+    // Reconcile children in order: reuse/move existing nodes, insert new ones, remove leftovers.
+    var cursor = container.firstElementChild;
+    for (var j = 0; j < desired.length; j++) {
+      var want = desired[j];
+      if (cursor === want) {
+        cursor = cursor.nextElementSibling;
+        continue;
+      }
+      container.insertBefore(want, cursor);
+    }
+    while (cursor) {
+      var after = cursor.nextElementSibling;
+      container.removeChild(cursor);
+      cursor = after;
+    }
+    container.__lcNodes = next;
+  }
+
   global.MuxLiveChat = {
     nodeFor: nodeFor,
     buildList: buildList,
+    syncList: syncList,
     assignShowWho: assignShowWho,
     speakerKey: speakerKey,
   };

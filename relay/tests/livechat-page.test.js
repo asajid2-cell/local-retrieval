@@ -39,6 +39,7 @@ function basePayload(over = {}) {
     fileId: 'gen-1',
     startAnchor: 'sa-1',
     endAnchor: 'ea-1',
+    liveStatus: '',
     hasOlder: false,
     hasNewer: false,
     reset: false,
@@ -284,6 +285,55 @@ test('leaf switch resets the stream with a visible boundary headed by the new ac
   });
 });
 
+test('keyed incremental list keeps existing event nodes and open details across append and prepend', async t => {
+  const thought = { id: 'keyed-thought#0', role: 'thought', ts: '2027-01-01T10:00:00.000Z', text: 'thinking about keyed nodes' };
+  const user = { id: 'keyed-user#0', role: 'user', ts: '2027-01-01T10:01:00.000Z', text: 'operator anchor' };
+  const newly = { id: 'keyed-new#0', role: 'assistant', ts: '2027-01-01T10:02:00.000Z', text: 'new tail assistant' };
+  const older = { id: 'keyed-old#0', role: 'peer', ts: '2026-12-26T10:00:00.000Z', text: 'older peer history', peer: { sender: 'session old', kind: 'message' } };
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', hasOlder: true, events: [thought, user] });
+      if (m.before) return basePayload({ reset: false, startOffset: 0, endOffset: 100, hasOlder: false, hasNewer: true, events: [older] });
+      return basePayload({ reset: false, startOffset: 200, endOffset: 250, events: [newly] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought'));
+    await page.evaluate(() => {
+      const d = document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought');
+      d.open = true;
+      window.__lcThoughtNode = d;
+    });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="keyed-new#0"]'));
+    const afterAppend = await page.evaluate(() => {
+      const node = document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought');
+      return {
+        same: node === window.__lcThoughtNode,
+        open: node ? node.open : null,
+        ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      };
+    });
+    assert.equal(afterAppend.same, true, 'live append reuses the existing event DOM node');
+    assert.equal(afterAppend.open, true, 'open thinking details survive the live append');
+    assert.equal(new Set(afterAppend.ids).size, afterAppend.ids.length);
+    assert.equal(afterAppend.ids.length, 3);
+
+    await page.click('#threads .tchip.older');
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="keyed-old#0"]'));
+    const afterPrepend = await page.evaluate(() => {
+      const node = document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought');
+      const ids = [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id);
+      return { same: node === window.__lcThoughtNode, open: node ? node.open : null, ids };
+    });
+    assert.equal(afterPrepend.same, true, 'history prepend reuses existing event DOM nodes');
+    assert.equal(afterPrepend.open, true, 'open thinking details survive the history prepend');
+    assert.equal(new Set(afterPrepend.ids).size, afterPrepend.ids.length);
+    assert.equal(afterPrepend.ids.length, 4);
+    assert.ok(afterPrepend.ids.indexOf('keyed-old#0') < afterPrepend.ids.indexOf('keyed-thought#0'), 'older event prepended before existing events');
+  });
+});
+
 test('load-earlier pages prepend in order without duplicates and preserve the reader anchor', async t => {
   const make = (prefix, n, base) => Array.from({ length: n }, (_, i) => ({
     id: `${prefix}-${i}#0`, role: i % 2 ? 'assistant' : 'user', kind: 'text',
@@ -412,5 +462,37 @@ test('composer is fenced to the displayed leaf: a switch during send leaves the 
     assert.match(out.boundary, /Now viewing Leaf 14: brandnew/);
     const inputs = host.messages.filter(m => m && (m.t === 'i' || m.t === 'r'));
     assert.equal(inputs.length, 0, 'no terminal input reached the session across the leaf switch');
+  });
+});
+
+test('live status shows in the header and awaiting-approval offers a terminal banner (no prose picker)', async t => {
+  let status = 'awaiting-approval';
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', liveStatus: status, events: FIXTURE.events });
+      return basePayload({ liveStatus: status, startOffset: 1000, endOffset: 2000, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .lc-approval'));
+    const waiting = await page.evaluate(() => ({
+      tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+      banner: (document.querySelector('#threads .lc-approval') || {}).textContent || '',
+      btn: ((document.querySelector('#threads .lc-approval button') || {}).textContent || ''),
+      tuiOn: document.querySelector('#tuiControls').classList.contains('on'),
+    }));
+    assert.match(waiting.tstat, /awaiting-approval/);
+    assert.match(waiting.banner, /Waiting for approval in terminal/);
+    assert.equal(waiting.btn, 'Open terminal');
+    assert.equal(waiting.tuiOn, false, 'no interactive picker derived from prose in livechat mode');
+    status = 'running';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /running/.test((document.querySelector('#threadnav .tstat') || {}).textContent || ''));
+    const running = await page.evaluate(() => ({
+      banner: !!document.querySelector('#threads .lc-approval'),
+      tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+    }));
+    assert.equal(running.banner, false, 'approval banner clears when status changes');
+    assert.match(running.tstat, /Live events · Leaf 13: babyboy · 20 · running/);
   });
 });

@@ -167,9 +167,48 @@ test('relay refuses an old host lacking livechat and gates public reads', async 
     assert.equal(unsupported.body.ok, false);
     assert.equal(unsupported.body.code, 'unsupported');
     assert.match(String(unsupported.body.detail || ''), /livechat/i);
+    assert.match(String(unsupported.headers['cache-control'] || ''), /no-store/i);
 
     // public (non-loopback, unauthenticated) request is owner-gated like every other /api route
     const pub = await harness.request('GET', `/api/livechat/${SESSION}`, undefined, { 'x-forwarded-for': '8.8.8.8' });
     assert.equal(pub.status, 401, pub.text);
+  });
+});
+
+test('relay single-flights identical livechat polls and rejects pending on host disconnect', async t => {
+  await withRelay(t, [...HOST_CAPS, 'livechat'], async ({ harness, host }) => {
+    const seen = [];
+    host.ws.on('message', raw => {
+      let m;
+      try { m = JSON.parse(raw.toString()); } catch { return; }
+      if (!m || m.t !== 'livechat') return;
+      seen.push(m);
+      setTimeout(() => {
+        host.ws.send(JSON.stringify({ t: 'livechatr', s: m.s, rid: m.rid, ok: true, tab: m.s,
+          streamKey: FIXTURE.streamKey, speaker: FIXTURE.speaker, events: [],
+          startOffset: 0, endOffset: 0, fileId: 'g', startAnchor: '', endAnchor: '',
+          hasOlder: false, hasNewer: false, reset: false, resetReason: '' }));
+      }, 120);
+    });
+    const url = `/api/livechat/${SESSION}?after=25&key=${encodeURIComponent(FIXTURE.streamKey)}&gen=g&sig=x`;
+    const [a, b] = await Promise.all([harness.request('GET', url), harness.request('GET', url)]);
+    assert.equal(a.status, 200, a.text);
+    assert.equal(b.status, 200, b.text);
+    assert.equal(seen.length, 1, 'two identical concurrent polls share one PC host round trip');
+
+    // disconnect while a host request is pending -> immediate explicit host-offline, not a 5s hang
+    const pendingSeenBefore = seen.length;
+    host.ws.removeAllListeners('message');
+    host.ws.on('message', raw => {
+      let m; try { m = JSON.parse(raw.toString()); } catch { return; }
+      if (m && m.t === 'livechat') seen.push(m);
+    });
+    const pendingReq = harness.request('GET', `/api/livechat/${SESSION}?after=77&key=k&gen=g&sig=x`);
+    await waitFor(() => seen.length > pendingSeenBefore, 'pending host livechat message');
+    host.close();
+    const refused = await pendingReq;
+    assert.equal(refused.status, 503, refused.text);
+    assert.equal(refused.body.ok, false);
+    assert.equal(refused.body.code, 'host-offline');
   });
 });
