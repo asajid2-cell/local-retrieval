@@ -3751,11 +3751,11 @@ hardenHelperTextarea();
 // stopPropagation, and xterm never sees the event at all. Special keys (Enter/Escape/Tab/arrows/Ctrl chords)
 // are left to xterm untouched — we only own plain text and the Android keyCode-229 "Unidentified" soft-key
 // events. Desktop is untouched (on() is false, nothing is stopped). Opt out with ?legacyinput=1.
-let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0;
+let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null;
 let mobileDeltaInstalled=false;
 const _mobileDeltaOn = !/[?&]legacyinput=1/.test(location.search);
 function resetTaDelta(clear){
-  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0;
+  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null;
   if(clear){ try{ const h=$('#term').querySelector('.xterm-helper-textarea'); if(h) h.value=''; }catch(e){} }
 }
 // A delta is an EDIT, and the event says which edit it was. Diffing the field alone cannot tell a real
@@ -3768,8 +3768,8 @@ function resetTaDelta(clear){
 // The rule: DELETES COME ONLY FROM A DELETE EVENT. For any insert-ish inputType the forwarder emits just the
 // inserted text and re-anchors the baseline; the exception is a genuine replacement - an autocorrect
 // (insertReplacementText), a composition commit, or a dictation re-transcription (the whole new phrase in
-// ev.data, longer than the baseline and still sharing its prefix) - where the earlier chars are really
-// being swapped rather than appended.
+// ev.data, applied to the untouched baseline field, longer than it and still sharing its prefix) - where
+// the earlier chars are really being swapped rather than appended.
 const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // `trusted` marks an IME composition commit: at compositionend the field is the IME's own committed text,
 // and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
@@ -3777,6 +3777,7 @@ const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // baseline, so the deletions are dropped and the new word is APPENDED - the host line becomes "helloHello".
 function taFlushDelta(h, ev, trusted){
   const v = h.value || '', prev = _taLast;
+  const preEdit = _taPreEdit; _taPreEdit = null;
   const inputType = (ev && ev.inputType) || '';
   let cp=0; const L=Math.min(v.length, prev.length);
   while(cp<L && v.charCodeAt(cp)===prev.charCodeAt(cp)) cp++;
@@ -3791,14 +3792,16 @@ function taFlushDelta(h, ev, trusted){
   // on every update: the field goes "this is me voice typing into the prom" -> "this is me, voice typing into
   // the prompt bar as you can see" and the input event carries the FULL new phrase in ev.data with an
   // insertText inputType (operator 2026-12-31: "voice typing directly into the prompt bar just duplicates
-  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. A dictation
-  // update is recognised by three facts together: the field still shares a prefix with the baseline
-  // (cp > 0), the event's data IS the whole new field (ev.data === v), and the rewrite is not a shrink
-  // (v.length > prev.length). A silent reset followed by typing a character that happens to match the
-  // stale baseline's first character (the HAR-24 "space after a word" case: baseline ' ', then ' ') has
-  // cp > 0 too, but its data is the typed char, not a longer phrase - it stays on the append-only re-anchor.
+  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. It takes four
+  // facts together to accept it as a rewrite: the field still shares a prefix with the baseline (cp > 0),
+  // the PRE-EDIT field was the baseline itself (_taPreEdit === prev - the edit is being applied to the
+  // text the forwarder already sent, not to a silently reset field), the event's data IS the whole new
+  // field (ev.data === v), and the rewrite does not shrink the field (v.length > prev.length). A silent
+  // reset followed by typing - even a longer phrase that happens to start with the stale baseline's first
+  // chars - has a pre-edit value that is not the baseline, so it stays on the append-only re-anchor
+  // (the HAR-24 DEL-burst guard).
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
-    const dictationRewrite = cp > 0 && ev && typeof ev.data === 'string' && ev.data === v && v.length > prev.length;
+    const dictationRewrite = cp > 0 && preEdit === prev && ev && typeof ev.data === 'string' && ev.data === v && v.length > prev.length;
     const replacing = trusted === true || dictationRewrite || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
     if(!replacing){
       logMobileInputEvent('delta-reanchor', { v, prev, inputType, dropped: back });
@@ -3853,6 +3856,14 @@ function installMobileInputDelta(){
     _taCommittedValue=h.value||'';
     _taCommittedAt=Date.now();
     ev.stopPropagation();
+  }, true);
+  // BEFOREINPUT records the field state the edit is about to be applied to. A rewrite of known text (the
+  // dictation re-transcription path in taFlushDelta) is only accepted when that pre-edit state is still
+  // the baseline the forwarder recorded; if the field was silently cleared behind our back the pre-edit
+  // value is NOT the baseline ('' or a fresh line), so the diverging insert stays an append-only re-anchor.
+  document.addEventListener('beforeinput', ev=>{
+    if(!mine(ev)) return;
+    _taPreEdit = h.value || '';
   }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;

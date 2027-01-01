@@ -86,10 +86,17 @@ function applyBytes(start, bytes) {
 }
 
 // Dispatch the event shapes a dictating keyboard uses at the helper textarea, in page context.
+// A real browser fires beforeinput (with the field still in its PRE-EDIT state) before every input event;
+// the forwarder reads that pre-edit value to tell a rewrite of known text from a silently reset field.
 function dictate(page, steps) {
   return page.evaluate(steps => {
     const h = document.querySelector('#term .xterm-helper-textarea');
     const fireComp = (type, props) => h.dispatchEvent(new CompositionEvent(type, Object.assign({ bubbles: true, cancelable: true }, props)));
+    const fireBefore = (props) => {
+      const ev = new InputEvent('beforeinput', Object.assign({ bubbles: true, cancelable: true }, props));
+      if (props.inputType && ev.inputType !== props.inputType) Object.defineProperty(ev, 'inputType', { value: props.inputType });
+      h.dispatchEvent(ev);
+    };
     const fireInput = (props) => {
       const ev = new InputEvent('input', Object.assign({ bubbles: true, cancelable: true }, props));
       // Some Chromium builds drop inputType from the constructor on this page; the browser's own events
@@ -99,7 +106,7 @@ function dictate(page, steps) {
     };
     for (const s of steps) {
       if (s.op === 'value') h.value = s.v;
-      else if (s.op === 'input') { h.value = s.v; fireInput({ inputType: s.inputType, data: s.data, isComposing: !!s.isComposing }); }
+      else if (s.op === 'input') { fireBefore({ inputType: s.inputType, data: s.data }); h.value = s.v; fireInput({ inputType: s.inputType, data: s.data, isComposing: !!s.isComposing }); }
       else fireComp(s.type, { data: s.data });
     }
     return h.value;
@@ -173,26 +180,31 @@ test('dictation revisions that rewrite the phrase replace the tail instead of ap
   });
 });
 
-test('a dictation commit that rewrites the phrase from a stale baseline also replaces the tail (HAR-53 r6)', async t => {
+// HAR-53 PR #28 review (Dot Round 1 + Round 2): the dictation rewrite may only delete when the field it
+// is rewriting is the baseline the forwarder actually sent. After a SILENT reset (the field cleared behind
+// the forwarder's back) any typed insert - even a longer one that starts with the stale baseline's first
+// characters - is a new utterance on an empty field, so it must stay an append-only re-anchor.
+test('a longer, same-prefix insertion after a silent reset stays an append-only re-anchor (HAR-53 r6)', async t => {
   await withPhone(t, async ({ host, page }) => {
     await page.evaluate(() => resetTaDelta(true));
     const mark = host.messages.length;
-    const interim = 'this is me voice';
-    const revised = 'this is me, voice typing into the prompt bar';
-    const field = await dictate(page, [
-      { op: 'input', inputType: 'insertText', data: interim, isComposing: false, v: interim },
-      // the field grew behind the baseline's back, so a composition starting now does NOT begin from the
-      // recorded baseline and its commit is not "trusted" - the shared prefix still makes it a rewrite.
-      { op: 'value', v: interim + ' typing' },
-      { type: 'compositionstart', data: '' },
-      { op: 'input', inputType: 'insertCompositionText', data: revised, isComposing: true, v: revised },
-      { type: 'compositionend', data: revised },
+    // baseline: "hello" sent to the host, then the field is cleared behind the forwarder (no event).
+    await dictate(page, [
+      { op: 'input', inputType: 'insertText', data: 'hello', isComposing: false, v: 'hello' },
     ]);
-    await waitFor(() => inputSince(host, mark).includes('prompt bar'), 'the commit reaches the host');
-    const sent = inputSince(host, mark);
-    assert.equal(field, revised, 'the field holds the committed revision');
-    assert.equal(applyBytes('', sent), revised,
-      `a commit that rewrites an existing phrase must replace it; got ${JSON.stringify(sent)}`);
+    await waitFor(() => inputSince(host, mark).includes('hello'), 'the baseline reaches the host');
+    const before = host.messages.length;
+    const typed = 'heyy there';   // cp=2 ('he'), 10 chars > 5, data === v - but pre-edit is '' not 'hello'
+    const field = await dictate(page, [
+      { op: 'value', v: '' },
+      { op: 'input', inputType: 'insertText', data: typed, isComposing: false, v: typed },
+    ]);
+    await waitFor(() => inputSince(host, before).length > 0, 'the reset insert reaches the host');
+    const out = inputSince(host, before);
+    assert.equal(field, typed, 'the field holds the new utterance');
+    assert.ok(!out.includes('\x7f'), `a silent reset must never emit backspaces; got ${JSON.stringify(out)}`);
+    assert.equal(applyBytes('hello', out), 'hello' + typed,
+      'the new utterance is appended to the stale line, never swapped into it');
   });
 });
 
