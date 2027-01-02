@@ -351,7 +351,7 @@
   /* KEYBOARD-UP: a phone typing on the soft keyboard has no room for the sheet's header and key rows. Only
      the composer row stays, so the terminal gets the rest of the sheet's height back (columns unchanged). */
   html.kb-open #actionsheet #sheetgrab, html.kb-open #actionsheet .sheet-head,
-  html.kb-open #actionsheet .shkeys { display:none; }
+  html.kb-open #actionsheet .shkeys, html.kb-open #actionsheet #sheetrelease { display:none; }
   /* With the key rows gone the sheet shrinks to its composer, so the terminal gets the difference back. */
   html.kb-open #actionsheet { height:auto; max-height:none; }
   /* MOUSE PAD + SCROLL MODE. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf
@@ -438,6 +438,24 @@
     font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.5); white-space:nowrap;
   }
   #paused[hidden] { display:none; }
+  /* LEAF HANDOFF PILL (HAR-64). While a gateway leaf owns this terminal the element map carries
+     handoff {active,label?,releaseKey}; the relay forwards it as an E frame and this pill names whose
+     terminal is showing and how to get back. Same overlay pattern as #paused: absolute inside #term so it
+     never changes the fit grid or steals a tap (pointer-events:none), and it wraps to stay readable on a
+     phone rather than truncating the release key. */
+  #handoff {
+    /* left:0;right:0 with width:max-content centres from the FULL width; left:50% would cap the
+       shrink-to-fit width at the remaining half and wrap the release key into three lines. */
+    position:absolute; left:0; right:0; top:10px; margin:0 auto; z-index:5;
+    width:max-content; max-width:calc(100% - 24px); padding:6px 12px; border-radius:14px;
+    border:1px solid var(--rose); background:rgba(24,24,30,.92); color:var(--txt);
+    font-family:inherit; font-size:12px; font-weight:600; line-height:1.35;
+    text-align:center; white-space:normal; overflow-wrap:anywhere;
+    box-shadow:0 4px 14px rgba(0,0,0,.45); pointer-events:none;
+  }
+  #handoff[hidden] { display:none; }
+  /* #paused shares the top-centre slot; when both would show, keep them from stacking on each other. */
+  #term.handoff-on #paused { top:58px; }
 
   /* A failed user-confirmed action stays until dismissed: flash() reverts in 1.4 s and erased the reason. Fixed
      position, so it never changes the grid row heights the terminal fit depends on. */
@@ -1241,6 +1259,7 @@
     <button id="jumplive" aria-label="Jump to live"><span id="jlcount">new</span> ↓</button>
     <div id="predict" aria-hidden="true"></div>
     <button type="button" id="paused" hidden>paused &mdash; click to resume</button>
+    <div id="handoff" role="status" aria-live="polite" hidden></div>
   </main>
   <!-- PHONE QUICK KEYS. The full keyboard lives on the Keys view, but a phone user sending a prompt needs
        Enter, Escape and the arrows WITHOUT leaving the terminal, and the soft keyboard has no Esc, no Tab
@@ -1285,6 +1304,11 @@
       <section class="shpanel" data-sheet-panel="keys" aria-label="Keys">
         <div class="shrow" data-sheet-mods="keys"></div>
         <div class="shgrid shkeys" data-sheet-core="keys"></div>
+        <!-- HAR-64: leaf-handoff release. A dedicated tap sends Ctrl-\ (0x1c), kept apart from the Esc
+             key above (HAR-54's Kitty-aware CSI-u Esc). Shown only while the element map says a leaf
+             owns the terminal, so a stray tap can never send SIGQUIT/FS into a normal shell. -->
+        <button type="button" id="sheetrelease" class="shexpand" hidden
+                title="Send Ctrl-\ to leave the leaf and return to this session">Leave leaf (Ctrl-\)</button>
         <div class="shmodes" data-sheet-modetabs></div>
         <div class="shgrid modekeys" id="sheetKeys"></div>
       </section>
@@ -4592,10 +4616,38 @@ function alignTerminalSurface(){
   }
   wasRowOverflow=true;
 }
+// LEAF HANDOFF AFFORDANCE (HAR-64). While a gateway leaf owns the terminal the element map carries an
+// optional top-level `handoff: {active:true, label?, releaseKey}` (cleared by omitting the field). The
+// relay forwards the map as an E frame; the viewer reads ONLY that one field and shows the release pill.
+// No overlay widgets or hit boxes are rebuilt (P1-2 removed them; see element-map-viewer.test.js).
+let handoffState = null;
+function handoffText(h){
+  const who = h.label ? ('Leaf ' + h.label) : 'Leaf';
+  return who + ' owns terminal \u2014 ' + (h.releaseKey || 'Ctrl-\\') + ' to return';
+}
+function setHandoff(h){
+  const valid = !!(h && h.active === true && typeof h.releaseKey === 'string' && h.releaseKey
+    && (h.label === undefined || typeof h.label === 'string'));
+  handoffState = valid ? { label: h.label || '', releaseKey: h.releaseKey } : null;
+  const pill = $('#handoff');
+  if(pill){
+    pill.textContent = handoffState ? handoffText(handoffState) : '';
+    pill.hidden = !handoffState;
+  }
+  const host = $('#term'); if(host) host.classList.toggle('handoff-on', !!handoffState);
+  // The Keys-sheet release button exists only while a leaf actually owns the terminal: Ctrl-\ is FS/SIGQUIT
+  // in a normal shell, so a control that sends it must not be reachable when there is nothing to leave.
+  const rel = $('#sheetrelease'); if(rel) rel.hidden = !handoffState;
+}
 function onControl(s){
-  // 'E' was the element-map channel (OSC 21338). The overlay it fed is gone, so the frame is ignored
-  // whole: nothing is parsed, and a late or hostile `E` cannot reach any state in this page. The relay
-  // still emits it; removing the emission is the other end's change, not this one's.
+  // 'E' is the element-map channel (OSC 21338). The overlay it used to feed is gone (P1-2), so the frame
+  // is parsed for its optional `handoff` notice only - nothing builds widgets or hit boxes - and any
+  // frame without a valid active handoff (including the empty map or a plain map) clears the notice.
+  if(s[0]==='E'){
+    let m; try{ m=JSON.parse(s.slice(1)); }catch(e){ return; }
+    setHandoff(m && typeof m === 'object' ? m.handoff : undefined);
+    return;
+  }
   if(s[0]!=='d') return;
   let m; try{ m=JSON.parse(s.slice(1)); }catch(e){ return; }
   const prevOwner=sizeGridOwner, prevPinned=sizePinned, prevTabOwned=sizeTabOwned;
@@ -6955,6 +7007,7 @@ function attachBlocker(s){
 function findSession(name){ return (window._sessions||[]).find(s=>s.name===name) || null; }
 function stopAttach(name, reason){
   clearReconnect();
+  setHandoff(null);
   intentional = true;
   if(ws){ try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
@@ -7024,6 +7077,9 @@ function connect(name, isRetry){
   if(prevName!==name && typeof onChatSessionChange==='function') onChatSessionChange(prevName||'', name);
   $('#empty').style.display='none';
   clearTermWriteQueue();
+  // A handoff notice belongs to the stream this page was attached to; a new attach starts with none and
+  // the relay answers a re-attach with its cached map when one is still current.
+  setHandoff(null);
   autoFreeze=false; selectMode=false; _frozenBuf=[]; _frozenBytes=0; _frozenLost=false;
   $('#term').classList.remove('selecting');
   try{ term.clearSelection(); }catch(e){}
@@ -7108,6 +7164,7 @@ function connect(name, isRetry){
       if(!wasBottom){ newLines += 1; showJump(); } };
     sock.onclose = ev => {
       if(inputQueue) inputQueue.disconnect('socket closed');   // burn the channel; buffered plaintext stays here
+      if(fresh()) setHandoff(null);   // no live socket means no current handoff notice
       if(fresh() && !intentional){
         const refused = closeRefusal(ev);
         if(refused){ stopAttach(name, refused); return; }
@@ -8274,6 +8331,13 @@ function wireSheet(){
     if(b.dataset.scroll){ ev.preventDefault(); sheetScroll(b.dataset.scroll); return; }
     if(b.id==='sheetpointergo'){ ev.preventDefault(); sheetPointer(); return; }
     if(b.id==='sheetscrollgo'){ ev.preventDefault(); sheetScrollGo(); return; }
+    if(b.id==='sheetrelease'){
+      // HAR-64: dedicated leaf release, its own tap and its own byte (0x1c), never the Esc path
+      // (HAR-54's Kitty-aware CSI 27 u). Only live while the element map reports an active handoff.
+      ev.preventDefault();
+      if(!handoffState) return;
+      sendRaw('\x1c'); markActive(); return;
+    }
     if(b.id==='sheetsend'){ ev.preventDefault(); Promise.resolve(sheetSend(false)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
     if(b.id==='sheetsendenter'){ ev.preventDefault(); Promise.resolve(sheetSend(true)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
   });

@@ -150,3 +150,47 @@ test('isFrame rejects the shapes the fixture calls corrupt', () => {
   assert.equal(isFrame({ v: 1, gen: 1, cols: 1, rows: 1, els: [{ id: 'x', role: 'text', r: [0, 0, 1, 1], act: { t: 'none' } }] }), true);
   assert.equal(isFrame({ v: 1, gen: 1, cols: 1, rows: 1, els: [{ id: 'x', role: 'text', r: [0, 0, 1, 1] }] }), true);
 });
+
+test('handoff: the optional notice rides through strip and clip, and clearing omits it', () => {
+  const handoff = { active: true, label: '#5 probe', releaseKey: 'Ctrl-\\' };
+  const frame = { v: 1, gen: 4, cols: 80, rows: 24, els: [], handoff };
+
+  // clipFrame rebuilds the map field by field; the handoff notice must survive exactly as emitted.
+  assert.deepEqual(clipFrame(frame), { v: 1, gen: 4, cols: 80, rows: 24, els: [], handoff });
+  // Without a label, and with any unknown sub-field stripped by the copy.
+  const noLabel = { v: 1, gen: 5, cols: 80, rows: 24, els: [], handoff: { active: true, releaseKey: 'Ctrl-\\', extra: 'x' } };
+  assert.deepEqual(clipFrame(noLabel).handoff, { active: true, releaseKey: 'Ctrl-\\' });
+  // Clearing: the next frame omits the field, and the clipped result has no handoff key at all.
+  const plain = { ...frame, gen: 6, handoff: undefined };
+  delete plain.handoff;
+  assert.equal('handoff' in clipFrame(plain), false);
+
+  // The wire form decodes to the notice, and a malformed notice drops the whole frame.
+  const seq = Buffer.concat([
+    Buffer.from('\x1b]21338;'), Buffer.from(Buffer.from(JSON.stringify(frame), 'utf8').toString('base64url')),
+    Buffer.from('\x1b\\'),
+  ]);
+  const state = createStripState();
+  const stripped = stripElementMap(seq, state);
+  assert.equal(stripped.text.length, 0);
+  assert.deepEqual(stripped.frames, [frame]);
+
+  for (const bad of [
+    { active: false, releaseKey: 'Ctrl-\\' },
+    { active: true },
+    { active: true, releaseKey: '' },
+    { active: true, releaseKey: 'Ctrl-\\', label: 7 },
+    null,
+    [],
+  ]) {
+    const badSeq = Buffer.concat([
+      Buffer.from('\x1b]21338;'),
+      Buffer.from(Buffer.from(JSON.stringify({ v: 1, gen: 1, cols: 80, rows: 24, els: [], handoff: bad }), 'utf8').toString('base64url')),
+      Buffer.from('\x07'),
+    ]);
+    const badState = createStripState();
+    const r = stripElementMap(badSeq, badState);
+    assert.deepEqual(r.frames, [], `malformed handoff must drop the frame: ${JSON.stringify(bad)}`);
+    assert.equal(badState.dropped, 1);
+  }
+});
