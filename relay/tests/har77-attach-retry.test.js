@@ -6,7 +6,7 @@
 // with the normal backoff and attach the moment the PC link is back.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { RelayHarness, FakeHost, HOST_CAPS, launchBrowser, waitFor } = require('./harness');
+const { RelayHarness, FakeHost, HOST_CAPS, launchBrowser, waitFor, freePort } = require('./harness');
 
 const NAME = 'retry-tab';
 const SESSION = {
@@ -26,6 +26,8 @@ test.after(async () => { if (browser) await browser.close(); });
 test('a transient PC-mux-host-offline close reconnects and attaches once the host returns', async t => {
   if (!browser) { t.skip(`Chromium unavailable; ${browserError && browserError.message}`); return; }
   const h = new RelayHarness();
+  h.fixedPort = await freePort();
+  h.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${h.fixedPort}`;
   await h.start();
   t.after(async () => { await h.stop(); });
   const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });

@@ -4484,18 +4484,26 @@ wssHost.on('connection', (ws, req) => {
       const n = strictMuxName(m.s); const st = sessions.get(n); if (!st) return;
       const req = st.gridReq;
       if (!req) {
+        // muxd explicitly refused this epoch: the take it answers did not commit, so there is nothing
+        // to adopt later (HAR-77 review R1).
+        if (m.ok === false && st.gridFailReq && Number(m.epoch) === Number(st.gridFailReq.epoch)) {
+          st.gridFailReq = null;
+          return;
+        }
         // A success for a take the relay already timed out: the commit is real, so put the pin back.
         if (m.ok === true && reconcileLateGridCommit(n, st, m.epoch, m.cols, m.rows)) {
           // The ack carries the committed geometry, so publish it now instead of leaving recompute
           // on the pre-commit session-list record (which still says the pane owns the grid).
           const host = hostSessions.get(n);
           if (host) {
+            const rec = pins.get(n);
             hostSessions.set(n, {
               ...host,
               cols: Number(m.cols) > 0 ? Number(m.cols) : host.cols,
               rows: Number(m.rows) > 0 ? Number(m.rows) : host.rows,
               gridOwner: 'pin',
-              gridEpoch: Math.max(Number(host.gridEpoch) | 0, Number(m.epoch) || 0),
+              gridEpoch: Math.max(Number(host.gridEpoch) || 0, Number(m.epoch) || 0),
+              gridOwnerLabel: (rec && rec.label) || host.gridOwnerLabel || '',
             });
           }
           recompute(n);
@@ -5734,6 +5742,9 @@ function recompute(name) {
 function requestTabGrid(name, st, client, on) {
   const host = hostSessions.get(name);
   if (!st || !host || !host.owner) return false;
+  // A new take/release intent supersedes any earlier take the relay already reported as failed: its
+  // late commit must not be adopted over this one (HAR-77 review R1).
+  st.gridFailReq = null;
   const epoch = ((host.gridEpoch | 0) + 1);
   const frame = on
     ? { t: 'resize', s: name, epoch, owner: client.deviceId || ('sock-' + client.id), label: String(client.label || '').slice(0, 64),
@@ -5755,7 +5766,8 @@ function requestTabGrid(name, st, client, on) {
   }
   st.gridFail = null;
   st.gridFailReq = null;
-  st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false,
+  st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '',
+    gen: String(host.generationId || ''), retried: false,
     ...(MUX_INSTRUMENT ? { instrSentAt: performance.now() } : {}) };
   // Bounded wait: a tee that predates the handover (or a lost frame) never acks. The request must fail
   // visibly rather than leave the page on "taking the grid" (HAR-48).
@@ -5773,7 +5785,8 @@ function armGridAckTimeout(name, st, sent) {
       // or a stalled muxd loop can land the commit seconds later, and then muxd reports gridOwner
       // 'pin' at THIS epoch. Without the record the pin map has no owner for that commit and the
       // device that succeeded would see 'other' instead of 'mine' (HAR-48/HAR-77).
-      st.gridFailReq = { epoch: sent.epoch, owner: sent.owner, label: sent.label || '', at: Date.now() };
+      st.gridFailReq = { epoch: sent.epoch, owner: sent.owner, label: sent.label || '', cols: sent.cols | 0, rows: sent.rows | 0,
+        gen: sent.gen || '', at: Date.now() };
       failGridTake(name, st, 'The PC did not confirm the grid - it was not taken');
     } else recompute(name);
   }, GRID_ACK_MS);
@@ -5789,10 +5802,23 @@ function reconcileLateGridCommit(name, st, epoch, cols, rows) {
   // Bounded: an epoch from a restarting muxd can eventually be reused, so adoption only follows the
   // failed request itself, not any later commit that happens to carry the same number.
   if (Date.now() - (failed.at || 0) > 120000) { st.gridFailReq = null; return false; }
+  // A newer take/release intent already holds the pin: overwriting it would hand the grid to an
+  // expired request's device (HAR-77 review R1).
+  if (pins.has(name)) { st.gridFailReq = null; return false; }
+  const host = hostSessions.get(name);
+  // A restarted session (new generation), or an epoch already past the failed request, cannot be the
+  // commit of THIS take even when the number repeats.
+  if (host && (String(host.generationId || '') !== String(failed.gen || '')
+    || (Number(host.gridEpoch) || 0) > Number(epoch))) {
+    st.gridFailReq = null;
+    return false;
+  }
   const candidate = new Map(pins);
   candidate.set(name, {
     deviceId: failed.owner, label: failed.label || 'this device',
-    cols: Number(cols) || 0, rows: Number(rows) || 0, at: Date.now(),
+    cols: Number(cols) > 0 ? Number(cols) : (failed.cols | 0),
+    rows: Number(rows) > 0 ? Number(rows) : (failed.rows | 0),
+    at: Date.now(),
   });
   commitBestEffortPinCleanup(candidate, 'late grid commit');
   st.gridFailReq = null;
@@ -5836,6 +5862,7 @@ function pinToDevice(name, client, on) {
       // current: st.cur is a belief, and the pin must not depend on it (HAR-48).
       if (on) st.cur = null;
       st.gridFail = null;
+      st.gridFailReq = null;      // a new intent supersedes an earlier timed-out take (HAR-77 review R1)
       st.unpinnedLocalSize = !on && previous
         ? { cols: previous.cols | 0, rows: previous.rows | 0, until: Date.now() + PIN_HOST_SYNC_GRACE_MS }
         : null;

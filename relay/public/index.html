@@ -3800,8 +3800,8 @@ function webglCanvasHasVisiblePixels(canvas, hostRect){
   const right=Math.min(r.right, hostRect.right), bottom=Math.min(r.bottom, hostRect.bottom);
   if(right-left<4 || bottom-top<4) return null;
   const sx=w/r.width, sy=h/r.height;
-  const srcX=Math.max(0, Math.min(w, (left-r.left)*sx));
-  const srcY=Math.max(0, Math.min(h, (top-r.top)*sy));
+  const srcX=Math.max(0, Math.min(w-1, (left-r.left)*sx));
+  const srcY=Math.max(0, Math.min(h-1, (top-r.top)*sy));
   const srcW=Math.max(1, Math.min(w-srcX, (right-left)*sx));
   const srcH=Math.max(1, Math.min(h-srcY, (bottom-top)*sy));
   if(!webglSampleCanvas){
@@ -4004,7 +4004,7 @@ function healWebglBlank(reason){
   }); });
 }
 let staleWidthLastActedAt=0, staleWidthLastKey='';
-function verifyTerminalPaint(reason){
+function verifyTerminalPaint(reason, force){
   try{
     // A hidden page has no surface to judge: sampling a backgrounded canvas is wasted GPU readback on
     // iOS Safari (the tab is frozen anyway). Transitions that reveal the page call schedulePaintHeal.
@@ -4012,9 +4012,9 @@ function verifyTerminalPaint(reason){
     if(usingWebglRenderer()){
       // The WebGL blank check does a downscaled readback (see webglCanvasHasVisiblePixels); run it at most
       // once a second so a fast typing burst does not pay that readback on every post-write verify. The 2s
-      // watchdog and every state transition still reach it.
+      // watchdog and every state transition (schedulePaintHeal passes force) still reach it.
       const now=Date.now();
-      if(now-lastWebglBlankCheckAt>=1000){
+      if(force || now-lastWebglBlankCheckAt>=1000){
         lastWebglBlankCheckAt=now;
         if(terminalPaintLooksBlank()){ healWebglBlank(reason); return; }
       }
@@ -4047,7 +4047,7 @@ function schedulePaintHeal(delay=60){
     // one record that says "this surface really was broken" was never written. The refresh still follows
     // unconditionally: it is the heal for the classes a repaint can repair, and it costs one refresh of the
     // visible rows.
-    requestAnimationFrame(()=>{ verifyTerminalPaint('scheduled'); healTerminalPaint(); requestAnimationFrame(()=>{ healTerminalPaint(); }); });
+    requestAnimationFrame(()=>{ verifyTerminalPaint('scheduled', true); healTerminalPaint(); requestAnimationFrame(()=>{ healTerminalPaint(); }); });
   }, delay);
 }
 // VERIFY-ONLY, for the output path. The write burst just painted its own rows, so an unconditional

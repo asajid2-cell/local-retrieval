@@ -40,8 +40,8 @@ async function boot(t, sessions, env = {}) {
   t.after(() => host.close());
   return { h, host };
 }
-async function attach(t, h, name, cols, rows) {
-  const ws = new WebSocket(`ws://127.0.0.1:${h.port}/ws?session=${name}&cols=${cols}&rows=${rows}`);
+async function attach(t, h, name, cols, rows, dev) {
+  const ws = new WebSocket(`ws://127.0.0.1:${h.port}/ws?session=${name}&cols=${cols}&rows=${rows}${dev ? `&dev=${dev}` : ''}`);
   const got = control(ws);
   await once(ws, 'open');
   t.after(() => { try { ws.close(); } catch {} });
@@ -190,4 +190,73 @@ test('HAR-77 an unrelated late commit does not adopt the failed request', async 
   host.sendSessions([tabOf({ cols: 90, rows: 25, gridOwner: 'pin', gridEpoch: failedEpoch + 7, gridOwnerLabel: 'someone else' })]);
   await sleep(300);
   assert.notEqual(got.last().gridOwner, 'mine', 'an unrelated commit is not adopted as this device pin');
+});
+
+// HAR-77 review R1: a newer take while the PC link is down owns the pin; an earlier timed-out take's
+// late commit must not overwrite it.
+test('HAR-77 a newer offline take is not overwritten by an earlier take\'s late commit', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const a = await attach(t, h, 'grid-tab', 100, 30, 'devA');
+  const b = await attach(t, h, 'grid-tab', 90, 26, 'devB');
+  a.ws.send('P');
+  await waitFor(() => resizes(host).some(r => r.owner === 'devA' && r.cols === 100), 'first request');
+  const failedEpoch = resizes(host).find(r => r.owner === 'devA' && r.cols === 100).epoch;
+  await waitFor(() => a.got.all().some(f => f.gridFail), 'first take timed out', 3000);
+
+  host.close();
+  await sleep(200);
+  b.ws.send('P');
+  await waitFor(() => b.got.all().some(f => f.gridFail), 'offline take reported', 3000);
+
+  const back = new FakeHost(h.port);
+  t.after(() => back.close());
+  await back.connect();
+  back.sendHello([tabOf({ cols: 100, rows: 30, gridOwner: 'pin', gridEpoch: failedEpoch, gridOwnerLabel: 'devA' })], { caps: [...HOST_CAPS] });
+  await sleep(400);
+  assert.notEqual(a.got.last().gridOwner, 'mine', 'the expired take is not adopted over the newer pin');
+  assert.equal(b.got.last().gridOwner, 'mine', 'the newer device keeps the pin it took');
+});
+
+test('HAR-77 an explicit ok:false gridAck clears the failed request so no later commit adopts it', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30, 'devA');
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'request sent');
+  const epoch = resizes(host)[0].epoch;
+  await waitFor(() => got.all().some(f => f.gridFail), 'timed out visibly', 3000);
+
+  ack(host, epoch, false, { reason: 'no' });
+  await sleep(150);
+  host.sendSessions([tabOf({ cols: 100, rows: 30, gridOwner: 'pin', gridEpoch: epoch, gridOwnerLabel: 'devA' })]);
+  await sleep(300);
+  assert.notEqual(got.last().gridOwner, 'mine', 'a refused epoch is not adopted from a later commit');
+});
+
+test('HAR-77 a late commit from a restarted session generation is not adopted', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30, 'devA');
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'request sent');
+  const epoch = resizes(host)[0].epoch;
+  await waitFor(() => got.all().some(f => f.gridFail), 'timed out visibly', 3000);
+
+  host.sendSessions([tabOf({ cols: 100, rows: 30, gridOwner: 'pin', gridEpoch: epoch, gridOwnerLabel: 'devA', generationId: 'gen-restarted' })]);
+  await sleep(300);
+  assert.notEqual(got.last().gridOwner, 'mine', 'a new generation reusing the epoch is not attributed to the old take');
+});
+
+test('HAR-77 a late commit at an epoch the host already superseded is not adopted', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30, 'devA');
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'request sent');
+  const epoch = resizes(host)[0].epoch;
+  await waitFor(() => got.all().some(f => f.gridFail), 'timed out visibly', 3000);
+
+  // The host is already at a newer pinning commit, so the old epoch's ack must not regress it.
+  host.sendSessions([tabOf({ cols: 90, rows: 25, gridOwner: 'pin', gridEpoch: epoch + 5, gridOwnerLabel: 'someone else' })]);
+  await sleep(150);
+  ack(host, epoch, true, { cols: 100, rows: 30 });
+  await sleep(300);
+  assert.notEqual(got.last().gridOwner, 'mine', 'a superseded epoch is not adopted by a late ack');
 });
