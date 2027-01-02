@@ -3490,8 +3490,12 @@ async function sendThreadMessage(){
     const seen=[];
     inputSendProbe.sink=seen;
     let pasted=true;
+    if(structuredLive) composerInputNoQueue=true;
     try{ term.paste(text); }catch(e){ pasted=false; }
-    finally { inputSendProbe.sink=null; }
+    finally {
+      composerInputNoQueue=false;
+      inputSendProbe.sink=null;
+    }
     let settled=[]; try{ settled=await Promise.all(seen.map(r=>Promise.resolve(r))); }catch(e){}
     const status = (!pasted || settled.includes('dropped') || !settled.length) ? 'dropped'
                  : (settled.includes('sent') ? 'sent' : 'queued');
@@ -3532,7 +3536,9 @@ async function sendThreadMessage(){
     }
     let enterSent=false;
     let enterResult=null;
+    if(structuredLive) composerInputNoQueue=true;
     try{ enterResult=send('i','\r'); enterSent=true; }catch(e){}
+    finally { composerInputNoQueue=false; }
     if(!enterSent){
       cancelLiveChatFence(sendTarget, enterFence.rid);
       flash('Not sent - no connection. Your text is still here.'); return;
@@ -4739,6 +4745,7 @@ const inputQueue = (function(){
 // a PROMISE (the buffer decides asynchronously whether it can hold the bytes), so a caller that needs the
 // truth awaits it instead of guessing from socket state.
 const inputSendProbe = { sink:null };
+let composerInputNoQueue = false;   // structured Gateway composer must never buffer into the reconnect queue
 // Opt-in local measurement only. With no ?instr=1, no ring or timing calls exist on the input path.
 const _muxInstrOn = /(?:^|[?&])instr=1(?:&|$)/.test(location.search);
 let _muxInstrPending = null;
@@ -4763,7 +4770,7 @@ const send = (t,d) => {
     if(_muxInstrOn && t==='i'){ try{ ws.send('x'+muxInstrPending()); }catch(e){} }
     ws.send(t+d); r='sent';
   }
-  else if (t==='i' && inputQueue) r=inputQueue.capture(d, { kind:'input', scope:current });
+  else if (t==='i' && inputQueue){ r = composerInputNoQueue ? 'dropped' : inputQueue.capture(d, { kind:'input', scope:current }); }
   else r='dropped';
   if (inputSendProbe.sink) inputSendProbe.sink.push(r);
   // Local typeahead: draw the char we just handled, so a slow link does not read as a dead keyboard.

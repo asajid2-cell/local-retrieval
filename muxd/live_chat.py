@@ -21,6 +21,7 @@ cursor:
     the next request return `reset: true` with a fresh tail headed by the new leaf's label.
 """
 
+import copy
 import ctypes
 import datetime
 import hashlib
@@ -1383,46 +1384,38 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
     hit_cap = (pos - after) >= hard_cap
     tool_names = _TOOL_NAMES.setdefault(stream_key, {})
     progressive = []
-    state_processed = False
-    state = _ASSIST_RUNS.get(stream_key)
-    if state is not None and str(state.get("file_id") or "") != str(file_id or ""):
-        _ASSIST_RUNS.pop(stream_key, None)
-        state = None
-    if state is not None:
-        state_processed = True
-        if raw_entries:
-            info0 = _assistant_record_info(raw_entries[0][1])
-            if (info0 and info0[1] == state.get("message_id")
-                    and raw_entries[0][0] == state.get("next_offset")):
-                state["tool_names"] = tool_names
-                j = 0
-                complete = False
-                while j < len(raw_entries):
-                    info_j = _assistant_record_info(raw_entries[j][1])
-                    if not info_j or info_j[1] != state.get("message_id"):
-                        break
-                    _assistant_builder_add_record(state, info_j[0])
-                    j += 1
-                    msg_j = info_j[0].get("message") if isinstance(info_j[0].get("message"), dict) else {}
-                    if msg_j.get("stop_reason"):
-                        complete = True
-                        break
-                consumed_end = raw_entries[j - 1][0] + len(raw_entries[j - 1][1]) + 1
-                start_off = state.get("start_offset", raw_entries[0][0])
-                events = _capped_events(
-                    _assistant_builder_events(state, tool_names), start_off, consumed_end
-                )
-                progressive = [(ev, start_off, consumed_end) for ev in events]
-                raw_entries = raw_entries[j:]
-                if complete or raw_entries:
-                    _ASSIST_RUNS.pop(stream_key, None)
-                else:
-                    state["next_offset"] = consumed_end
-                    _ASSIST_RUNS[stream_key] = state
-            else:
-                _ASSIST_RUNS.pop(stream_key, None)
+    snaps = _ASSIST_RUNS.get((str(stream_key), str(file_id or "")))
+    state = snaps.get(int(after)) if snaps else None
+    if state is not None and raw_entries:
+        info0 = _assistant_record_info(raw_entries[0][1])
+        if (info0 and info0[1] == state.get("message_id")
+                and raw_entries[0][0] == int(after)):
+            builder = copy.deepcopy(state)
+            builder["tool_names"] = tool_names
+            j = 0
+            complete = False
+            while j < len(raw_entries):
+                info_j = _assistant_record_info(raw_entries[j][1])
+                if not info_j or info_j[1] != builder.get("message_id"):
+                    break
+                _assistant_builder_add_record(builder, info_j[0])
+                j += 1
+                msg_j = info_j[0].get("message") if isinstance(info_j[0].get("message"), dict) else {}
+                if msg_j.get("stop_reason"):
+                    complete = True
+                    break
+            consumed_end = raw_entries[j - 1][0] + len(raw_entries[j - 1][1]) + 1
+            start_off = builder.get("start_offset", raw_entries[0][0])
+            events = _capped_events(
+                _assistant_builder_events(builder, tool_names), start_off, consumed_end
+            )
+            progressive.extend((ev, start_off, consumed_end) for ev in events)
+            raw_entries = raw_entries[j:]
+            if not complete and not raw_entries:
+                builder["next_offset"] = consumed_end
+                _store_run_checkpoint(snaps, consumed_end, builder)
     deferred_start = None
-    if not progressive and not state_processed:
+    if raw_entries:
         deferred_start = _should_defer_trailing_run(raw_entries)
         if deferred_start is not None:
             gap_after = any(g[1] >= deferred_start for g in gap_tuples)
@@ -1438,6 +1431,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                     builder["tool_names"] = tool_names
                     builder["file_id"] = str(file_id or "")
                     builder["start_offset"] = deferred_start
+                    builder["message_id"] = info0[1]
                     for _s, raw in run_entries:
                         info_r = _assistant_record_info(raw)
                         if info_r and info_r[1] == builder["message_id"]:
@@ -1446,8 +1440,9 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                     events = _capped_events(
                         _assistant_builder_events(builder, tool_names), deferred_start, pos
                     )
-                    progressive = [(ev, deferred_start, pos) for ev in events]
-                    _ASSIST_RUNS[stream_key] = builder
+                    progressive.extend((ev, deferred_start, pos) for ev in events)
+                    snaps2 = _assist_checkpoints(stream_key, file_id)
+                    _store_run_checkpoint(snaps2, pos, builder)
                     raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
                     deferred_start = None
                 else:
@@ -1468,7 +1463,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                     events = _capped_events(
                         _assistant_builder_events(builder, tool_names), deferred_start, pos
                     )
-                    progressive = [(ev, deferred_start, pos) for ev in events]
+                    progressive.extend((ev, deferred_start, pos) for ev in events)
                 raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
     normalized = _normalize_lines(raw_entries, stream_key) if raw_entries else []
     entries = normalized + gap_tuples + progressive
@@ -1624,12 +1619,37 @@ def _cursor_anchor(path, offset, size=None):
 
 _STREAM_SEEN = {}  # streamKey -> {fileId, size, mtime_ns} for same-size in-place rewrite detection
 _OVERSIZED_SKIP = {}  # (streamKey, fileId, lineStart) -> resumable scan cursor while skipping a huge line
-_ASSIST_RUNS = {}  # streamKey -> incremental builder for an assistant run larger than one page cap
+_ASSIST_RUNS = {}  # (streamKey, fileId) -> {nextOffset: immutable builder checkpoint}
+MAX_RUN_CHECKPOINTS = 32
+
+
+def _assist_checkpoints(stream_key, file_id):
+    """Per-(stream,file) cursor->builder checkpoints. Never shared across streams or files and never
+    mutated in place, so a retried cursor or a second viewer can replay from its own prefix."""
+    key = (str(stream_key or ""), str(file_id or ""))
+    snaps = _ASSIST_RUNS.get(key)
+    if snaps is None:
+        if len(_ASSIST_RUNS) >= 256:
+            _ASSIST_RUNS.pop(next(iter(_ASSIST_RUNS)))
+        snaps = {}
+        _ASSIST_RUNS[key] = snaps
+    return snaps
+
+
+def _store_run_checkpoint(snaps, offset, builder):
+    while len(snaps) >= MAX_RUN_CHECKPOINTS:
+        snaps.pop(next(iter(snaps)))
+    snap = copy.deepcopy(builder)
+    snap.pop("tool_names", None)
+    snap["next_offset"] = int(offset)
+    snaps[int(offset)] = snap
+    return snap
 
 
 def _clear_stream_helpers(stream_key):
     """Invalidate resumable skip/run state for a stream on any generation/rewrite reset."""
-    _ASSIST_RUNS.pop(stream_key, None)
+    for key in [k for k in _ASSIST_RUNS if k and k[0] == stream_key]:
+        _ASSIST_RUNS.pop(key, None)
     for key in [k for k in _OVERSIZED_SKIP if k and k[0] == stream_key]:
         _OVERSIZED_SKIP.pop(key, None)
 
@@ -1702,7 +1722,7 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
     }
 
     def finish(page, reset, reason=""):
-        if reset:
+        if reset and reason != "initial":
             _clear_stream_helpers(stream_key)
         base.update(page)
         base["reset"] = bool(reset)

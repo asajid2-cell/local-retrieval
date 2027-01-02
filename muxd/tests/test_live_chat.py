@@ -910,7 +910,97 @@ class StreamingRevisionTests(unittest.TestCase):
                              "final revision reconstructs the complete run (capped text matches clean_text)")
             self.assertTrue(saw_tail, "messages after the huge completed run become visible")
             self.assertEqual(cursor, os.path.getsize(path))
-            self.assertNotIn("huge-run|k", live_chat._ASSIST_RUNS)
+            snaps = live_chat._ASSIST_RUNS.get(("huge-run|k", "file-A"), {})
+            self.assertLessEqual(len(snaps), live_chat.MAX_RUN_CHECKPOINTS)
+        finally:
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_progressive_checkpoints_are_replay_safe_and_survive_a_second_viewer(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            chunks = []
+            with open(path, "wb") as fh:
+                for i in range(90):
+                    piece = ("q%03d-" % i) + "y" * 800
+                    chunks.append(piece)
+                    stop = "end_turn" if i == 89 else None
+                    fh.write((json.dumps(self._assistant("msg_replay_C", piece, stop)) + "\n").encode())
+                fh.write((json.dumps(self._user("after replay run")) + "\n").encode())
+            full_text = live_chat._clean_text("".join(chunks))
+            p1 = live_chat._read_after(path, "replay|k", 0, max_bytes=5000, max_events=500, file_id="file-A")
+            cursor1 = p1["endOffset"]
+            self.assertGreater(cursor1, 0)
+            self.assertLess(cursor1, os.path.getsize(path))
+            # Lost first response: replaying the exact same cursor produces the same partial revision.
+            p1_again = live_chat._read_after(path, "replay|k", 0, max_bytes=5000, max_events=500, file_id="file-A")
+            self.assertEqual([e["text"] for e in p1_again["events"] if e.get("id") == "msg:msg_replay_C#text:0"],
+                             [e["text"] for e in p1["events"] if e.get("id") == "msg:msg_replay_C#text:0"])
+            self.assertEqual(p1_again["endOffset"], cursor1)
+            # A second viewer's initial tail must not clear the first viewer's checkpoint.
+            tail = live_chat._read_tail(path, "replay|k")
+            self.assertTrue(tail["events"])
+            # Lost continuation response: retrying cursor1 twice yields the same complete revision.
+            p2 = live_chat._read_after(path, "replay|k", cursor1, max_bytes=5000, max_events=500, file_id="file-A")
+            p2_again = live_chat._read_after(path, "replay|k", cursor1, max_bytes=5000, max_events=500, file_id="file-A")
+            ev2 = [e for e in p2["events"] if e.get("id") == "msg:msg_replay_C#text:0"]
+            ev2_again = [e for e in p2_again["events"] if e.get("id") == "msg:msg_replay_C#text:0"]
+            self.assertEqual(len(ev2), 1)
+            self.assertEqual(ev2[0]["text"], full_text)
+            self.assertEqual(ev2_again, ev2)
+            self.assertEqual(p2_again["endOffset"], p2["endOffset"])
+            self.assertTrue(any(e.get("text") == "after replay run" for e in p2["events"]))
+            self.assertEqual(p2["endOffset"], os.path.getsize(path))
+        finally:
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_two_consecutive_streamed_runs_across_page_boundaries_keep_both_prefixes(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            a_chunks = []
+            with open(path, "wb") as fh:
+                for i in range(80):
+                    piece = ("a%03d-" % i) + "z" * 900
+                    a_chunks.append(piece)
+                    fh.write((json.dumps(self._assistant("msg_two_A", piece)) + "\n").encode())
+            p1 = live_chat._read_after(path, "two|k", 0, max_bytes=5000, max_events=500, file_id="file-A")
+            cursor1 = p1["endOffset"]
+            self.assertGreater(cursor1, 0)
+            self.assertLess(cursor1, os.path.getsize(path))
+            b_chunks = ["Bprefix-one", "Bprefix-two"]
+            with open(path, "ab") as fh:
+                for i in range(80, 90):
+                    piece = ("a%03d-" % i) + "z" * 900
+                    a_chunks.append(piece)
+                    stop = "end_turn" if i == 89 else None
+                    fh.write((json.dumps(self._assistant("msg_two_A", piece, stop)) + "\n").encode())
+                b_start = fh.tell()
+                for piece in b_chunks:
+                    fh.write((json.dumps(self._assistant("msg_two_B", piece)) + "\n").encode())
+            p2 = live_chat._read_after(path, "two|k", cursor1, max_bytes=5000, max_events=500, file_id="file-A")
+            a_ev = [e for e in p2["events"] if e.get("id") == "msg:msg_two_A#text:0"]
+            b_ev = [e for e in p2["events"] if e.get("id") == "msg:msg_two_B#text:0"]
+            self.assertEqual(a_ev[-1]["text"], live_chat._clean_text("".join(a_chunks)))
+            self.assertTrue(b_ev, "second incomplete run is emitted as a partial revision")
+            self.assertTrue(b_ev[-1]["text"].startswith("Bprefix-one"))
+            self.assertIn("Bprefix-two", b_ev[-1]["text"])
+            self.assertTrue(p2["endOffset"] in (b_start, os.path.getsize(path)),
+                            "second run is either pinned at its start or advanced with a checkpoint: %r" % p2["endOffset"])
+            with open(path, "ab") as fh:
+                fh.write((json.dumps(self._assistant("msg_two_B", "!", "end_turn")) + "\n").encode())
+            p3 = live_chat._read_after(path, "two|k", p2["endOffset"], max_bytes=5000, max_events=500, file_id="file-A")
+            b_ev3 = [e for e in p3["events"] if e.get("id") == "msg:msg_two_B#text:0"]
+            self.assertEqual(len(b_ev3), 1)
+            self.assertEqual(b_ev3[0]["text"], "Bprefix-oneBprefix-two!",
+                             "second run keeps its prefix when it completes")
+            self.assertEqual(p3["endOffset"], os.path.getsize(path))
         finally:
             live_chat.reset_caches()
             try: os.remove(path)

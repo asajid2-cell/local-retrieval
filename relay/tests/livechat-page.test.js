@@ -74,6 +74,7 @@ async function withLivePage(t, opts, fn) {
     context = await browser.newContext({ viewport: opts.viewport || { width: 1280, height: 800 }, locale: 'en-US' });
     context.setDefaultTimeout(15000);
     const page = await context.newPage();
+    if (opts.initScript) await page.addInitScript(opts.initScript);
     const pageErrors = [];
     page.on('pageerror', e => pageErrors.push(e.message));
     const apiHits = [];
@@ -97,7 +98,7 @@ async function withLivePage(t, opts, fn) {
 }
 
 const waitRendered = page => page.waitForFunction(
-  () => !!document.querySelector('#threads .th-msg, #threads .th-compaction, #threads .th-empty'),
+  () => !!document.querySelector('#threads .th-msg, #threads .th-compaction'),
   null, { timeout: 10000 },
 );
 
@@ -697,6 +698,81 @@ test('structured Gateway composer never enqueues input when the live socket is u
     assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter after queued paste rejection');
     assert.ok(out.inputs.filter(d => d.startsWith('f')).length >= 1, 'fence sent before paste');
     assert.ok(!out.disabled, 'button re-enabled after queued status rejection');
+  });
+});
+
+test('structured composer race with socket close never enters the real reconnect queue and flushes nothing', async t => {
+  const events = [{ id: 'queue-real#0', role: 'user', kind: 'text', text: 'queue real base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+    initScript: () => {
+      let n = 0;
+      window.__har61Signed = [];
+      window.muxPrincipalAuth = {
+        signInput: async (req) => ({ signature: 'sig-' + (++n), req }),
+        transport: {
+          sendSigned: async (frame) => { window.__har61Signed.push(frame); },
+          openChannel: async () => ({ channelId: 'ch-' + (++n), accept: { ok: true } }),
+          requestAttachReplay: async () => ({ ok: true }),
+        },
+        verifyAccept: async () => true,
+        verifyAttachReplay: async () => true,
+      };
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    const connectedChannel = await page.evaluate(async () => {
+      const rec = await inputQueue.reconnect('tab-2bf8');
+      return { live: inputQueue.isLive(), flushed: rec.flushed, pending: inputQueue.pendingCount() };
+    });
+    assert.ok(connectedChannel.live, 'test continuity channel opened through its real reconnect path');
+    assert.equal(connectedChannel.flushed, 0);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      window.__har61Reads = 0;
+      // Open for the structured-live guard, no-queue guard and fence guard; closed at the actual send.
+      Object.defineProperty(ws, 'readyState', { configurable: true, get: () => (++window.__har61Reads <= 3 ? 1 : 3) });
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+            }));
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'race must not queue';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(600);
+    const mid = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      inputs: window.__har61Inputs,
+      queued: inputQueue.stats().queued,
+      pending: inputQueue.pendingCount(),
+      signed: window.__har61Signed.slice(),
+    }));
+    assert.equal(mid.text, 'race must not queue', 'draft kept when socket closes at paste');
+    assert.equal(mid.queued, 0, 'composer never calls the real reconnect queue capture');
+    assert.equal(mid.pending, 0, 'no plaintext bytes buffered');
+    assert.deepEqual(mid.signed, [], 'no signed input delivered directly on a live fake channel');
+    assert.equal(mid.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter on the raced draft');
+    // Exercise a real continuity reconnect/flush: with nothing captured it must flush zero bytes.
+    const reconnected = await page.evaluate(async () => {
+      inputQueue.disconnect('test socket close');
+      const res = await inputQueue.reconnect('tab-2bf8');
+      return { flushed: res.flushed, remaining: res.remaining, signed: window.__har61Signed.slice(), pending: inputQueue.pendingCount() };
+    });
+    assert.equal(reconnected.flushed, 0, 'reconnect flushes no composer bytes');
+    assert.equal(reconnected.pending, 0);
+    assert.deepEqual(reconnected.signed, [], 'no buffered text or CR was signed and replayed');
   });
 });
 
