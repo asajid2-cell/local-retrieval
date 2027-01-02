@@ -89,6 +89,11 @@ def missing_from_manifest(muxd_dir=MUXD_DIR, script_path=DEPLOY_SCRIPT):
 
 
 class TestDeployManifest(unittest.TestCase):
+    def test_deploy_manifest_explicitly_lists_process_snapshot_helper(self):
+        # Launched by subprocess path, not imported by muxd.py, so import scanning cannot catch
+        # it; the runtime deploy must copy process_snapshot.py alongside muxd.py.
+        self.assertIn("process_snapshot.py", deploy_file_list())
+
     @unittest.skipIf(os.name != "nt", "PowerShell deploy preflight requires Windows")
     def test_enforce_deploy_refuses_an_empty_principal_registry_before_copy(self):
         with tempfile.TemporaryDirectory() as profile, tempfile.TemporaryDirectory() as runtime:
