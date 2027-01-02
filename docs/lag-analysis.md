@@ -37,7 +37,8 @@ fan-out loop. The largest and least visible term is #4: keystrokes serialised be
 `75dd33e`) adds per-process monotonic hop deltas, input rid correlation and muxd INSTR env/file capture;
 page+relay halves were proven live on `c064e71` (2026-12-11), while the muxd host join is merged but its
 deploy/restart and Leaf70's live baseline are still pending. **HAR-41** merged `c609fc8` and deployed in
-the muxd runtime (`muxd.py` sha `EE263F0E...` matches merged main); live instrumented proof is
+the muxd runtime at that merge (`muxd.py` sha `EE263F0E...` matched `c609fc8`); HAR-40 PR #42 later
+modified `muxd.py` on main `75dd33e`, so its muxd deploy/restart is still pending. Live instrumented proof is
 pending HAR-40. **HAR-42** code-runtime is complete: muxd `OwnerManifestDebouncer` (PR #12/`381060d`) and
 relay async durable path (`c064e71`, `DS:95-135`) are deployed; live proof (relay event-loop p99 + muxd
 dispatch wait during a projects write/manifest save) is pending HAR-40.
@@ -97,7 +98,7 @@ weirdly" feel even after the resize bug itself is fixed.
    new device starts uncached. A slow hl-auth stalls the attach. [T] S:131, S:105-135.
 8. **Client per-frame main-thread cost.** Mouse-guard `ingestOutput` scans every byte of every output frame
    (**2.82 ms/64 KiB** measured on desktop; worse on a phone). Threads view walks the whole buffer per render
-   (1.4-3.3 ms at 37 rows; O(rows) as scrollback grows). [M] for the two costs, [T] M:4342-4370, 1260-1302.
+   (1.4-3.3 ms at 37 rows; O(rows) as scrollback grows). [M] for the two costs, [T] page 4342-4370, 1260-1302.
 9. **Liveness is coarse.** Host liveness is only the 5 s `sessions` frame with a 15 s stale threshold, consulted
    by requests but not by the viewer byte path; relay pings the host with no pong tracking and never checks
    `bufferedAmount` toward muxd. [T] S:437,551,4468,448.
@@ -143,8 +144,9 @@ after the HAR-40 deploy.
    lane so a slow handler cannot hold another session's input (input off the serial `async for`, per-session
    writer/priority queue). Prove: p99 `t_handler_start - t_ws_recv` (local monotonic) on session A while B
    does an 800 KB attach or stalled tee/kill; target **< 5 ms p99** on A and mobile p95 keystroke RTT < 250 ms.
-   **Status:** PR #36 merged `c609fc8` and deployed in the muxd runtime (`muxd.py` sha
-   `EE263F0E...` matches merged main); live instrumented proof pending HAR-40.
+   **Status:** PR #36 merged `c609fc8` and deployed in the muxd runtime at that merge (`muxd.py` sha
+   `EE263F0E...` matched `c609fc8`); HAR-40 PR #42 later modified `muxd.py` on main `75dd33e`, so its
+   deploy/restart is still pending; live instrumented proof pending HAR-40.
 3. **HAR-42 — remove sync fsyncs from hot loops (M11/M16 owner loop + M19 relay projects fsync).** Owner
    `size`/`sizeAck`/`child`/`activity`: schedule/debounce manifest saves off the read loop, coalescing bursts
    and flushing in `finally`; relay projects store: async durable write with `.bak` recovery parity, per-file
@@ -181,7 +183,7 @@ after the HAR-40 deploy.
   HAR-42's `OwnerManifestDebouncer` removes the owner-loop save from the hot path in code/runtime, and live
   proof is pending HAR-40.
 - xterm write-queue bounds and parse backlog (internal, [U]).
-- Whether `MUX_AUTHZ_MODE` is `audit` or `enforce` in the deployed muxd: **resolved = audit** (read from `C:\Users\Ahmed\muxd-runtime\muxd.env`), so typed input is unsigned and skips the durable double-fsync path; that path is dormant until `enforce`.
+- Whether `MUX_AUTHZ_MODE` is `audit` or `enforce` in the deployed muxd: **resolved = audit** (read from the deployed `muxd.env`), so typed input is unsigned and skips the durable double-fsync path; that path is dormant until `enforce`.
 - The C# MuxTee apply/ack latency on the console side (only the 250 ms resize backstop was sampled) [U].
 - Whether the lease conduit's `{t:'lease'}` frames are ignored by the deployed muxd (this branch has no handler) [U].
 - Relay M19 remaining sync stores' live p99 event-loop block and the residual `writeJsonState` cost after the
