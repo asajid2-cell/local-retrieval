@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2026-12-14-prompt-bar-16px';</script>
+<script>window.__muxBuild='2026-12-31-har53-terminal-prompt-r6';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -354,24 +354,29 @@
   html.kb-open #actionsheet .shkeys { display:none; }
   /* With the key rows gone the sheet shrinks to its composer, so the terminal gets the difference back. */
   html.kb-open #actionsheet { height:auto; max-height:none; }
-  /* MOUSE PAD. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf the carousel
-     scrolled past. The pad turns the whole screen into a relative trackpad over the SAME grid, and hides
-     every piece of chrome that would steal a gesture or a row. The exit chip lives INSIDE the surface but
-     above it (its own touch target), so the mode can never trap a user; state is memory-only, and every
-     view or session switch drops it (see setPadMode callers). */
+  /* MOUSE PAD + SCROLL MODE. A phone has no pointer: the Terminal view cannot reach a TUI's edges or a leaf
+     the carousel scrolled past. Mouse mode turns the whole screen into a relative trackpad over the SAME
+     grid; Scroll mode splits it Steam-Deck style (left half = dedicated scroll wheel, right half = the same
+     mouse pad), and both hide every piece of chrome that would steal a gesture or a row. The exit chip lives
+     INSIDE the surface but above it (its own touch target), so a mode can never trap a user; state is
+     memory-only, and every view or session switch drops it (see setPointerMode callers). */
   #app.padmode .brand, #app.padmode .top-actions, #app.padmode #tabwrap,
   #app.padmode #status, #app.padmode #keybar, #app.padmode #quickkeys,
   #app.padmode #mobileNav, #app.padmode #empty, #app.padmode #jumplive,
-  #app.padmode #scrollstate, #app.padmode #narrowgrid, #app.padmode #paused { display:none !important; }
-  #app.padmode { grid-template-rows:minmax(0,1fr) !important; grid-template-areas:"term" !important; }
+  #app.padmode #scrollstate, #app.padmode #narrowgrid, #app.padmode #paused,
+  #app.scrollmode .brand, #app.scrollmode .top-actions, #app.scrollmode #tabwrap,
+  #app.scrollmode #status, #app.scrollmode #keybar, #app.scrollmode #quickkeys,
+  #app.scrollmode #mobileNav, #app.scrollmode #empty, #app.scrollmode #jumplive,
+  #app.scrollmode #scrollstate, #app.scrollmode #narrowgrid, #app.scrollmode #paused { display:none !important; }
+  #app.padmode, #app.scrollmode { grid-template-rows:minmax(0,1fr) !important; grid-template-areas:"term" !important; }
   /* pinch-zoom only: the pane must not pan under the pad, but the page stays zoomable (a blanket
      no-gestures value here is the one thing the mobile regression suite forbids). */
-  #term.padmode { touch-action:pinch-zoom; }
+  #term.padmode, #term.scrollmode { touch-action:pinch-zoom; }
   #padui {
     position:fixed; inset:0; z-index:60; display:none;
     touch-action:pinch-zoom; -webkit-user-select:none; user-select:none;
   }
-  #app.padmode #padui { display:block; }
+  #app.padmode #padui, #app.scrollmode #padui { display:block; }
   #padcross {
     position:absolute; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%;
     border:2px solid var(--rose); box-shadow:0 0 0 1px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.35);
@@ -391,12 +396,32 @@
     background:rgba(0,0,0,.72); color:var(--txt); font:600 16px/1 ui-monospace,monospace;
     touch-action:manipulation;
   }
+  /* The direct Mouse <-> Scroll switch: one tap flips the pad overlay between the two modes, so toggling
+     never needs a round trip through the keyboard sheet. Same touch target rules as the other chips. */
+  #padswap {
+    position:absolute; top:10px; right:62px; height:44px; min-width:44px; padding:0 12px; z-index:2;
+    display:grid; place-items:center; border-radius:22px; border:1px solid var(--line);
+    background:rgba(0,0,0,.72); color:var(--txt); font:600 12px/1 ui-monospace,monospace;
+    touch-action:manipulation;
+  }
   #padchip {
-    position:absolute; left:10px; top:10px; z-index:1; max-width:calc(100% - 68px);
+    position:absolute; left:10px; top:10px; z-index:1; max-width:calc(100% - 160px);
     padding:7px 9px; border-radius:8px; border:1px solid var(--warn);
     background:rgba(0,0,0,.78); color:var(--warn); font:600 12px/1.35 ui-monospace,monospace;
   }
   #padchip[hidden] { display:none; }
+  /* SCROLL MODE split guide: a quiet 50% divider with one label per half. pointer-events:none so the guide
+     never eats a gesture, and low contrast so the terminal stays readable underneath it. */
+  #padsplit { position:absolute; inset:0; display:none; pointer-events:none; }
+  #padui.scrollui #padsplit { display:block; }
+  #padsplit .splitline { position:absolute; left:50%; top:0; bottom:0; width:1px; background:rgba(255,255,255,.16); }
+  #padsplit .sidelabel {
+    position:absolute; top:50%; transform:translateY(-50%); width:50%; text-align:center;
+    font:600 12px/1.6 ui-monospace,monospace; letter-spacing:.12em; color:rgba(255,255,255,.30);
+    white-space:pre-line;
+  }
+  #padsplit .sleft { left:0; }
+  #padsplit .sright { left:50%; }
   #padhint {
     position:absolute; left:50%; bottom:12px; transform:translateX(-50%); z-index:1;
     padding:5px 9px; border-radius:999px; background:rgba(0,0,0,.6); color:var(--muted);
@@ -518,6 +543,7 @@
        not move unless you move it. */
     scroll-behavior:auto;
     -webkit-overflow-scrolling:touch;
+    overflow-anchor:none;   /* our own element-anchored restore owns the reader's position */
   }
   .th-msg { display:flex; flex-direction:column; margin:0 0 var(--sp3); max-width:100%; }
   .th-msg:last-child { margin-bottom:0; }
@@ -588,6 +614,82 @@
   }
   #threads .th-alt button { margin-top:var(--sp2); min-height:40px; padding:0 var(--sp3); border-radius:var(--r-s);
     border:1px solid var(--rose); background:var(--rose-dim); color:var(--rose); font-size:13.5px; font-weight:600; }
+  /* ---- HAR-56: chat surface on desktop, mode switch, transcript chrome, windowed history ---- */
+  #chatbtn { display:none; }
+  @media (min-width:60rem) {
+    #chatbtn { display:inline-grid; }
+    #chatbtn.on { color:var(--rose); background:var(--rose-dim); }
+    #app.chat-view {
+      /* The desktop #app grid has three columns (brand / tabs / actions); the chat rows span all three
+         so the conversation is not squeezed into the brand column. */
+      grid-template-columns: auto minmax(0,1fr) auto;
+      grid-template-rows: 50px auto minmax(0,1fr) auto auto auto auto;
+      grid-template-areas:
+        "brand tabs actions"
+        "threadnav threadnav threadnav"
+        "threads threads threads"
+        "tui tui tui"
+        "slash slash slash"
+        "composer composer composer"
+        "status status status";
+    }
+    #app.chat-view #term, #app.chat-view #quickkeys, #app.chat-view #keybar { display:none; }
+    #app.chat-view #threads { display:flex; }
+    #app.chat-view #threadnav { display:flex; }
+    #app.chat-view #composer { display:flex; }
+    #app.chat-view #tuiControls.on { display:flex; }
+    #app.chat-view #slashTray:not([hidden]) { display:flex; }
+    #app.chat-view #threads, #app.chat-view #threadnav, #app.chat-view #composer,
+    #app.chat-view #tuiControls, #app.chat-view #slashTray { width:100%; max-width:58rem; margin-left:auto; margin-right:auto; }
+    #app.chat-view #threads { padding:var(--sp4) var(--sp4) var(--sp5); }
+  }
+  #threadnav .tseg {
+    flex:0 0 auto; display:inline-flex; gap:2px; padding:2px; border:1px solid var(--line);
+    border-radius:999px; background:var(--panel-2);
+  }
+  #threadnav .tseg button {
+    flex:0 0 auto; min-height:32px; padding:0 12px; border:none; border-radius:999px;
+    background:transparent; color:var(--muted); font:600 12.5px/1 inherit; cursor:pointer;
+  }
+  #threadnav .tseg button[aria-pressed="true"] { background:var(--rose-dim); color:var(--rose); }
+  #threadnav .tstat { flex:1 1 auto; min-width:0; font-size:12px; color:var(--muted);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #threadnav .tchip.refresh { border-style:solid; }
+  #threads .th-earlier, #threads .th-later, #threads .th-latest {
+    align-self:center; margin:0 0 var(--sp3); min-height:34px; padding:0 var(--sp3);
+    border:1px solid var(--line); border-radius:999px; background:var(--panel-2);
+    color:var(--muted); font:600 12px/1 inherit; cursor:pointer;
+  }
+  #threads .th-latest { border-color:var(--rose); color:var(--rose); }
+  #threads .th-compaction {
+    display:flex; align-items:center; gap:var(--sp2); margin:var(--sp2) 0 var(--sp3);
+    color:var(--faint); font-size:11px; letter-spacing:.04em; text-transform:uppercase;
+  }
+  #threads .th-compaction::before, #threads .th-compaction::after { content:""; flex:1 1 auto; height:1px; background:var(--line); }
+  #threads details.th-compaction-summary {
+    margin:0 0 var(--sp3); border:1px dashed var(--line); border-radius:var(--r-m); background:var(--panel-2);
+  }
+  #threads details.th-compaction-summary > summary {
+    cursor:pointer; padding:var(--sp2) var(--sp3); color:var(--muted); font-size:12.5px; font-weight:600;
+  }
+  #threads details.th-compaction-summary .th-body {
+    border:none; background:transparent; border-radius:0; color:var(--muted); font-size:13px;
+  }
+  #threads .th-statusnote {
+    display:flex; flex-wrap:wrap; align-items:center; gap:var(--sp2);
+    margin:0 0 var(--sp3); padding:var(--sp2) var(--sp3); border:1px solid var(--line);
+    border-radius:var(--r-m); background:var(--panel); color:var(--muted); font-size:12.5px;
+  }
+  #threads .th-statusnote .tchip.older {
+    min-height:32px; padding:0 var(--sp3); border:1px solid var(--line); border-radius:999px;
+    background:var(--panel-2); color:var(--muted); font:600 12px/1 inherit; cursor:pointer;
+  }
+  #threads .th-statusnote .tchip.older:disabled { opacity:.5; }
+  #threads .th-updated {
+    position:sticky; bottom:8px; align-self:center; margin-top:var(--sp2); min-height:34px;
+    padding:0 var(--sp3); border:1px solid var(--rose); border-radius:999px; background:var(--panel);
+    color:var(--rose); font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 4px 14px rgba(0,0,0,.35);
+  }
   /* Composer: the phone's own input row, so typing into a thread never needs the grid or the keybar. */
   #composer {
     grid-area:composer; display:none; align-items:flex-end; gap:var(--sp2); padding:var(--sp2) var(--sp3);
@@ -632,7 +734,6 @@
   #threadnav .tchip[data-state="red"] .dot { background:var(--rose); }
   #threadnav .tchip.active { background:var(--rose-dim); border-color:var(--rose); color:var(--txt); }
   #threadnav .tchip .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #threadnav .tsep { flex:0 0 auto; width:1px; height:20px; background:var(--line); }
   /* Group captions: the bar carries two different switches (family MEMBERS and whole families). Without a
      label they read as one list, which is exactly how a leaf chip looked like a session tab. */
   #threadnav .tcap {
@@ -1071,6 +1172,9 @@
       <button class="icon compose-desktop" id="composebtn" title="Compose &amp; send a prompt" aria-label="Compose and send">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20h16M4 16l9-9 4 4-9 9H4v-4z" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
+      <button class="icon" id="chatbtn" title="Chat view — Live or Transcript" aria-label="Chat view" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 016.5 4h11A2.5 2.5 0 0120 6.5v7a2.5 2.5 0 01-2.5 2.5H11l-4.6 3.4A.6.6 0 015.5 18.9V16H6.5A2.5 2.5 0 014 13.5v-7z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 8.5h8M8 11.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
       <button class="icon compose-desktop" id="uploadbtn" title="Upload &amp; attach a file (pictures, PDFs, zips)" aria-label="Upload and attach a file">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5 5 0 01-7.1-7.1l8.6-8.6a3.5 3.5 0 014.9 4.9l-8.5 8.5a2 2 0 01-2.8-2.8l7.8-7.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
@@ -1199,6 +1303,8 @@
       <section class="shpanel" data-sheet-panel="pointer" aria-label="Pointer">
         <p class="shhint">The whole screen becomes a trackpad: drag to aim the crosshair, tap to click, two fingers to scroll at the pointer, three fingers to scroll this device.</p>
         <button type="button" id="sheetpointergo" class="shexpand">Open the mouse pad</button>
+        <p class="shhint">Scroll mode splits the screen Steam Deck style: the LEFT half is a dedicated scroll wheel (drag there to scroll the active surface fast, accelerating with drag speed) while the RIGHT half stays the mouse (drag to aim, tap to click).</p>
+        <button type="button" id="sheetscrollgo" class="shexpand">Open Scroll mode</button>
         <p class="shhint" id="pointerhint">The pad hides this sheet while it is on; its ⌨ chip brings the sheet back.</p>
       </section>
     </div>
@@ -1210,20 +1316,27 @@
   <div id="padui" role="application" aria-label="Mouse pad" hidden>
     <button type="button" id="padexit" aria-label="Exit mouse pad">✕</button>
     <button type="button" id="padkb" aria-label="Back to the keyboard" title="Back to the keyboard">⌨</button>
+    <button type="button" id="padswap" aria-label="Switch to Scroll mode" title="Switch mode">scroll</button>
     <div id="padchip" role="status" hidden></div>
     <div id="padcross" aria-hidden="true"></div>
+    <div id="padsplit" aria-hidden="true">
+      <div class="splitline"></div>
+      <div class="sidelabel sleft">▲
+SCROLL
+▼</div>
+      <div class="sidelabel sright">POINTER</div>
+    </div>
     <div id="padhint" aria-hidden="true">drag to move · tap to click · two fingers to scroll</div>
   </div>
 
   <div id="fleetList" aria-label="Fleet glance"></div>
 
   <section id="threads" aria-label="Conversation view of this session"></section>
-  <!-- THE THREAD SESSION BAR. A phone that has chosen the conversation surface should never have to leave it
-       to change session, and the app's own leaf bar is a row of the pty grid, not something this page can
-       query - so the leaves are read back out of the screen by threads.js and drawn here as tappable chips.
-       Nothing new is fetched: the session chips come from the list the page already has, and a leaf tap is
-       an SGR pointer report into the same pty the terminal would send one into. -->
-  <div id="threadnav" aria-label="Switch session or leaf"></div>
+  <!-- THE THREAD CHAT BAR. Mode switch (Live | Transcript) plus leaf chips in Live mode. Leaf switching
+       stays because it belongs to the session; tab switching lives in the Tabs menu (the top tab strip on
+       desktop, the Sessions view on a phone) and deliberately has no duplicate here. A leaf tap is an SGR
+       pointer report into the same pty the terminal would send one into. -->
+  <div id="threadnav" aria-label="Chat mode and leaf switcher"></div>
   <!-- THE TUI CONTROL STRIP. When the app is showing a picker, a completion list, or an inline y/n prompt,
        the conversation view cannot answer it by typing a sentence. These send the same raw keys the keybar
        sends, so a menu the phone could not previously reach is one tap away. -->
@@ -1389,6 +1502,7 @@
 <script src="vendor/addon-fit.js"></script>
 <script src="vendor/addon-webgl.js"></script>
 <script src="intent-journal.js"></script>
+<script>document.write('<scr'+'ipt src="reader.js?v='+encodeURIComponent(window.__muxBuild)+'"><\/scr'+'ipt>');</script>
 <script src="attention-ui.js"></script>
 <script src="input-lease.js"></script>
 <script src="input-continuity.js"></script>
@@ -1409,6 +1523,13 @@ const mobileMQ = window.matchMedia ? window.matchMedia('(max-width: 59.99rem)') 
 const MOBILE_VIEWS = ['sessions','fleet','threads','terminal'];
 let mobileView = LS.get('mux_mobile_view','terminal');
 if(!MOBILE_VIEWS.includes(mobileView)) mobileView='terminal';
+// HAR-56: the chat surface has two reading modes and is available on desktop too. `chatMode` is the
+// selected mode (Live = element-map bubbles, Transcript = archive transcript stream); `chatViewOpen` is
+// the desktop surface toggle persisted per device; `sessionOutputSeq` counts live output frames per
+// session name so the Transcript view can offer a Refresh pill without cross-session false positives.
+let chatMode = LS.get('mux_chat_mode','live')==='transcript' ? 'transcript' : 'live';
+let chatViewOpen = LS.get('mux_chat_view', false) === true;
+let sessionOutputSeq = {};
 // The one keyboard sheet's state: null (closed) or one of type|keys|scroll|pointer. Declared here because
 // setMobileView (below) closes the sheet on a view change and runs during boot, before the sheet's own
 // block is reached.
@@ -1427,7 +1548,7 @@ function setMobileView(view, persist=true){
   if(!MOBILE_VIEWS.includes(view)) view='terminal';
   // The pad and the sheet are both Terminal-view surfaces. Leaving the view drops them, so the user can
   // never end up on another view with a terminal-sized overlay still swallowing every gesture.
-  if(padMode && view!==mobileView) setPadMode(false);
+  if((padMode || scrollMode) && view!==mobileView) setPointerMode(false);
   if(sheetSection!==null && view!==mobileView) sheetClose(false);
   const wasTerminalHidden = mobileView==='sessions' || mobileView==='fleet';
   mobileView=view;
@@ -1459,6 +1580,25 @@ function setMobileView(view, persist=true){
     setTimeout(()=>{ applyViewport(); if(heal) healTerminalSurface('mobile-view-'+view);
       // The sheet owns focus while it is open: a view restore must not steal it (and raise the keyboard).
       if(sheetSection===null){ try{ term.focus(); }catch(e){} } }, 60);
+  }
+}
+// Desktop chat surface: the same conversation renderer the phone reaches from its bottom nav. On desktop
+// the top tab strip stays the Tabs menu; the chat replaces only the terminal grid area.
+function desktopChatActive(){ return !isMobile() && chatViewOpen; }
+function chatSurfaceActive(){ try{ return (isMobile() && mobileView==='threads') || desktopChatActive(); }catch(e){ return false; } }
+function setDesktopChatView(open){
+  chatViewOpen=!!open;
+  try{ localStorage.setItem('mux_chat_view', JSON.stringify(chatViewOpen)); }catch(e){}
+  const app=$('#app'); if(app) app.classList.toggle('chat-view', desktopChatActive());
+  const b=$('#chatbtn'); if(b){ b.classList.toggle('on', chatViewOpen); b.setAttribute('aria-pressed', chatViewOpen?'true':'false'); }
+  if(desktopChatActive()){
+    threadNavSig=''; threadsLastSig=''; transcriptRenderSig='';
+    if(chatMode==='transcript') ensureTranscriptLoaded();
+    renderThreads(true);
+  } else {
+    // Returning to the grid: re-measure and heal the terminal the chat surface was hiding.
+    try{ applyViewport(); }catch(e){}
+    setTimeout(()=>{ try{ applyViewport(); healTerminalSurface('terminal'); }catch(e){} }, 60);
   }
 }
 // ---- threads: the same session bytes, rendered as a conversation ---------------------------------------
@@ -1520,9 +1660,12 @@ function threadRowsFromBuffer(){
 //
 // This is a RENDER, not a second source of truth: it holds only text the session actually showed, keyed by
 // what it said, so a repaint that changes nothing appends nothing.
-const THREADS_KEEP = 400;              // messages retained per session
-const THREADS_KEEP_CHARS = 400000;     // and a byte budget, so a wall of output cannot grow the page
+const THREADS_KEEP = 2000;             // messages retained per session (matches the relay store)
+const THREADS_KEEP_CHARS = 1000000;    // and a byte budget, matching the relay store
+const THREAD_WINDOW = 200;             // messages rendered in the DOM at once; older history loads on demand
 let threadAccum = {};                  // session name -> { msgs: [...], seen: Map(key -> index) }
+let threadWindowFirst = {};            // accKey -> id of the first rendered message (undefined = latest window)
+let transcriptWindowStart = {};        // transcript windowKey -> first rendered message index
 function threadsKey(m){
   const t=String(m.text||'');
   const nl=t.indexOf(String.fromCharCode(10));
@@ -1532,51 +1675,21 @@ function accumulateThreads(live, accKey){
   const name=accKey || current||'';
   if(!name) return live;
   const st=threadAccum[name] || (threadAccum[name]={ msgs:[] });
-  const rec=st.msgs;
-  // The screen shows a TAIL of the conversation, so the merge is an ALIGNMENT, not a lookup: find the
-  // longest run at the end of the record that is also the start of what is on screen. That is the overlap,
-  // and it is what makes a streaming reply (same first line, longer body) update in place instead of
-  // appending a second copy - and what keeps two turns that merely OPEN the same way distinct.
-  const key=m=>threadsKey(m);
-  let overlap=0;
-  for(let k=Math.min(rec.length, live.length); k>0; k--){
-    let ok=true;
-    for(let i=0;i<k;i++){
-      if(key(rec[rec.length-k+i])!==key(live[i])){ ok=false; break; }
-    }
-    if(ok){ overlap=k; break; }
+  if(!st.msgs) st.msgs=[];
+  // The merge rule lives in MuxThreads (shared with the relay store): the visible screen is a tail of the
+  // conversation, so a suffix of the record is aligned with a prefix/run of the current screen; matching
+  // tolerates streaming growth and volatile status/thought counters, and drops transient spinner chrome
+  // before it can become history. Stable ids survive in-place updates so the DOM diff keeps open details.
+  if(!(window.MuxThreads && MuxThreads.mergeHistory)){
+    console.error('threads: MuxThreads.mergeHistory missing (segmenter build mismatch); refusing to merge live frames');
+    return st.msgs.length ? st.msgs : live;
   }
-  // A live message that is new is appended; one that is part of the overlap refreshes the recorded copy,
-  // because the screen is the newer truth for a turn that is still being written.
-  for(let i=0;i<overlap;i++){
-    const r=rec[rec.length-overlap+i];
-    r.text=live[i].text;
-    r.kind=live[i].kind||r.kind;
-  }
-  for(let i=overlap;i<live.length;i++){
-    const m=live[i];
-    if(!m || !String(m.text||'').trim()) continue;
-    // A stable id is what lets the DOM diff keep a node instead of rebuilding the whole list: the id
-    // survives a text update, so an open thought block stays open while the message below it streams.
-    rec.push({ id: st.nextId = (st.nextId|0)+1, role:m.role, lead:m.lead, text:m.text, kind:m.kind||'text' });
-  }
-  // Trim from the front against a message count and a character budget, so a long session stays bounded.
-  let total=0;
-  for(const m of rec) total+=m.text.length;
-  let cut=0;
-  while(cut<rec.length && (rec.length-cut>THREADS_KEEP || total>THREADS_KEEP_CHARS)){
-    total-=rec[cut].text.length; cut++;
-  }
-  if(cut) st.msgs=rec.slice(cut);
+  const merged=MuxThreads.mergeHistory(st.msgs, live, { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) });
+  if(merged && Array.isArray(merged.msgs)) st.msgs=merged.msgs;
   if(!st.msgs.length) return live;
-  // Transient spinner ticks are the SAME activity with a different glyph. Left in, every tick is a new
-  // message by key, so a long run appended a stack of dead "working…" bubbles and the list grew by one
-  // per repaint. Collapse them before they are recorded, not after they are drawn.
+  // The list is bounded by mergeHistory; collapse/group remain render-only labels over the clean record.
   const collapsed=(window.MuxThreads && MuxThreads.collapseTransient) ? MuxThreads.collapseTransient(st.msgs) : st.msgs;
-  // The labels are recomputed over the WHOLE record, so a run that began before the screen scrolled still
-  // labels once and a continuation still reads as a continuation.
   const out=(window.MuxThreads && MuxThreads.grouped) ? MuxThreads.grouped(collapsed) : collapsed;
-  // grouped() builds fresh objects; carry the id across so the renderer can key by it.
   for(let i=0;i<out.length;i++) if(collapsed[i]) out[i].id=collapsed[i].id;
   return out;
 }
@@ -1585,27 +1698,101 @@ function accumulateThreads(live, accKey){
 // in FRONT of whatever this page already recorded: the alignment merge below then folds the two instead of
 // drawing a turn twice. The relay is read-only here - it can only return text this session actually showed.
 const threadHydrated={};
+const threadBucketEpoch={};
+const threadHydrationRetry={};
+const threadOrphanOpen={};
+const threadOrphanSig={};
+function renderHydrationOrphans(host, st, accKey){
+  if(!host) return;
+  const or=st && st.hydrationOrphans;
+  if(!or || !or.length){
+    host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
+    delete threadOrphanSig[accKey];
+    return;
+  }
+  const sig=or.length+'|'+or.map(m=>String(m.id||'')+':'+String(m.text||'').length).join(',');
+  if(host.querySelector('.th-orphans') && threadOrphanSig[accKey]===sig) return;
+  threadOrphanSig[accKey]=sig;
+  host.querySelectorAll('.th-orphans').forEach(n=>n.remove());
+  const det=document.createElement('details'); det.className='th-orphans';
+  if(threadOrphanOpen[accKey]) det.open=true;
+  det.addEventListener('toggle',()=>{ threadOrphanOpen[accKey]=det.open; });
+  const sum=document.createElement('summary');
+  sum.textContent='Earlier local history not in server record ('+or.length+' messages; kept in this page only — reload discards unmatched local turns)';
+  det.appendChild(sum);
+  const body=document.createElement('div'); body.className='th-orphans-body';
+  body.style.maxHeight='260px'; body.style.overflow='auto';
+  for(const m of or){
+    const p=document.createElement('div'); p.className='th-orphan-msg'; p.textContent=String(m.text||'');
+    body.appendChild(p);
+  }
+  det.appendChild(body);
+  host.insertBefore(det, host.firstChild);
+}
 function hydrateThreadHistory(accKey, leafKey){
-  if(!current || threadHydrated[accKey]) return;
-  threadHydrated[accKey]='pending';
-  fetch(base+'/api/threads/'+encodeURIComponent(current)).then(r=>r.ok?r.json():null).then(d=>{
-    threadHydrated[accKey]='done';
-    if(!d || !Array.isArray(d.leaves) || !d.leaves.length) return;
-    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || d.leaves.find(l=>l.key==='') || null;
+  if(!current) return;
+  const bucketEpoch=threadBucketEpoch[accKey]||0;
+  const prev=threadHydrated[accKey];
+  if(prev && prev.epoch===bucketEpoch && (prev.state==='pending' || prev.state==='done')) return;
+  const rsNow=threadHydrationRetry[accKey];
+  if(rsNow && rsNow.epoch===bucketEpoch){
+    if(rsNow.nextRetryAt && Date.now()<rsNow.nextRetryAt) return;
+    if(rsNow.timer){ clearTimeout(rsNow.timer); rsNow.timer=null; }
+  }
+  threadHydrated[accKey]={ state:'pending', epoch:bucketEpoch };
+  const sessionName=current;
+  function retryHydrationSoon(){
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch) return;   // stale-epoch failure: never touch the new state
+    if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+    const rs=threadHydrationRetry[accKey];
+    const attempt=(rs && rs.epoch===bucketEpoch) ? rs.attempt : 0;
+    if(rs && rs.epoch===bucketEpoch && rs.timer) clearTimeout(rs.timer);
+    const delay=Math.min(30000, 400*Math.pow(2, Math.min(attempt, 10)));
+    const nextRetryAt=Date.now()+delay;
+    const timer=setTimeout(()=>{
+      const cur=threadHydrationRetry[accKey];
+      if(cur && cur.epoch===bucketEpoch){ cur.timer=null; cur.nextRetryAt=0; }
+      try{ if(current===sessionName && chatSurfaceActive()) scheduleThreadsRender(); }catch(e){}
+    }, delay);
+    threadHydrationRetry[accKey]={ epoch:bucketEpoch, attempt:attempt+1, nextRetryAt, timer };
+  }
+  fetch(base+'/api/threads/'+encodeURIComponent(sessionName)).then(r=>{
+    if(!r.ok) throw new Error('threads hydration HTTP '+r.status);
+    return r.json();
+  }).then(d=>{
+    if((threadBucketEpoch[accKey]||0)!==bucketEpoch){
+      if(threadHydrated[accKey] && threadHydrated[accKey].epoch===bucketEpoch) delete threadHydrated[accKey];
+      return;   // stale bucket incarnation: never mark the new incarnation done
+    }
+    if(!d || !Array.isArray(d.leaves) || !(Number(d.schemaVersion)>=2)){
+      // Temporary server loadError/legacyError or old schema: do not mark done; retry after repair.
+      retryHydrationSoon();
+      return;
+    }
+    const rsDone=threadHydrationRetry[accKey];
+    if(rsDone && rsDone.epoch===bucketEpoch && rsDone.timer) clearTimeout(rsDone.timer);
+    delete threadHydrationRetry[accKey];
+    threadHydrated[accKey]={ state:'done', epoch:bucketEpoch };
+    if(!d.leaves.length) return;
+    // Never import an unknown-leaf bucket into a named leaf: match the exact leaf key only.
+    const leaf=d.leaves.find(l=>l.key===(leafKey||'')) || null;
     if(!leaf || !Array.isArray(leaf.messages) || !leaf.messages.length) return;
     const st=threadAccum[accKey] || (threadAccum[accKey]={msgs:[]});
-    const incoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
-    const rec=st.msgs||[];
-    // Longest run at the END of the stored history that is also the START of what this page recorded.
-    let overlap=0;
-    for(let k=Math.min(incoming.length, rec.length); k>0; k--){
-      let ok=true;
-      for(let i=0;i<k;i++){ if(threadsKey(incoming[incoming.length-k+i])!==threadsKey(rec[i])){ ok=false; break; } }
-      if(ok){ overlap=k; break; }
+    const cleanIncoming=leaf.messages.map(m=>({id:'s'+(m.id|0), role:m.role, lead:m.lead||'', text:String(m.text||''), kind:m.kind||'text'}));
+    if(!(window.MuxThreads && MuxThreads.reconcileHistory)){
+      console.error('threads: MuxThreads.reconcileHistory missing (segmenter build mismatch); refusing to hydrate');
+      return;
     }
-    st.msgs=incoming.concat(rec.slice(overlap));
-    renderThreads(true);
-  }).catch(()=>{ threadHydrated[accKey]='done'; });
+    // Server history is authoritative, but the page may have observed older or newer turns independently.
+    // Reconcile with a proven overlap in either direction instead of blindly prepending both lists.
+    const rec=MuxThreads.reconcileHistory(cleanIncoming, st.msgs||[], { nextId:()=> (st.nextId = (st.nextId|0)+1) });
+    let reconciled=rec.msgs||st.msgs||[];
+    if(MuxThreads.mergeHistory) reconciled=MuxThreads.mergeHistory(reconciled, [], { keep:THREADS_KEEP, keepChars:THREADS_KEEP_CHARS, nextId:()=> (st.nextId = (st.nextId|0)+1) }).msgs||reconciled;
+    st.msgs=reconciled;
+    if(rec.orphans && rec.orphans.length) st.hydrationOrphans=rec.orphans;
+    // A response that landed after a session/leaf switch must update its own bucket only, not the visible DOM.
+    if(threadsRenderedFor===accKey && current===sessionName) renderThreads(true);
+  }).catch(()=>{ retryHydrationSoon(); });
 }
 
 // ---- the conversation surface's own controls -------------------------------------------------------
@@ -1683,12 +1870,20 @@ function currentLeafBar(){
     return (s && s.chrome && s.chrome.leafBar) || null;
   }catch(e){ return null; }
 }
-function tapThreadLeaf(leaf, idx){
+function tapThreadLeaf(leaf, idx, leaves){
   if(!leaf) return;
   const bar=currentLeafBar();
   const now=(bar && bar.leaves) || [];
+  // A label can repeat in the carousel. Keep the tapped item's ordinal occurrence among same-label items
+  // in the bar that was drawn, instead of always clicking the first match.
+  const drawn=Array.isArray(leaves)?leaves:[];
+  const occurrence=drawn.slice(0, idx).filter(l=>l.label===leaf.label).length;
   const same=now.filter(l=>l.label===leaf.label);
-  const lf=same.length>1 ? (now[idx] && now[idx].label===leaf.label ? now[idx] : same[0]) : same[0];
+  if(drawn.filter(l=>l.label===leaf.label).length>1 || same.length>1){
+    flash('That leaf label is ambiguous on the live screen — open the terminal to pick it'); return;
+  }
+  if(occurrence>=same.length){ flash('That leaf is no longer on the live screen'); return; }
+  const lf=same[0] || null;
   if(!lf){ flash('That leaf is no longer on the live screen'); return; }
   if(lf.active) return;
   clickPtyCell(lf.row, lf.col, lf.label, true);
@@ -1700,26 +1895,353 @@ function tapThreadArrow(which){
   clickPtyCell(cell.row, cell.col, '', true);
 }
 
+// ---- Transcript streaming mode (HAR-56) ----------------------------------------------------------
+// A different data plane from Live mode: instead of the live terminal screen / element map, this reads the
+// full archived chat that the PC bridge parks on the relay through the existing transcriptfetch path
+// (MuxReader: principal grant -> app-command -> /api/transcripts/:sessionId pages). Nothing here touches
+// the xterm buffer or its element map. Pages arrive newest-first and older pages are prepended as they come
+// in (streaming), keyed by the tab's linked chat id, and are never mixed across fetch generations.
+const transcriptState = {};            // sessionId -> { status, pages, view, error, detail, fetchId, truncated, totalMessages, liveSeq, autoTried, seq, updatedAt }
+const transcriptInFlight = new Map();  // sessionId -> Promise (single-flight per chat)
+let transcriptRenderSig = '';
+let transcriptRenderTimer = 0;
+let transcriptNodesKey = '';
+
+function transcriptSessionIdFor(name){
+  const s=findSession(name);
+  if(!s) return '';
+  return String(s.sessionId || s.authoritativeSessionId || '');
+}
+function transcriptSessionLabel(name){
+  const s=findSession(name);
+  if(!s) return '';
+  return String(s.chatTitle || s.title || s.name || '');
+}
+function transcriptEntry(sessionId){
+  if(!sessionId) return null;
+  return transcriptState[sessionId] || (transcriptState[sessionId]={ status:'idle', pages:[], view:[], error:'', detail:'', fetchId:'', prefixFingerprint:'', truncated:false, incomplete:false, olderBefore:0, olderLoading:false, olderError:'', totalMessages:0, liveSeq:0, autoTried:false, seq:0, updatedAt:0 });
+}
+function sessionOutputCount(name){
+  return Number(sessionOutputSeq[String(name||current||'')]||0);
+}
+function transcriptMessagesFor(st){
+  if(!st || !Array.isArray(st.pages) || !st.pages.length) return [];
+  if(window.MuxThreads && typeof MuxThreads.transcriptMessages==='function') return MuxThreads.transcriptMessages(st.pages);
+  return [];
+}
+function setTranscriptPages(st, pages, meta){
+  st.pages=Array.isArray(pages)?pages.slice():[];
+  const head=st.pages.find(p=>p && p.fetchId && p.page===1) || st.pages[0] || {};
+  st.fetchId=String((head && head.fetchId) || (meta && meta.fetchId) || '');
+  st.truncated=!!(meta && meta.truncated) || !!head.truncated;
+  st.incomplete=!!(meta && meta.incomplete)
+    || (Number((meta && meta.totalPages) || (head && head.pages) || 0) > st.pages.length);
+  st.olderBefore=Number((meta && meta.before) || (head && head.before) || 0) || 0;
+  st.prefixFingerprint=String((meta && meta.prefixFingerprint) || (head && head.prefixFingerprint) || '');
+  st.olderLoading=false; st.olderError='';
+  st.totalMessages=Number((meta && meta.totalMessages) || head.totalMessages || 0) || 0;
+  st.view=transcriptMessagesFor(st);
+}
+function transcriptStatusText(name){
+  const sid=transcriptSessionIdFor(name);
+  const label=transcriptSessionLabel(name);
+  if(!sid) return 'No linked chat';
+  const st=transcriptState[sid];
+  const base='Transcript · '+(label||sid);
+  if(!st) return base;
+  if(st.status==='loading') return 'Loading transcript…';
+  if(st.status==='refreshing') return 'Asking your PC for the transcript…';
+  if(st.status==='pending') return 'Requested — waiting for your PC';
+  if(st.status==='offline') return 'PC bridge offline';
+  if(st.status==='error') return st.error || 'Transcript unavailable';
+  if(st.status==='ready'){ const n=st.view?st.view.length:0; return base+' · '+n+' message'+(n===1?'':'s')+(st.incomplete?' · incomplete':''); }
+  return base;
+}
+function scheduleTranscriptRender(){
+  if(chatMode!=='transcript') return;
+  if(transcriptRenderTimer) return;
+  transcriptRenderTimer=setTimeout(()=>{ transcriptRenderTimer=0; if(chatMode==='transcript'){ renderThreadNav(current, null); renderTranscriptThreads(true); } }, 120);
+}
+function transcriptLoadErrorText(result){
+  if(!result) return 'Could not request the transcript.';
+  if(result.offline) return 'Your PC is not reachable right now, so a fresh transcript cannot be fetched. Wake the PC / start MuxdSessionHost, then press Refresh.';
+  if(result.pending) return 'Requested — your PC has not answered yet. Try Refresh in a moment.';
+  if(result.failed) return 'Your PC could not fetch it'+(result.detail?': '+result.detail:'.');
+  if(result.error) return 'Could not request the transcript: '+result.error;
+  return '';
+}
+async function loadTranscript(sessionId, opts){
+  const st=transcriptEntry(sessionId);
+  if(!st || !sessionId) return null;
+  const force=!!(opts && opts.force);
+  const existing=transcriptInFlight.get(sessionId);
+  if(existing && (!force || existing.force)) return existing;
+  // A forced Refresh supersedes a passive/older load in flight; bumping seq invalidates its late
+  // callbacks so the stale load can never overwrite the refreshed capture, and releases olderLoading.
+  st.olderLoading=false;
+  const seq=++st.seq;
+  const still=()=> st.seq===seq;
+  if(!window.MuxReader || typeof MuxReader.loadPages!=='function' || typeof MuxReader.refresh!=='function'){
+    st.status='error'; st.error='Transcript reader is unavailable in this page build.'; return null;
+  }
+  // Pin to the tab this load was requested from and snapshot its output clock at request time: a load
+  // that finishes after the reader switched tabs/advanced must not consume the other tab's sequence.
+  const originName=current;
+  const originSeq=sessionOutputCount(originName);
+  let job=null;
+  job=(async()=>{
+    st.error=''; st.detail='';
+    try{
+      if(!force){
+        st.status='loading'; scheduleTranscriptRender();
+        const partial=[];
+        const view=await MuxReader.loadPages(sessionId, (pg)=>{
+          if(!still()) return;
+          if(partial.length===0){ st.fetchId=''; st.truncated=false; st.incomplete=false; st.totalMessages=0; }
+          partial.push(pg);
+          if(pg && pg.fetchId) st.fetchId=String(pg.fetchId);
+          if(pg && pg.truncated) st.truncated=true;
+          if(pg && Number(pg.totalMessages)>0) st.totalMessages=Number(pg.totalMessages);
+          st.pages=partial.slice(); st.view=transcriptMessagesFor(st); scheduleTranscriptRender();
+        });
+        if(!still()) return null;
+        if(view && Array.isArray(view.pages) && view.pages.length){
+          if(Number(view.requestedBefore||0)===0 && !(Number(view.totalPages||0) > view.pages.length)){
+            setTranscriptPages(st, view.pages, view);
+            st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
+            return {ok:true};
+          }
+          // Keep the partial slice flagged while the PC refresh fallback runs; if that fails/offline the
+          // reader still shows an explicit incomplete-capture banner instead of presenting it as complete.
+          setTranscriptPages(st, view.pages, view);
+          st.incomplete=true;
+        }
+      }
+      st.status='refreshing'; scheduleTranscriptRender();
+      const result=await MuxReader.refresh(sessionId, {timeoutMs:60000, intervalMs:1200});
+      if(!still()) return null;
+      if(result && result.ok){
+        setTranscriptPages(st, result.pages, result);
+        st.status='ready'; st.updatedAt=Date.now(); st.liveSeq=originSeq;
+        return {ok:true};
+      }
+      if(result && result.offline){ st.status='offline'; st.detail=transcriptLoadErrorText(result); }
+      else if(result && result.pending){ st.status='pending'; st.detail=transcriptLoadErrorText(result); }
+      else if(result && result.failed){ st.status='error'; st.error=transcriptLoadErrorText(result); }
+      else { st.status='error'; st.error=transcriptLoadErrorText(result) || 'Could not request the transcript.'; }
+      return {ok:false};
+    }catch(e){
+      if(still()){ st.status='error'; st.error='Could not load transcript: '+((e && e.message) || e); }
+      return {ok:false};
+    }finally{
+      if(transcriptInFlight.get(sessionId)===job) transcriptInFlight.delete(sessionId);
+      if(still() && transcriptSessionIdFor(current)===sessionId){
+        threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender();
+      }
+    }
+  })();
+  job.force=force;
+  transcriptInFlight.set(sessionId, job);
+  return job;
+}
+function ensureTranscriptLoaded(){
+  if(chatMode!=='transcript') return;
+  const sessionId=transcriptSessionIdFor(current);
+  if(!sessionId) return;
+  if(!window.MuxReader || typeof MuxReader.loadPages!=='function') return;
+  const st=transcriptEntry(sessionId);
+  if(!st || transcriptInFlight.has(sessionId)) return;
+  if(st.status==='ready' && st.view && st.view.length) return;
+  if(st.autoTried) return;
+  st.autoTried=true;
+  loadTranscript(sessionId, {force:false});
+}
+function refreshTranscript(){
+  const sessionId=transcriptSessionIdFor(current);
+  if(!sessionId){ flash('This tab is not linked to a chat yet'); return; }
+  const st=transcriptEntry(sessionId);
+  if(st) st.autoTried=true;
+  loadTranscript(sessionId, {force:true});
+}
+async function loadOlderTranscript(){
+  const sessionId=transcriptSessionIdFor(current);
+  if(!sessionId) return null;
+  const st=transcriptEntry(sessionId);
+  if(!st || st.olderLoading || !(st.olderBefore>0)) return null;
+  if(!window.MuxReader || typeof MuxReader.refresh!=='function'){
+    st.olderError='Transcript reader is unavailable in this page build.'; scheduleTranscriptRender(); return null;
+  }
+  const existing=transcriptInFlight.get(sessionId);
+  if(existing) return existing;
+  const cursor=Number(st.olderBefore)||0;
+  let job=null;
+  job=(async()=>{
+    st.olderLoading=true; st.olderError=''; scheduleTranscriptRender();
+    const seq=++st.seq; const still=()=>st.seq===seq;
+    try{
+      const result=await Promise.resolve().then(()=>MuxReader.refresh(sessionId, {before:cursor, timeoutMs:60000, intervalMs:1200}));
+      if(!still()) return {ok:false};
+      if(result && result.ok && Array.isArray(result.pages) && result.pages.length){
+        const headPage=result.pages.find(p=>p && p.page===1) || result.pages[0] || {};
+        const nextBefore=Number(result.before || headPage.before || 0)||0;
+        const nextTruncated=!!(result.truncated || headPage.truncated || nextBefore>0);
+        const nextIncomplete=!!(result.incomplete
+          || (Number(result.totalPages || headPage.pages || 0) > result.pages.length));
+        const returnedFetch=String(result.fetchId || headPage.fetchId || '');
+        const returnedRequested=Number(result.requestedBefore !== undefined ? result.requestedBefore : headPage.requestedBefore) || 0;
+        const returnedSourceFingerprint=String(result.sourcePrefixFingerprint || headPage.sourcePrefixFingerprint || '');
+        const nextPrefixFingerprint=String(result.prefixFingerprint || headPage.prefixFingerprint || '');
+        // Identity + completeness fencing before touching existing pages/cursor: a response for another
+        // cursor/batch, a missing fetch identity, an incomplete batch, a shortened source prefix, or a
+        // cursor that does not move strictly older must be rejected without merging or normalizing IDs.
+        const returnedMsgs=[];
+        result.pages.forEach(p=>{ if(p && Array.isArray(p.messages)) p.messages.forEach(m=>returnedMsgs.push(m)); });
+        let curMin=Infinity, retMax=-Infinity, curOrdCount=0, retOrdCount=0;
+        for(const m of st.view){ if(m && Number.isFinite(m.ordinal)){ curOrdCount++; if(m.ordinal<curMin) curMin=m.ordinal; } }
+        for(const m of returnedMsgs){ if(m && Number.isFinite(m.ordinal)){ retOrdCount++; if(m.ordinal>retMax) retMax=m.ordinal; } }
+        let rejected='';
+        if(!returnedFetch) rejected='Older-history response has no fetch identity';
+        else if(returnedRequested!==cursor) rejected='Older-history response did not match the requested cursor';
+        else if(nextIncomplete) rejected='The older-history batch is incomplete — try Load older history again';
+        else if(!(nextBefore<cursor)) rejected='The older-history batch did not progress to an earlier cursor';
+        else if(returnedMsgs.length!==cursor-nextBefore)
+          rejected='The older-history batch did not cover the requested cursor range';
+        else if(!returnedSourceFingerprint || !st.prefixFingerprint || returnedSourceFingerprint!==st.prefixFingerprint)
+          rejected='The archived source prefix identity is missing or changed — press Refresh to fetch a fresh head transcript';
+        else if(nextBefore>0 && !nextPrefixFingerprint)
+          rejected='The older-history response is missing the continuing prefix identity';
+        else if(curOrdCount && retOrdCount && retMax>=curMin)
+          rejected='The older-history batch overlaps newer messages — refusing to merge';
+        if(rejected){
+          st.status='ready'; st.olderError=rejected;
+          return {ok:false};
+        }
+        const offset=st.pages.reduce((m,p)=>Math.max(m, Number(p && p.page)||1), 0);
+        const fetchId=st.fetchId || returnedFetch;
+        const older=result.pages.map(p=>Object.assign({}, p, {
+          page: offset + (Number(p && p.page)||1), pages: 0, fetchId: fetchId || returnedFetch,
+        }));
+        const oldWindowKey='tr#'+sessionId+'#'+(st.fetchId||'');
+        const oldViewLen=st.view.length;
+        const merged=st.pages.concat(older);
+        setTranscriptPages(st, merged, Object.assign({}, result, {
+          fetchId, totalPages:0, before:nextBefore, truncated:nextTruncated, incomplete:false,
+        }));
+        if(Object.prototype.hasOwnProperty.call(transcriptWindowStart,oldWindowKey)
+          && transcriptWindowStart[oldWindowKey]!=null && st.view.length>oldViewLen){
+          transcriptWindowStart[oldWindowKey]+=(st.view.length-oldViewLen);
+        }
+        st.olderBefore=nextBefore;
+        st.truncated=nextTruncated;
+        st.prefixFingerprint=nextPrefixFingerprint;
+        // Older-history fetches never change the live tail, so leave st.liveSeq untouched.
+        st.status='ready'; st.updatedAt=Date.now();
+        return {ok:true};
+      }
+      st.status='ready';
+      st.olderError=transcriptLoadErrorText(result) || ((result && result.error) || 'Could not fetch older history');
+      return {ok:false};
+    }catch(e){
+      if(still()){ st.status='ready'; st.olderError='Could not fetch older history: '+((e && e.message) || e); }
+      return {ok:false};
+    }finally{
+      if(still()){
+        st.olderLoading=false;
+        if(transcriptSessionIdFor(current)===sessionId){
+          threadNavSig=''; transcriptRenderSig=''; scheduleTranscriptRender();
+        }
+      }
+      if(job && transcriptInFlight.get(sessionId)===job) transcriptInFlight.delete(sessionId);
+    }
+  })();
+  job.force=false; job.older=true;
+  transcriptInFlight.set(sessionId, job);
+  return job;
+}
+function updateComposerForMode(){
+  const ta=$('#threadinput'); if(!ta) return;
+  const live=chatMode==='live';
+  ta.disabled=!live;
+  ta.placeholder = live ? 'Message this session…' : 'Switch to Live to send';
+  ta.setAttribute('aria-label', live ? 'Message this session' : 'Switch to Live to send');
+  const send=$('#sendthread'); if(send) send.disabled=!live;
+  const attach=$('#threadattach'); if(attach) attach.disabled=!live;
+  if(!live) hideSlashTray();
+}
+function setChatMode(mode){
+  const next=mode==='transcript'?'transcript':'live';
+  if(next===chatMode){ if(chatSurfaceActive()) renderThreads(true); return; }
+  chatMode=next; LS.set('mux_chat_mode', chatMode);
+  threadNavSig=''; threadsLastSig=''; transcriptRenderSig=''; transcriptNodesKey='';
+  const host=$('#threads'); if(host) host.innerHTML='';
+  threadNodes={};
+  updateComposerForMode();
+  if(chatMode==='transcript') ensureTranscriptLoaded();
+  if(chatSurfaceActive()) renderThreads(true);
+}
+function onChatSessionChange(prev, next){
+  if(prev===next) return;
+  for(const k in threadBucketEpoch) threadBucketEpoch[k]=(threadBucketEpoch[k]||0)+1;
+  threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
+  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig='';
+  if(!chatSurfaceActive()) return;
+  if(chatMode==='transcript'){
+    ensureTranscriptLoaded();
+    try{ renderThreads(true); }catch(e){}
+    return;
+  }
+  // Live mode must NOT read the xterm buffer synchronously here: connect() sets current before it has
+  // cleared/reset the terminal, so threadRowsFromBuffer() would still hold the previous session's screen
+  // and merge it into the new session's history. Gate Live renders behind the reset latch, clear the
+  // surface, and keep the Live | Transcript switch available while the new session connects/paints.
+  threadResetPending=true;
+  const host=$('#threads'); if(host) host.innerHTML='<div class="th-empty">Connecting…</div>';
+  renderThreadNav(next, null);
+  const tui=$('#tuiControls'); if(tui){ tui.innerHTML=''; tui.classList.remove('on'); tui.setAttribute('aria-hidden','true'); }
+  hideSlashTray();
+}
+
 let threadNavSig='';
-// TWO KINDS OF SWITCH, and they are not interchangeable:
-//   LEAVES are family MEMBERS of the session on screen (the gateway's own carousel: ‹ 22 name › All N).
-//   SESSIONS are the multiplex tabs, i.e. separate families.
-// Leaves come first, because that is the switch a reader makes most often, and a phone shows only the
-// first few chips - putting the tabs first is how "the leaf thing" looked like a tab switcher.
+let threadResetPending=false;
+// THE CHAT BAR. It carries the Live | Transcript mode switch, and in Live mode the session's LEAF chips
+// (family members of the session on screen, parsed from the gateway's own carousel). Tab switching is the
+// Tabs menu's job - the top tab strip on desktop, the Sessions view on a phone - and is deliberately NOT
+// duplicated here. Transcript mode hides leaf chips: transcript pages are the linked chat's archive, and a
+// leaf chip that mutates the hidden terminal while the transcript stays put would mislead.
 function renderThreadNav(name, chrome){
   const host=$('#threadnav'); if(!host) return;
-  const sessions=Array.isArray(window._sessions)?window._sessions:[];
-  // A segmenter that is not this page's build cannot be trusted to have found the leaves in the right
-  // cells, and a chip that names one leaf while tapping another is worse than no chip at all.
   const canLeaves=segmenterMatches();
-  const bar=canLeaves ? ((chrome && chrome.leafBar) || null) : null;
+  const bar=(chatMode==='live' && canLeaves) ? ((chrome && chrome.leafBar) || null) : null;
   const leaves=(bar && bar.leaves) || [];
-  const sig=name+'|'+sessions.map(s=>s.name+':'+(s.state||'')+':'+(s.unread?'u':'')+(s.name===current?'*':'')).join(',')+'|'
+  const tstat=chatMode==='transcript' ? transcriptStatusText(name) : '';
+  const sig=name+'|'+chatMode+'|'+tstat+'|'
     +leaves.map(l=>l.label+':'+(l.active?'*':'')+'@'+l.row+','+l.col).join(',')+'|'
     +(bar&&bar.arrows ? bar.arrows.prev.row+','+bar.arrows.prev.col+'>'+bar.arrows.next.col : '')+'|'+(canLeaves?'L':'x');
   if(sig===threadNavSig) return;
   threadNavSig=sig;
   host.innerHTML='';
+  const modeWrap=document.createElement('span');
+  modeWrap.className='tseg'; modeWrap.setAttribute('role','group'); modeWrap.setAttribute('aria-label','Chat mode');
+  [['live','Live'],['transcript','Transcript']].forEach(([mode,label])=>{
+    const b=document.createElement('button');
+    b.type='button'; b.className='tchip mode'; b.dataset.mode=mode; b.textContent=label;
+    b.setAttribute('aria-pressed', chatMode===mode?'true':'false');
+    b.title = mode==='live'
+      ? 'Live: mirror the current terminal screen as chat bubbles'
+      : 'Transcript: full archived session history, clean chat style';
+    b.onclick=()=>setChatMode(mode);
+    modeWrap.appendChild(b);
+  });
+  host.appendChild(modeWrap);
+  if(chatMode==='transcript'){
+    const st=document.createElement('span'); st.className='tstat'; st.textContent=tstat; host.appendChild(st);
+    const rb=document.createElement('button');
+    rb.type='button'; rb.className='tchip refresh'; rb.textContent='Refresh';
+    rb.title='Fetch the latest full transcript from your PC'; rb.setAttribute('aria-label','Refresh transcript');
+    rb.onclick=()=>refreshTranscript();
+    host.appendChild(rb);
+    return;
+  }
   const cap=(text)=>{ const s=document.createElement('span'); s.className='tcap'; s.textContent=text; host.appendChild(s); };
   if(leaves.length){
     cap('Leaves');
@@ -1740,8 +2262,8 @@ function renderThreadNav(name, chrome){
       b.title='Gateway leaf: '+lf.label+(lf.state?' ('+lf.state+')':'');
       const nm=document.createElement('span'); nm.className='nm'; nm.textContent=lf.label;
       b.appendChild(nm);
-      if(lf.state){ const st=document.createElement('span'); st.className='tstate'; st.textContent=lf.state; b.appendChild(st); }
-      b.onclick=()=>{ if(!lf.active) tapThreadLeaf(lf, li); };
+      if(lf.state){ const st2=document.createElement('span'); st2.className='tstate'; st2.textContent=lf.state; b.appendChild(st2); }
+      b.onclick=()=>{ if(!lf.active) tapThreadLeaf(lf, li, leaves); };
       host.appendChild(b);
     }
     if(bar && bar.arrows){
@@ -1751,19 +2273,6 @@ function renderThreadNav(name, chrome){
       next.onclick=()=>tapThreadArrow('next');
       host.appendChild(next);
     }
-    const sep=document.createElement('span'); sep.className='tsep'; host.appendChild(sep);
-  }
-  cap('Sessions');
-  for(const s of sessions){
-    const b=document.createElement('button');
-    b.type='button'; b.className='tchip'+(s.name===current?' active':'');
-    b.dataset.state=s.state||'white';
-    b.title='Session (family): '+s.name;
-    const dot=document.createElement('span'); dot.className='dot';
-    const nm=document.createElement('span'); nm.className='nm'; nm.textContent=tabLabel(s)+(s.unread?' ·':'');
-    b.appendChild(dot); b.appendChild(nm);
-    b.onclick=()=>{ if(s.name!==current) userConnect(s.name); };
-    host.appendChild(b);
   }
 }
 
@@ -1863,7 +2372,7 @@ function renderSlashTray(chrome){
 
 // NOTE: the assistant label is resolved at render time, not here - `current` is declared later in the
 // script, and reading it during initialisation threw a TDZ error that took the whole page down.
-const WHO={user:'You',status:'status',tool:'result',toolcall:'work',thought:'thinking',text:''};
+const WHO={user:'You',peer:'peer',status:'status',tool:'result',toolcall:'work',thought:'thinking',text:''};
 function threadNodeFor(m){
   const wrap=document.createElement('div');
   wrap.className='th-msg '+(m.role||'text');
@@ -1893,14 +2402,126 @@ function threadNodeFor(m){
   return wrap;
 }
 
-let threadNodes={};   // session -> array of rendered .th-msg nodes, aligned with the message ids
+let threadNodes={};   // accKey -> array of rendered .th-msg nodes (live), aligned with message ids
 let threadsRenderedFor='';
 let threadLeafKey='';
 let lastThreadChrome={};   // the chrome from the last screen parse, for the composer's slash tray
+
+function threadSigHash(s){
+  let h=2166136261>>>0;
+  for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619)>>>0; }
+  return h.toString(36);
+}
+function threadMsgSig(m){
+  const text=String(m.text||'');
+  return [m.id||'', m.role||'', m.kind||'', m.showWho===false?'c':'w', m.context?'x':''].join('|')+'|'+text.length+'|'+threadSigHash(text);
+}
+const THREAD_OVERLAP = 20;
+let forceBottomRender=false;
+let forwardPagingRender=false;
+function liveWindowList(msgs, accKey){
+  const len=msgs.length;
+  let start=0, end=len;
+  const first=threadWindowFirst[accKey];
+  if(len>THREAD_WINDOW || first){
+    if(first){
+      const i=msgs.findIndex(m=>String(m.id)===String(first));
+      start=i<0?Math.max(0,len-THREAD_WINDOW):i;
+    } else start=Math.max(0,len-THREAD_WINDOW);
+    end=Math.min(len,start+THREAD_WINDOW);
+  }
+  return { list:msgs.slice(start,end), start, end };
+}
+// Element-anchored scroll: keep the first visible message at the same viewport offset across a patch or a
+// prepend; never write scrollTop while the reader is parked at the bottom of an append-only update. When
+// the anchored node leaves the bounded window (retention trim or paging), use the nearest surviving node.
+function captureAnchor(host, keepIds, forward){
+  const box=host.getBoundingClientRect();
+  const top=box.top, bottom=box.bottom;
+  const stick=host.scrollHeight-host.scrollTop-host.clientHeight<80;
+  if(stick && !forward) return { stick:true };
+  const nodes=[...host.querySelectorAll('[data-id]')];
+  let chosen;
+  if(forward){
+    // Forward paging is clicked from the bottom of the window; anchor the last visible overlapping
+    // message so the reader sees the new tail below it instead of jumping to the bottom.
+    const visible=nodes.filter(n=>{ const r=n.getBoundingClientRect(); return r.bottom>top+1 && r.top<bottom-1; });
+    chosen=visible.length ? visible[visible.length-1] : nodes[nodes.length-1];
+    if(!chosen) return { stick:false, id:'', top:0 };
+    if(keepIds && !keepIds.has(String(chosen.dataset.id||''))){
+      const survivors=nodes.filter(n=>keepIds.has(String(n.dataset.id||'')));
+      chosen=survivors.length ? survivors[survivors.length-1] : null;
+    }
+  } else {
+    chosen=nodes.find(n=>n.getBoundingClientRect().bottom>top+1);
+    if(!chosen) return { stick:false, id:'', top:0 };
+    if(keepIds && !keepIds.has(String(chosen.dataset.id||''))){
+      let best=null, bestDist=Infinity;
+      for(const n of nodes){
+        if(!keepIds.has(String(n.dataset.id||''))) continue;
+        const dist=Math.abs(n.getBoundingClientRect().top-top);
+        if(dist<bestDist){ bestDist=dist; best=n; }
+      }
+      chosen=best;
+    }
+  }
+  if(!chosen) return { stick:false, id:'', top:0 };
+  return { stick:false, id:chosen.dataset.id||'', top:chosen.getBoundingClientRect().top-top };
+}
+function restoreAnchor(host, anchor){
+  if(!anchor) return;
+  if(anchor.stick || !anchor.id){ host.scrollTop=host.scrollHeight; return; }
+  const nodes=[...host.querySelectorAll('[data-id]')];
+  const node=nodes.find(n=>n.dataset.id===anchor.id);
+  if(!node){ host.scrollTop=host.scrollHeight; return; }
+  const delta=(node.getBoundingClientRect().top-host.getBoundingClientRect().top)-anchor.top;
+  if(Math.abs(delta)>1) host.scrollTop+=delta;
+}
+function insertEarlierButton(host, count, onLoad){
+  let btn=host.querySelector('.th-earlier');
+  if(count<=0){ if(btn) btn.remove(); return; }
+  if(!btn){ btn=document.createElement('button'); btn.type='button'; btn.className='th-earlier'; host.insertBefore(btn, host.firstChild); }
+  // Keep status/truncation banners above the Load-earlier control.
+  const notes=host.querySelectorAll('.th-statusnote, .th-alt');
+  if(notes.length){
+    const last=notes[notes.length-1];
+    if(btn.previousElementSibling!==last) host.insertBefore(btn, last.nextSibling);
+  } else if(host.firstElementChild!==btn){ host.insertBefore(btn, host.firstChild); }
+  btn.textContent='Load earlier ('+count+' more)';
+  btn.setAttribute('aria-label','Load '+count+' earlier messages');
+  btn.onclick=onLoad;
+}
+function clearBottomWindowButtons(host){
+  host.querySelectorAll('.th-later, .th-latest').forEach(b=>b.remove());
+}
+function addBottomWindowButton(host, cls, text, onClick){
+  const b=document.createElement('button'); b.type='button'; b.className=cls; b.textContent=text;
+  b.onclick=onClick; host.appendChild(b);
+}
 function renderThreads(force){
   const host=$('#threads'); if(!host) return;
-  if(!isMobile() || mobileView!=='threads') return;
-  if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; return; }
+  if(!chatSurfaceActive()) return;
+  if(!current){ host.innerHTML='<div class="th-empty">No session open.</div>'; threadsLastSig=''; transcriptRenderSig=''; return; }
+  if(chatMode==='live' && threadResetPending) return;
+  if(chatMode==='live' && !threadsTermIdle()){
+    if(force) threadsForcePending=true;
+    scheduleThreadsRender();
+    return;
+  }
+  // Never snapshot a burst mid-repaint, even on a forced view switch: wait for the debounce to settle.
+  if(chatMode==='live' && threadsLastSignalAt && Date.now()-threadsLastSignalAt < 150){
+    if(force) threadsForcePending=true;
+    scheduleThreadsRender();
+    return;
+  }
+  if(chatMode==='transcript'){
+    renderThreadNav(current, null);
+    renderTuiControls({});
+    renderSlashTray({});
+    ensureTranscriptLoaded();
+    renderTranscriptThreads(force);
+    return;
+  }
   const buf=threadRowsFromBuffer();
   const screen=(window.MuxThreads && MuxThreads.inspectScreen)
     ? MuxThreads.inspectScreen(buf.rows, buf.kind, term.cols)
@@ -1909,17 +2530,25 @@ function renderThreads(force){
   // WHICH LEAF IS THIS? A leaf switch inside one multiplex session is a different agent's conversation, so
   // the accumulation and the rendered list are keyed by session AND leaf. Without that, switching leaves
   // left the previous leaf's turns on screen and merged the two transcripts.
-  const activeLeaf=((screen.chrome&&screen.chrome.leafBar&&screen.chrome.leafBar.leaves)||[]).find(l=>l.active);
+  const leafList=(screen.chrome&&screen.chrome.leafBar&&screen.chrome.leafBar.leaves)||[];
+  const activeIdx=leafList.findIndex(l=>l.active);
+  const activeLeaf=activeIdx>=0?leafList[activeIdx]:null;
+  const activeBase=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : '';
+  const activeDups=activeLeaf ? leafList.filter(l=>l.label===activeLeaf.label) : [];
+  const activeOrd=activeLeaf ? leafList.slice(0,activeIdx).filter(l=>l.label===activeLeaf.label).length : 0;
   // A leaf change is real only when the active leaf is POSITIVELY identified (its box drawn inverse). A
   // frame with no inverse - the bar mid-repaint, or hidden under a picker - says nothing about which leaf
   // this is, so the current key stands. Keying such a frame '' wiped the list, jumped a scrolled reader to
   // the bottom, and pooled every unidentified frame into one transcript. The kept key is only ever this
   // session's own: a session switch starts again from ''.
   const sameSession=threadsRenderedFor===current+'#'+threadLeafKey;
-  const leafKey=activeLeaf ? (activeLeaf.name||activeLeaf.label||'') : (sameSession ? threadLeafKey : '');
+  const leafKey=activeLeaf
+    ? (activeDups.length>1 ? activeBase+'~'+activeDups.length+':'+activeOrd : activeBase)
+    : (sameSession ? threadLeafKey : '');
   const accKey=current+'#'+leafKey;
   if(threadLeafKey!==leafKey || threadsRenderedFor!==accKey){
     threadLeafKey=leafKey; threadsRenderedFor=accKey;
+    threadBucketEpoch[accKey]=(threadBucketEpoch[accKey]||0)+1;
     host.innerHTML='';
     threadNodes[accKey]=[];
     threadsLastSig='';
@@ -1955,55 +2584,286 @@ function renderThreads(force){
   // and render the accumulation. Nothing leaves the page; this is a render of what the session showed.
   const live=screen.messages||[];
   const msgs=accumulateThreads(live, accKey);
-  const sig=accKey+'|'+msgs.map(m=>(m.id||'')+':'+m.role+':'+m.text.length+':'+m.text.slice(-24)).join('\u0001');
-  if(!force && sig===threadsLastSig) return;      // nothing changed: do not rebuild the list under a finger
-  threadsLastSig=sig;
-  // WHERE THE READER WAS. Restoring raw scrollTop is wrong because a rebuild can change the height ABOVE
-  // the reader. Keep the first visible message and its bottom offset instead.
-  const stick = host.scrollHeight - host.scrollTop - host.clientHeight < 80;
-  const nodesBeat = [...host.querySelectorAll('.th-msg')];
-  let anchor=-1, anchorOffset=0;
-  if(!stick){
-    const top=host.getBoundingClientRect().top;
-    for(let i=0;i<nodesBeat.length;i++){
-      const r=nodesBeat[i].getBoundingClientRect();
-      if(r.bottom > top+1){ anchor=i; anchorOffset=r.bottom-top; break; }
-    }
-  }
   if(!msgs.length){
-    host.innerHTML='<div class="th-empty">Nothing on this screen yet.</div>';
-    threadNodes[accKey]=[];
+    const sig='empty|'+accKey;
+    if(force || sig!==threadsLastSig){
+      threadsLastSig=sig;
+      host.innerHTML='<div class="th-empty">Nothing on this screen yet.</div>';
+      threadNodes[accKey]=[];
+    }
     return;
   }
-  // THE LIST IS PATCHED, NOT REBUILT. A full innerHTML='' on every token destroyed <details> open state,
-  // dropped the reader's place, and re-laid out up to 400 bubbles for a one-line change. A message's id is
-  // stable, so an unchanged prefix is left alone and only the changed tail is replaced.
+  // When the bounded window's pinned head was trimmed by retention, re-pin to the nearest surviving old
+  // node instead of jumping to the latest window.
+  if(threadWindowFirst[accKey] && !msgs.some(m=>String(m.id)===String(threadWindowFirst[accKey]))){
+    const priorIds=(threadNodes[accKey]||[]).map(n=>n.dataset.id);
+    const survivor=priorIds.find(id=>msgs.some(m=>String(m.id)===String(id)));
+    if(survivor) threadWindowFirst[accKey]=survivor; else delete threadWindowFirst[accKey];
+  }
+  const liveAtBottom=forceBottomRender || host.scrollHeight-host.scrollTop-host.clientHeight<80;
+  // Returning to the tail while the window already reaches the tail re-engages the unpinned live window.
+  if(liveAtBottom && threadWindowFirst[accKey]){
+    const pi=msgs.findIndex(m=>String(m.id)===String(threadWindowFirst[accKey]));
+    if(pi<0 || Math.min(msgs.length,pi+THREAD_WINDOW)>=msgs.length) delete threadWindowFirst[accKey];
+  }
+  if(msgs.length>THREAD_WINDOW && !threadWindowFirst[accKey] && !liveAtBottom && !forwardPagingRender){
+    const prior=threadNodes[accKey]||[];
+    const firstId=prior.length && prior[0] && prior[0].dataset ? prior[0].dataset.id : '';
+    if(firstId && msgs.some(m=>String(m.id)===firstId)) threadWindowFirst[accKey]=firstId;
+  }
+  const win=liveWindowList(msgs, accKey);
+  const list=win.list;
+  const sig=accKey+'|'+win.start+'-'+win.end+'|'+msgs.length+'|'+(threadWindowFirst[accKey]?'p':'')+'|'+list.map(m=>threadMsgSig(m)).join('\u0001');
+  if(!force && sig===threadsLastSig) return;      // nothing changed: do not rebuild the list under a finger
+  threadsLastSig=sig;
+  const keepIds=new Set(list.map(m=>String(m.id||'')));
+  const anchor=captureAnchor(host, keepIds, forwardPagingRender);
+  // THE LIST IS PATCHED, NOT REBUILT. The keep-prefix compares the message signature too, so a reply whose
+  // text grew in place (same id) IS redrawn; and an open thought block keeps its open state across the
+  // replacement. Only the changed tail is rebuilt.
   const cached=threadNodes[accKey]||[];
+  // A bottom-anchored window that slides forward drops only its evicted head nodes; the surviving suffix
+  // is still the same DOM so the patch stays incremental.
+  if(list.length && cached.length){
+    const listIds=keepIds;
+    while(cached.length && !listIds.has(cached[0].dataset.id)){
+      const gone=cached.shift(); try{ gone.remove(); }catch(e){}
+    }
+  }
   let keep=0;
-  while(keep<msgs.length && keep<cached.length && cached[keep].dataset.id===String(msgs[keep].id)) keep++;
-  for(let i=keep;i<cached.length;i++){ try{ cached[i].remove(); }catch(e){} }
+  while(keep<list.length && keep<cached.length
+        && cached[keep].dataset.id===String(list[keep].id||'')
+        && cached[keep].dataset.sig===threadMsgSig(list[keep])) keep++;
+  const oldOpen={};
+  for(let i=keep;i<cached.length;i++){
+    const n=cached[i]; if(!n) continue;
+    const ds=[...n.querySelectorAll('details')];
+    if(ds.length) oldOpen[String(n.dataset.id||'')]=ds.map(d=>d.open);
+    try{ n.remove(); }catch(e){}
+  }
   cached.length=keep;
   // The empty-state node, if one is on screen, is not a .th-msg.
   const emptyEl=host.querySelector('.th-empty'); if(emptyEl) emptyEl.remove();
-  for(let i=keep;i<msgs.length;i++){
-    const node=threadNodeFor(msgs[i]);
+  clearBottomWindowButtons(host);
+  insertEarlierButton(host, win.start, ()=>{
+    const newStart=Math.max(0,win.start-(THREAD_WINDOW-THREAD_OVERLAP));
+    const target=msgs[Math.min(newStart, msgs.length-1)];
+    if(target){ threadWindowFirst[accKey]=String(target.id); renderThreads(true); }
+  });
+  for(let i=keep;i<list.length;i++){
+    const m=list[i];
+    const node=threadNodeFor(m);
     if(!node) continue;
-    node.dataset.id=String(msgs[i].id||'');
+    node.dataset.id=String(m.id||'');
+    node.dataset.sig=threadMsgSig(m);
+    const flags=oldOpen[String(m.id||'')];
+    if(flags){ const ds=[...node.querySelectorAll('details')]; ds.forEach((d,j)=>{ if(flags[j]) d.open=true; }); }
     host.appendChild(node);
     cached.push(node);
   }
   threadNodes[accKey]=cached;
-  if(stick || anchor < 0){ host.scrollTop=host.scrollHeight; return; }
-  // Put the reader back on the message they were reading. If it no longer exists (the buffer was trimmed),
-  // fall back to the bottom rather than to an arbitrary offset.
-  const after=[...host.querySelectorAll('.th-msg')];
-  const node=after[anchor];
-  if(!node){ host.scrollTop=host.scrollHeight; return; }
-  const delta=node.getBoundingClientRect().bottom - host.getBoundingClientRect().top - anchorOffset;
-  host.scrollTop += delta;
+  renderHydrationOrphans(host, threadAccum[accKey], accKey);
+  if(win.end<msgs.length){
+    const more=msgs.length-win.end;
+    const maxStart=Math.max(0,msgs.length-THREAD_WINDOW);
+    const nextStart=Math.min(win.start+(THREAD_WINDOW-THREAD_OVERLAP),maxStart);
+    addBottomWindowButton(host,'th-later','Load newer ('+more+' more)',()=>{
+      if(nextStart>=maxStart) delete threadWindowFirst[accKey];
+      else threadWindowFirst[accKey]=String(msgs[nextStart].id);
+      forwardPagingRender=true;
+      renderThreads(true);
+    });
+    addBottomWindowButton(host,'th-latest','Jump to latest ('+more+' newer)',()=>{
+      delete threadWindowFirst[accKey]; forceBottomRender=true;
+      renderThreads(true);
+    });
+  }
+  restoreAnchor(host, anchor);
+  if(forceBottomRender){ host.scrollTop=host.scrollHeight; forceBottomRender=false; }
+  forwardPagingRender=false;
+}
+
+// ---- Transcript mode render (HAR-56) -------------------------------------------------------------
+function transcriptKindClass(kind){
+  if(kind==='user') return 'user';
+  if(kind==='assistant') return 'assistant';
+  if(kind==='tool') return 'tool';
+  if(kind==='system' || kind==='other') return 'status';
+  return 'text';
+}
+function transcriptNodeFor(m){
+  if(m.kind==='compaction_boundary'){
+    const d=document.createElement('div'); d.className='th-compaction'; d.setAttribute('role','separator');
+    const s=document.createElement('span'); s.textContent=m.text||'Conversation compacted';
+    d.appendChild(s); return d;
+  }
+  if(m.kind==='compaction_summary'){
+    const det=document.createElement('details'); det.className='th-compaction-summary';
+    const sum=document.createElement('summary'); sum.textContent='Compaction summary — earlier conversation';
+    const body=document.createElement('div'); body.className='th-body'; body.textContent=String(m.text||'');
+    det.appendChild(sum); det.appendChild(body); return det;
+  }
+  const wrap=document.createElement('div');
+  const role=transcriptKindClass(m.kind||m.role);
+  wrap.className='th-msg '+role;
+  if(m.showWho===false) wrap.classList.add('th-cont');
+  const text=String(m.text||'');
+  if(role==='status'){
+    const body=document.createElement('div'); body.className='th-body'; body.textContent=text;
+    wrap.appendChild(body); return wrap;
+  }
+  if(m.showWho!==false){
+    const who=document.createElement('div'); who.className='th-who';
+    who.textContent = role==='user' ? 'You' : (role==='tool' ? 'result' : (transcriptSessionLabel(current)||'Agent'));
+    wrap.appendChild(who);
+  }
+  const body=document.createElement('div'); body.className='th-body'; body.textContent=text;
+  wrap.appendChild(body);
+  return wrap;
+}
+function nodeDetails(n){
+  const ds=[];
+  if(n.matches && n.matches('details')) ds.push(n);
+  if(n.querySelectorAll) n.querySelectorAll('details').forEach(d=>ds.push(d));
+  return ds;
+}
+function renderTranscriptThreads(force){
+  const host=$('#threads'); if(!host) return;
+  if(!chatSurfaceActive() || chatMode!=='transcript') return;
+  const sessionId=transcriptSessionIdFor(current);
+  if(!sessionId){
+    const sig='nochat|'+current;
+    if(force || sig!==transcriptRenderSig){
+      transcriptRenderSig=sig; host.innerHTML=''; transcriptNodesKey='';
+      const d=document.createElement('div'); d.className='th-empty';
+      d.textContent='This tab is not linked to a chat yet, so there is no archived transcript to read. Open Claude or Codex in it first.';
+      host.appendChild(d);
+    }
+    return;
+  }
+  const st=transcriptState[sessionId] || null;
+  const status=st?st.status:'idle';
+  const view=st && Array.isArray(st.view) ? st.view : [];
+  const windowKey='tr#'+sessionId+'#'+((st&&st.fetchId)||'');
+  const maxStart=Math.max(0,view.length-THREAD_WINDOW);
+  let start=0, end=view.length;
+  if(view.length>THREAD_WINDOW || Object.prototype.hasOwnProperty.call(transcriptWindowStart,windowKey)){
+    if(Object.prototype.hasOwnProperty.call(transcriptWindowStart,windowKey)){
+      start=Math.max(0,Math.min(transcriptWindowStart[windowKey],maxStart));
+      end=Math.min(view.length,start+THREAD_WINDOW);
+    } else { start=maxStart; end=view.length; }
+  }
+  const list=view.slice(start,end);
+  const updated=status==='ready' && !!st && sessionOutputCount()>(st.liveSeq||0);
+  const sig='tr|'+sessionId+'|'+((st&&st.fetchId)||'')+'|'+start+'-'+end+'|'+view.length+'|'+(Object.prototype.hasOwnProperty.call(transcriptWindowStart,windowKey)?'p':'')+'|'+status+'|'+(updated?'u':'')+'|'+(st&&st.truncated?'t':'')+'|'+(st&&st.incomplete?'i':'')+'|'+((st&&st.olderBefore)||0)+'|'+((st&&st.olderLoading)?'l':'')+'|'
+    +list.map(m=>String(m.id||'')+':'+String(m.kind||'')+':'+String(m.text||'').length+':'+threadSigHash(String(m.text||''))).join('\u0001');
+  if(!force && sig===transcriptRenderSig) return;
+  transcriptRenderSig=sig;
+  // Only reuse open/anchor state from this exact transcript window; switching sessions replaces the DOM.
+  const sameView=transcriptNodesKey===windowKey;
+  const oldOpen={};
+  if(sameView) host.querySelectorAll('[data-id]').forEach(n=>{
+    const ds=nodeDetails(n);
+    if(ds.length) oldOpen[String(n.dataset.id||'')]=ds.map(d=>d.open);
+  });
+  const keepIds=new Set(list.map(m=>String(m.id||'')));
+  const anchor=(sameView && host.querySelector('[data-id]')) ? captureAnchor(host, keepIds, forwardPagingRender) : null;
+  host.innerHTML='';
+  transcriptNodesKey=windowKey;
+  const restoreOpen=(node)=>{
+    const flags=oldOpen[String(node.dataset.id||'')];
+    if(!flags) return;
+    const ds=nodeDetails(node);
+    ds.forEach((d,j)=>{ if(flags[j]) d.open=true; });
+  };
+  if(status==='offline' || status==='error' || status==='pending'){
+    const d=document.createElement('div'); d.className='th-alt';
+    d.textContent=(st && (st.error || st.detail)) || transcriptStatusText(current);
+    const b=document.createElement('button'); b.type='button'; b.textContent='Refresh transcript';
+    b.onclick=()=>refreshTranscript(); d.appendChild(b); host.appendChild(d);
+  } else if(!view.length){
+    const d=document.createElement('div'); d.className='th-empty';
+    d.textContent = (status==='loading' || status==='refreshing' || status==='idle')
+      ? 'Loading transcript from your PC…' : 'No messages in this transcript.';
+    host.appendChild(d);
+  }
+  if(view.length){
+    if(status==='refreshing' || status==='loading'){
+      const n=document.createElement('div'); n.className='th-statusnote';
+      n.textContent = status==='refreshing' ? 'Asking your PC for the latest transcript…' : 'Loading transcript…';
+      host.appendChild(n);
+    } else if(st && st.incomplete){
+      const n=document.createElement('div'); n.className='th-statusnote';
+      n.textContent='This transcript capture is incomplete — not every page has arrived from your PC yet. Press Refresh to request the full transcript.';
+      host.appendChild(n);
+    } else if(st && st.olderBefore>0){
+      const n=document.createElement('div'); n.className='th-statusnote';
+      const span=document.createElement('span');
+      span.textContent = st.olderError
+        ? 'Older history is available, but the last request failed: '+st.olderError
+        : 'Older history is available from your PC — the capture currently starts at the newest pages shown here.';
+      n.appendChild(span);
+      const ob=document.createElement('button'); ob.type='button'; ob.className='tchip older';
+      ob.textContent=st.olderLoading?'Loading older history…':'Load older history';
+      ob.disabled=!!st.olderLoading;
+      ob.onclick=()=>loadOlderTranscript();
+      n.appendChild(ob);
+      host.appendChild(n);
+    } else if(st && st.truncated){
+      const n=document.createElement('div'); n.className='th-statusnote';
+      n.textContent='This capture contains the newest pages from your PC; older history beyond the transfer cap is not included.';
+      host.appendChild(n);
+    }
+    insertEarlierButton(host, start, ()=>{
+      const newStart=Math.max(0,start-(THREAD_WINDOW-THREAD_OVERLAP));
+      transcriptWindowStart[windowKey]=newStart;
+      renderTranscriptThreads(true);
+    });
+    let prevSpeaker='';
+    for(let i=0;i<list.length;i++){
+      const m=list[i];
+      if(m.kind==='compaction_boundary' || m.kind==='compaction_summary'){
+        const node=transcriptNodeFor(m);
+        if(!node) continue;
+        node.dataset.id=String(m.id||'');
+        restoreOpen(node);
+        host.appendChild(node); prevSpeaker=''; continue;
+      }
+      const speaker=m.kind==='user'?'user':(m.kind==='assistant'?'assistant':'other');
+      const showWho = speaker!=='other' && speaker!==prevSpeaker;
+      const node=transcriptNodeFor(Object.assign({}, m, { showWho:showWho }));
+      if(!node) continue;
+      node.dataset.id=String(m.id||'');
+      node.dataset.sig=String(m.kind||'')+':'+String((m.text||'').length);
+      restoreOpen(node);
+      host.appendChild(node);
+      if(speaker!=='other') prevSpeaker=speaker;
+    }
+  }
+  if(view.length && end<view.length){
+    const more=view.length-end;
+    const nextStart=Math.min(start+(THREAD_WINDOW-THREAD_OVERLAP),maxStart);
+    addBottomWindowButton(host,'th-later','Load newer ('+more+' more)',()=>{
+      transcriptWindowStart[windowKey]=nextStart;
+      forwardPagingRender=true;
+      renderTranscriptThreads(true);
+    });
+    addBottomWindowButton(host,'th-latest','Jump to latest ('+more+' newer)',()=>{
+      transcriptWindowStart[windowKey]=maxStart; forceBottomRender=true;
+      renderTranscriptThreads(true);
+    });
+  }
+  if(updated && status==='ready'){
+    const b=document.createElement('button'); b.type='button'; b.className='th-updated';
+    b.textContent='Session updated — Refresh'; b.onclick=()=>refreshTranscript();
+    host.appendChild(b);
+  }
+  if(anchor) restoreAnchor(host, anchor); else host.scrollTop=host.scrollHeight;
+  if(forceBottomRender){ host.scrollTop=host.scrollHeight; forceBottomRender=false; }
+  forwardPagingRender=false;
 }
 function threadSafeToRender(){
-  try{ return isMobile() && mobileView==='threads'; }catch(e){ return false; }
+  try{ return chatSurfaceActive(); }catch(e){ return false; }
 }
 // The thread list must follow OUTPUT, not just a PAINT.
 //
@@ -2014,16 +2874,42 @@ function threadSafeToRender(){
 // forced renderThreads(true) drew it correctly.) Output arrival is the real signal, so it schedules the
 // rebuild directly; the render hook stays as a second source for cursor/repaint-driven changes.
 let threadsRenderTimer=0;
+let threadsLastSignalAt=0;
+let threadsFirstSignalAt=0;
+let threadsForcePending=false;
+function threadsTermIdle(){
+  try{ return !termWriting && !termWriteQueue.length; }catch(e){ return true; }
+}
 function scheduleThreadsRender(){
   if(!threadSafeToRender()) return;
-  if(threadsRenderTimer) return;                 // a burst of output is one rebuild, not one per frame
-  threadsRenderTimer=setTimeout(()=>{ threadsRenderTimer=0; renderThreads(false); }, 120);
+  // Trailing debounce, bounded so a sustained stream still paints: wait for the burst to go quiet and
+  // for xterm's write queue to drain, but never defer a sample more than 600ms past the first signal.
+  const now=Date.now();
+  threadsLastSignalAt=now;
+  if(!threadsFirstSignalAt) threadsFirstSignalAt=now;
+  if(threadsRenderTimer) clearTimeout(threadsRenderTimer);
+  const elapsed=now-threadsFirstSignalAt;
+  const delay=Math.max(0, Math.min(180, 600-elapsed));
+  const tick=()=>{
+    if(chatSurfaceActive() && !threadsTermIdle()){
+      threadsRenderTimer=setTimeout(tick, 50);   // xterm still parsing the burst; wait for queue drain
+      return;
+    }
+    threadsRenderTimer=0;
+    threadsFirstSignalAt=0;
+    threadsLastSignalAt=0;
+    const f=threadsForcePending;
+    threadsForcePending=false;
+    renderThreads(f);
+  };
+  threadsRenderTimer=setTimeout(tick, delay);
 }
 // The composer is not a second input channel: it hands text to the SAME path the terminal uses (term.paste
 // -> onData -> send), so the lease checks, mouse-report stripping and signing all still apply. Sending is
 // text plus one CR, which is exactly what pressing Enter in the terminal does.
 async function sendThreadMessage(){
   const ta=$('#threadinput'); if(!ta) return;
+  if(chatMode==='transcript'){ flash('Switch to Live to send into this session'); return; }
   const text=ta.value; if(!text.trim()) return;
   if(!current){ flash('No session open'); return; }
   // The one case we can settle without touching the terminal: no socket and no queue means no path at all.
@@ -2045,7 +2931,7 @@ async function sendThreadMessage(){
   hideSlashTray();
   setTimeout(()=>{ try{ send('i','\r'); }catch(e){} }, 60);
   markActive();
-  if(!isMobile() || mobileView!=='threads') return;
+  if(!chatSurfaceActive()) return;
   // The message the user just sent belongs on screen immediately, before the app echoes it back.
   renderThreads(true);
 }
@@ -2053,10 +2939,12 @@ async function sendThreadMessage(){
 function syncMobileView(){
   const app=$('#app'); if(!app) return;
   app.classList.toggle('mobile-device', isMobile());
-  if(isMobile()) setMobileView(mobileView, false);
+  if(isMobile()){ app.classList.remove('chat-view'); setMobileView(mobileView, false); }
   else {
     MOBILE_VIEWS.forEach(v=>app.classList.remove('mobile-view-'+v));
     document.querySelectorAll('[data-mobile-view]').forEach(b=>{ b.classList.remove('active'); b.setAttribute('aria-pressed','false'); });
+    app.classList.toggle('chat-view', desktopChatActive());
+    if(desktopChatActive()){ threadNavSig=''; renderThreads(true); }
     setTimeout(applyViewport, 60);
   }
 }
@@ -2066,6 +2954,11 @@ function initMobileViews(){
     if(b.dataset.mobileView==='keys'){ sheetShow('keys'); return; }
     setMobileView(b.dataset.mobileView);
   });
+  const chatBtn=$('#chatbtn');
+  if(chatBtn) chatBtn.onclick=()=>setDesktopChatView(!chatViewOpen);
+  updateComposerForMode();
+  const app0=$('#app'); if(app0 && desktopChatActive()) app0.classList.add('chat-view');
+  const cb0=$('#chatbtn'); if(cb0){ cb0.classList.toggle('on', chatViewOpen); cb0.setAttribute('aria-pressed', chatViewOpen?'true':'false'); }
   wireQuickKeys();
   wireSheet();
   const threadForm=$('#composer');
@@ -2081,7 +2974,17 @@ function initMobileViews(){
         // because past the command name the rest is arguments, not a second command.
         renderSlashTray(lastThreadChrome);
       });
-      ta.addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); } });
+      // ESCAPE GOES TO THE APP (HAR-54). The composer is a prompt surface like the sheet's prompt bar: a
+      // hardware Escape while typing is the session's key (cancel a menu, leave insert mode), never a
+      // swallowed keypress. Enter sends; Escape passes one lone ESC byte through the same signed seam.
+      // Not in the parked Transcript archive (no send target there) and never for an IME or a modified Escape.
+      ta.addEventListener('keydown', e=>{
+        if(e.key==='Escape'){
+          if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || chatMode==='transcript' || !current) return;
+          e.preventDefault(); e.stopPropagation(); clearMods(); send('i','\x1b'); markActive(); return;
+        }
+        if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); }
+      });
     }
     const attach=$('#threadattach');
     if(attach) attach.onclick=()=>{ try{ openUpload(); }catch(e){ flash('Attach is unavailable right now'); } };
@@ -2808,7 +3711,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2026-12-14-prompt-bar-16px';
+window.__muxBuild = window.__muxBuild || '2026-12-31-har53-terminal-prompt-r6';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -2858,11 +3761,11 @@ hardenHelperTextarea();
 // stopPropagation, and xterm never sees the event at all. Special keys (Enter/Escape/Tab/arrows/Ctrl chords)
 // are left to xterm untouched — we only own plain text and the Android keyCode-229 "Unidentified" soft-key
 // events. Desktop is untouched (on() is false, nothing is stopped). Opt out with ?legacyinput=1.
-let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0;
+let _taLast='', _taComposing=false, _taComposingFromBaseline=false, _taCommittedValue='', _taCommittedAt=0, _taPreEdit=null, _taPreEditEv=null, _taPreEditAt=0, _taPreEditType='', _taPreEditData=null;
 let mobileDeltaInstalled=false;
 const _mobileDeltaOn = !/[?&]legacyinput=1/.test(location.search);
 function resetTaDelta(clear){
-  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0;
+  _taLast=''; _taComposing=false; _taComposingFromBaseline=false; _taCommittedValue=''; _taCommittedAt=0; _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; _taPreEditType=''; _taPreEditData=null;
   if(clear){ try{ const h=$('#term').querySelector('.xterm-helper-textarea'); if(h) h.value=''; }catch(e){} }
 }
 // A delta is an EDIT, and the event says which edit it was. Diffing the field alone cannot tell a real
@@ -2873,14 +3776,16 @@ function resetTaDelta(clear){
 // "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fx" for the single character "x ".
 //
 // The rule: DELETES COME ONLY FROM A DELETE EVENT. For any insert-ish inputType the forwarder emits just the
-// inserted text and re-anchors the baseline; the only exception is a genuine replacement (autocorrect), where
-// the event's own replacementText says the earlier chars are being swapped rather than appended.
+// inserted text and re-anchors the baseline; the exception is a genuine replacement - an autocorrect
+// (insertReplacementText), a composition commit, or a dictation re-transcription (the whole new phrase in
+// ev.data, applied to the untouched baseline field, longer than it and still sharing its prefix) - where
+// the earlier chars are really being swapped rather than appended.
 const TA_DELETE_TYPES = /^delete(Content|Word|SoftLine|HardLine|ByCut|ByDrag)/;
 // `trusted` marks an IME composition commit: at compositionend the field is the IME's own committed text,
 // and whatever change it made is the edit to forward. Without it a commit that rewrites the dictated word
 // ("hello" -> "Hello" on auto-capitalisation, auto-punctuation, or a corrected word) looks like a lost
 // baseline, so the deletions are dropped and the new word is APPENDED - the host line becomes "helloHello".
-function taFlushDelta(h, ev, trusted){
+function taFlushDelta(h, ev, trusted, preEdit){
   const v = h.value || '', prev = _taLast;
   const inputType = (ev && ev.inputType) || '';
   let cp=0; const L=Math.min(v.length, prev.length);
@@ -2889,10 +3794,26 @@ function taFlushDelta(h, ev, trusted){
   let add = v.slice(cp);
   // An INSERT never deletes. If the field does not simply extend the baseline, the baseline was lost (a
   // reset, a blur) - so re-anchor to what is really in the field and send only the new text. A true
-  // replacement - an autocorrect input event, or a composition commit that started from the baseline -
-  // is the case where the earlier characters really are being swapped out.
+  // replacement - an autocorrect input event, a composition commit that started from the baseline, or a
+  // dictation re-transcription - is the case where the earlier characters really are being swapped out.
+  //
+  // DICTATION RE-TRANSCRIPTION IS A REWRITE, NOT A RESET. iOS dictation re-transcribes the whole utterance
+  // on every update: the field goes "this is me voice typing into the prom" -> "this is me, voice typing into
+  // the prompt bar as you can see" and the input event carries the FULL new phrase in ev.data with an
+  // insertText inputType (operator 2026-12-31: "voice typing directly into the prompt bar just duplicates
+  // utterances"). Re-anchoring there APPENDED the whole new phrase after the interim one. It takes four
+  // facts together to accept it as a rewrite: the field still shares a prefix with the baseline (cp > 0),
+  // the PRE-EDIT field was the baseline itself (the edit is being applied to the text the forwarder
+  // already sent, not to a silently reset field), the event's data IS the whole new field (ev.data === v),
+  // and the rewrite does not shrink the field (v.length > prev.length). The pre-edit value is only usable
+  // as evidence when it comes from the beforeinput that IMMEDIATELY precedes this edit and was not canceled
+  // (see the input listener: one-shot, fresh, uncanceled). A silent reset followed by typing - even a
+  // longer phrase that happens to start with the stale baseline's first chars - has a pre-edit value that
+  // is not the baseline (or no usable evidence at all), so it stays on the append-only re-anchor
+  // (the HAR-24 DEL-burst guard).
   if(!TA_DELETE_TYPES.test(inputType) && back > 0){
-    const replacing = trusted === true || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
+    const dictationRewrite = cp > 0 && preEdit === prev && ev && typeof ev.data === 'string' && ev.data === v && v.length > prev.length;
+    const replacing = trusted === true || dictationRewrite || inputType === 'insertReplacementText' || inputType === 'insertFromComposition';
     if(!replacing){
       logMobileInputEvent('delta-reanchor', { v, prev, inputType, dropped: back });
       back = 0;
@@ -2942,13 +3863,39 @@ function installMobileInputDelta(){
     // text, so a non-empty field is the case this trust is for.
     const trusted = _taComposingFromBaseline && (h.value||'').length > 0;
     _taComposingFromBaseline=false;
-    taFlushDelta(h, ev, trusted);
+    taFlushDelta(h, ev, trusted, null);
     _taCommittedValue=h.value||'';
     _taCommittedAt=Date.now();
     ev.stopPropagation();
   }, true);
+  // BEFOREINPUT records the field state the edit is about to be applied to. A rewrite of known text (the
+  // dictation re-transcription path in taFlushDelta) is only accepted when that pre-edit state is still
+  // the baseline the forwarder recorded; if the field was silently cleared behind our back the pre-edit
+  // value is NOT the baseline ('' or a fresh line), so the diverging insert stays an append-only re-anchor.
+  // The snapshot is evidence for ONE edit only: the input listener consumes it on every path (including its
+  // early returns), it is discarded when the beforeinput was canceled (defaultPrevented) and it expires.
+  const TA_PREEDIT_TTL_MS = 500;
+  document.addEventListener('beforeinput', ev=>{
+    if(!mine(ev)) return;
+    _taPreEdit = h.value || '';
+    _taPreEditEv = ev;
+    _taPreEditAt = Date.now();
+    _taPreEditType = ev.inputType || '';
+    _taPreEditData = (typeof ev.data === 'string') ? ev.data : null;
+    // An edit's beforeinput and input are dispatched in the SAME task. A capture that no input consumed by
+    // the end of that task is an orphan (a canceled edit, an IME probe) and is dropped, so a later input
+    // after a silent reset can never pick up a stale snapshot - within the TTL or after it.
+    setTimeout(()=>{ if(_taPreEditEv===ev){ _taPreEdit=null; _taPreEditEv=null; _taPreEditAt=0; _taPreEditType=''; _taPreEditData=null; } }, 0);
+  }, true);
   document.addEventListener('input', ev=>{
     if(!mine(ev)) return;
+    // Consume the pre-edit snapshot FIRST, on every input path: it can only describe the edit that
+    // immediately follows its own (uncanceled, fresh) beforeinput. Anything else - a canceled beforeinput,
+    // a stale capture, an input with no beforeinput at all - leaves no usable evidence and fails closed.
+    const sameType = _taPreEditType === (ev.inputType || '');
+    const sameData = _taPreEditData === ((typeof ev.data === 'string') ? ev.data : null);
+    const freshPreEdit = (_taPreEdit !== null && _taPreEditEv && !_taPreEditEv.defaultPrevented && sameType && sameData && Date.now()-_taPreEditAt < TA_PREEDIT_TTL_MS) ? _taPreEdit : null;
+    _taPreEdit = null; _taPreEditEv = null; _taPreEditAt = 0; _taPreEditType = ''; _taPreEditData = null;
     // The browser's own commit of a composition is NOT a paste: it is the same text the compositionend
     // above already forwarded, and clearing the field for it would lose the dictated line (and make the
     // next projection re-send it). It falls through to the normal delta/commit-suppression path below.
@@ -2963,7 +3910,7 @@ function installMobileInputDelta(){
       return;
     }
     _taCommittedValue='';
-    taFlushDelta(h, ev);
+    taFlushDelta(h, ev, false, freshPreEdit);
     ev.stopPropagation();
   }, true);
   document.addEventListener('keydown', ev=>{
@@ -3224,9 +4171,25 @@ let selectMode = false;            // when ON, the terminal FREEZES so text can 
 // MOUSE PAD (phone). Never persisted: a reload, a view switch or a session switch drops it. padPoint is a
 // VIEWPORT point (not a cell): the cell is asked of the shipped mapping at gesture time, so pan and zoom
 // can never leave a stale coordinate behind.
+// SCROLL MODE (HAR-55) is the second pad policy on the SAME overlay: left half = dedicated scroll wheel,
+// right half = the mouse pad. padMode and scrollMode are mutually exclusive mirrors of one mode value
+// (setPointerMode); every reader below stays valid.
 let padMode = false;
+let scrollMode = false;
 let padPoint = { x: 0, y: 0 };
-const padGest = { active:false, two:false, three:false, onExit:false, dist:0, t0:0, lastX:0, lastY:0, accY:0 };
+const padGest = { active:false, two:false, three:false, noClick:false, anchor:false, dist:0, t0:0, lastX:0, lastY:0, accY:0, ids:[] };
+let padRefitTimer = 0;
+// Scroll-mode gesture state. A touch's half is LATCHED at touchstart (touchSides) so a drag that crosses the
+// divider never flips sides mid-gesture. scrollGest is the left-thumb wheel: its own accumulator, a ~80 ms
+// velocity window for speed-based acceleration, and a re-anchor flag for orientation/resize mid-drag.
+const touchSides = new Map();      // touch.identifier -> 'left' | 'right'
+const chipIds = new Set();         // touch.identifier of fingers that landed on a control chip
+const surfIds = new Set();         // touch.identifier of ADMITTED surface fingers (both modes): a finger that began outside the overlay never enters gesture math
+const scrollGest = { leftId:null, lastY:0, lastT:0, accY:0, samples:[], prevDir:0, anchor:true, route:'' };
+function resetScrollGest(keepSides){
+  scrollGest.leftId=null; scrollGest.accY=0; scrollGest.samples=[]; scrollGest.prevDir=0; scrollGest.anchor=true; scrollGest.route='';
+  if(!keepSides){ touchSides.clear(); chipIds.clear(); surfIds.clear(); }
+}
 let _frozenBuf = [];               // output that arrived while frozen, buffered so the highlight survives; flushed on unfreeze
 let _frozenBytes = 0;
 let _frozenLost = false;
@@ -4083,6 +5046,7 @@ let pendingViewportKey='', pendingViewportCount=0, pendingViewportKeyAt=0, lastV
 let _lastViewportResizeAt=0;
 // Keyboard animation can emit viewport events every frame; repeat geometry would otherwise thrash the grid.
 let _lastViewportGeometry='';
+let _shellDeferTimer = 0, _shellDeferHeight = '';
 function terminalSurfaceVisible(){
   const host=$('#term');
   if(!host || !host.isConnected || host.offsetParent===null) return false;
@@ -4145,20 +5109,187 @@ function doFit(){ scheduleViewportFit(0); }
 // viewport by ~60px, and treating that as a keyboard would hide chrome during an ordinary scroll. The
 // class is toggled only on change, so it cannot oscillate; the layout change it causes is the legitimate
 // terminal growth, which the ResizeObserver below already turns into one settled PTY resize.
-function updateKeyboardInset(){
-  const vv=window.visualViewport; if(!vv) return;
-  // vv.height/offsetTop are LAYOUT CSS px only at scale 1: a pinch divides them, so a zoomed page would
-  // read as a giant keyboard and a half-height shell. Undo the scale for the inset.
+// THE INSET IS HEIGHT LOSS ONLY - NOT offsetTop. vv.offsetTop is where the visible window sits INSIDE the
+// layout viewport (iOS pans it down to reveal a focused field that sits low on the screen, and the sheet's
+// prompt bar is at the very bottom). Subtracting it counted the pan as "no keyboard": when Safari panned
+// the prompt bar into view, height + offsetTop came back to ~innerHeight, so kb-open never engaged (or
+// flapped as the pan animated). The keyboard is the height the visual viewport loses; that is true no
+// matter where Safari put the visible window. vv.height is LAYOUT CSS px only at scale 1: a pinch divides
+// it, so undo the scale (a zoomed page must not read as a giant keyboard and a half-height shell).
+const REANCHOR_MAX = 4;
+let _reanchorRaf = 0, _reanchorTimer = 0, _reanchorTries = 0;
+// iOS CAN SHRINK window.innerHeight BY THE PAN ITSELF. Measured on the iPhone 14 simulator (iOS 26.5):
+// with the keyboard up and Safari panned to reveal the prompt bar, innerHeight read 446 = 699 - 253 while
+// offsetTop/scrollY were 253. Measuring the keyboard as innerHeight - vv.height collapsed to 446 - 362 =
+// 84 (under the 140 threshold) whenever a resize landed while panned, flipping kb-open off mid-
+// presentation. The inset is therefore measured against the last UNPANNED, UNZOOMED layout height when
+// the viewport is panned (the baseline follows the layout viewport whenever it is at rest and is re-armed
+// by a width change), and against innerHeight otherwise. On an iOS that does not shrink innerHeight the
+// baseline equals innerHeight, so the value is unchanged.
+// iOS 26.4.2 ALSO SHRINKS innerHeight TO THE VISIBLE HEIGHT WHILE THE KEYBOARD IS UP, EVEN UNPANNED.
+// Measured on the iPhone 14 Pro after the Threads composer re-anchor reset: ot 0, vv.height 358 and
+// innerHeight 358 (the keyboard was still on screen; innerHeight recovered to 695 only later, with no
+// visualViewport event). With the inset measured against that sample the keyboard read as 0 and kb-open
+// flipped off while the keyboard was up. So a keyboard-presenting sample (see keyboardInset) measures
+// against the resting layout height, and a resting innerHeight is never learned while kb-open is on.
+// INITIAL BASELINE: a reload while the OS keyboard is still up (measured on the 14 Pro) evaluates this
+// script with innerHeight already shrunk to the visible height (358) while the layout viewport
+// (documentElement.clientHeight) still reads 695 - so the starting baseline takes the larger of the two.
+let _vvBaseH = Math.max(window.innerHeight||0, document.documentElement.clientHeight||0), _vvBaseW = window.innerWidth||0;
+function viewportPanned(vv){
+  return !!((vv && (vv.offsetTop||0)>0) || (window.scrollY||0)>0);
+}
+function noteViewportBase(vv){
+  if(!vv || (vv.scale||1)>1.01) return;          // a pinch is the user's; do not learn a zoomed height
+  if(viewportPanned(vv)) return;                 // panned: keep the layout height the pan is hiding
+  if(document.documentElement.classList.contains('kb-open')) return;  // keyboard-shrunk innerHeight is not the resting height
+  const h = window.innerHeight||0;
+  if(!(h>0)) return;
+  _vvBaseH = h; _vvBaseW = window.innerWidth||0;
+}
+// A valid dismissal (inset back under the threshold on a real geometry sample) ends the presentation:
+// the re-anchor budget refills and any pending retry is dropped. The next presentation starts clean.
+function refillReanchor(){
+  _reanchorTries = 0;
+  if(_reanchorRaf){ try{ cancelAnimationFrame(_reanchorRaf); }catch(e){} _reanchorRaf = 0; }
+  if(_reanchorTimer){ try{ clearTimeout(_reanchorTimer); }catch(e){} _reanchorTimer = 0; }
+}
+function keyboardInset(vv){
+  if(!vv || !(vv.height>0)) return 0;
   const vs=vv.scale>0 ? vv.scale : 1;
-  const inset=Math.max(0, Math.round((window.innerHeight||0) - (vv.height*vs + (vv.offsetTop||0)*vs)));
+  const kbActive=document.documentElement.classList.contains('kb-open');
+  const layoutH=document.documentElement.clientHeight||0;
+  // A SAMPLE IS KEYBOARD-PRESENTING when the visible height (in layout px) is more than the 140px threshold
+  // below the LAYOUT viewport height - documentElement.clientHeight, which the OS keyboard does not shrink
+  // (measured 695 while the keyboard was up on the 14 Pro) - or the viewport is panned, or a presentation is
+  // already active. A genuine window resize shrinks clientHeight together with innerHeight, so it is not
+  // mistaken for a keyboard. While presenting, the baseline is the resting layout height, never a
+  // keyboard-shrunk innerHeight: iOS 26.5 shrinks innerHeight by the pan (446 = 699 - 253), iOS 26.4.2
+  // reports it shrunk to the visible height (358) even unpanned - on the first unpanned keyboard resize,
+  // right after a re-anchor reset, and on a reload with the keyboard still up.
+  const presenting=viewportPanned(vv) || kbActive || (layoutH>0 && vv.height*vs + 140 < layoutH);
+  const base=(presenting && _vvBaseH>0 && _vvBaseW===(window.innerWidth||0))
+    ? Math.max(window.innerHeight||0, _vvBaseH)   // a presentation that shrinks innerHeight must not read as no keyboard
+    : (window.innerHeight||0);
+  return Math.max(0, Math.round(base - vv.height*vs));
+}
+function updateKeyboardInset(){
+  const vv=window.visualViewport;
+  // A 0/absent geometry sample (backgrounding, rotation, a WebView handover) is not information: keep the
+  // last valid keyboard state and the re-anchor budget instead of reading it as "keyboard dismissed".
+  if(!vv || !(vv.height>0)) return 0;
+  const inset=keyboardInset(vv);
   const open=inset>140;
   const root=document.documentElement;
   if(root.classList.contains('kb-open')!==open) root.classList.toggle('kb-open', open);
+  noteViewportBase(vv);   // after the toggle: a sample during a presentation is never learned as the resting height
+  // A valid dismissal starts a fresh per-presentation re-anchor budget. Only an UNPANNED sample counts:
+  // while a pan persists (even if its shrunk innerHeight read as "no keyboard") refilling the budget would
+  // let a reset Safari ignores be retried forever.
+  if(!open && !viewportPanned(vv)) refillReanchor();
+  // EVERY geometry sample sizes the shell to what is visible - not only the visualViewport 'resize' path.
+  // On a real session the keyboard state can be learned from a pan-only (visualViewport 'scroll') or from
+  // the re-anchor callbacks; reading kb-open there without also shrinking #app left the shell at the full
+  // layout height with the sheet drawn below the keyboard (invisible, and keys typed into the terminal).
+  syncShellHeight(inset, vv);
+  return inset;
+}
+// The shell takes the visible height: vv.height when unzoomed, or innerHeight minus the keyboard inset when
+// pinch-zoomed (vv.height is divided by the pinched scale). Writes only on change, so repeat samples are free.
+// EXCEPT while the terminal's prompt owns focus: see the settle below.
+function syncShellHeight(inset, vv){
+  const app=$('#app');
+  if(!app || !vv || !(vv.height>0)) return;
+  const zoomed = vv.scale > 1.01;
+  const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
+  if(height===_lastViewportGeometry){
+    // Back to the applied height (a dismissal before the settle): drop any pending write.
+    if(_shellDeferTimer){ clearTimeout(_shellDeferTimer); _shellDeferTimer=0; _shellDeferHeight=''; }
+    return;
+  }
+  if(isMobile() && termHasFocus()){ _shellDeferWrite(app, height); return; }
+  if(_shellDeferTimer){ clearTimeout(_shellDeferTimer); _shellDeferTimer=0; }
+  _shellDeferHeight='';
+  _lastViewportGeometry=height;
+  app.style.height=height;
+}
+// THE TERMINAL PROMPT'S KEYBOARD RISE MUST NOT RESIZE THE SHELL IN THE SAME TASK. Tapping the terminal
+// prompt focuses xterm's helper textarea and iOS raises the soft keyboard (a visualViewport 'resize').
+// Writing #app's height from inside that resize event makes iOS Safari blur the focused helper textarea a
+// frame later (measured on the iPhone 14 Pro, iOS 26.4.2, live r5: EV rsz kb=1 -> focusout -> kb=0, no JS
+// blur and no new focus target), and the keyboard closes as fast as it opened - the operator's "click on
+// the prompt bar, it doesn't pull up the keyboard". Measured ablations on the same device: the kb-open
+// class toggle alone does not blur, the xterm fit alone does not blur, the synchronous height write does,
+// and deferring the write past the keyboard settle (60 ms) keeps the keyboard up. So while the terminal's
+// helper textarea is the active field the write is debounced past the settle; the Type sheet's prompt bar
+// and the Threads composer keep the synchronous write that already holds their focus.
+const SHELL_HEIGHT_SETTLE_MS = 120;
+function _shellDeferWrite(app, height){
+  if(height===_shellDeferHeight) return;
+  _shellDeferHeight=height;
+  if(_shellDeferTimer) clearTimeout(_shellDeferTimer);
+  _shellDeferTimer=setTimeout(()=>{
+    _shellDeferTimer=0;
+    const h=_shellDeferHeight; _shellDeferHeight='';
+    if(h && h!==_lastViewportGeometry){ _lastViewportGeometry=h; app.style.height=h; }
+  }, SHELL_HEIGHT_SETTLE_MS);
+}
+
+// A PANNED VISUAL VIEWPORT IS NOT THE TOP OF THE PAGE. The shell is anchored at layout y=0 and sized to
+// the visible height. When iOS pans the visual viewport (offsetTop > 0) to reveal the sheet's prompt bar,
+// the visible window starts BELOW the shell: the app - and the focused textarea with it - slides out of
+// the visual viewport while the keyboard is presenting. Re-anchor the visible window to the top with
+// window.scrollTo(0,0) instead of moving the app: it changes no layout (html/body are fixed/overflow:
+// hidden, so the document has no scroll range and does not grow); the light visualViewport 'scroll'
+// listener below only re-reads geometry (updateKeyboardInset + a coalesced re-anchor check) and never
+// calls applyViewport, so a reset cannot re-measure the grid or storm the PTY. A pinch (zoom) is the user's and is
+// left alone. SCOPED: only the mobile fields this app raises the keyboard for and anchors at the bottom of
+// the shell - the Type sheet's prompt bar and the Threads composer - never another sheet section, never
+// desktop. The pan is Safari's whether or not kb-open is currently set: on a fixed,
+// overflow-hidden page an unzoomed pan is never the user's scroll, and gating on kb-open deadlocked the
+// re-anchor when a shrunk-innerHeight sample had just turned kb-open off. COALESCED: one pending check
+// at a time. BOUNDED: REANCHOR_MAX attempts per pan episode - a reset Safari ignores is not retried
+// forever.
+function reanchorWanted(){
+  const vv=window.visualViewport;
+  if(!vv || !isMobile()) return false;
+  if((vv.scale||1)>1.01) return false;                            // a pinch is the user's
+  if(!viewportPanned(vv)) return false;                           // not panned (same offsetTop/scrollY test as the inset)
+  // Only the fields this app raises the keyboard for, both anchored at the bottom of the shell:
+  // the Type sheet's prompt bar and the Threads composer (#threadinput). Tapping the Threads composer is
+  // the same lift as the prompt bar: iOS scrolled the page down to reveal the focused field (measured on
+  // the iPhone 14 simulator, iOS 26.5, r4: scrollY/offsetTop 337, innerHeight 362, #app rect -337..25),
+  // and the shell - anchored at layout y=0 and sized to the visible height - ended up above the visible
+  // window with the composer clipped at the top edge. Another sheet section or an unfocused field never
+  // re-anchors; desktop never reaches here.
+  if(sheetSection==='type' && document.activeElement===$('#sheettext')) return true;
+  if(mobileView==='threads' && document.activeElement===$('#threadinput')) return true;
+  return false;
+}
+function reanchorVisualViewport(){
+  if(_reanchorRaf || _reanchorTimer) return;                      // one check in flight at a time
+  _reanchorRaf = requestAnimationFrame(()=>{
+    _reanchorRaf = 0;
+    if(_reanchorTries>=REANCHOR_MAX || !reanchorWanted()) return;
+    _reanchorTries++;
+    try{ window.scrollTo(0,0); }catch(e){}
+    // Safari answers the reset with a visualViewport 'scroll' (there is no 'resize' event), so re-read
+    // the geometry once the pan is gone: kb-open reconciles against the restored layout height here.
+    requestAnimationFrame(()=>{ try{ updateKeyboardInset(); }catch(e){} });
+    // Safari can re-apply the pan a moment later while the keyboard is still settling, so look once
+    // more after that; the per-presentation budget above keeps this bounded. The settle callback also
+    // re-reads the geometry: Safari's vv-scroll lands ~33 ms after scrollTo, later than the rAF above.
+    if(_reanchorTries<REANCHOR_MAX) _reanchorTimer = setTimeout(()=>{
+      _reanchorTimer=0;
+      try{ updateKeyboardInset(); }catch(e){}
+      reanchorVisualViewport();
+    }, 180);
+  });
 }
 function applyViewport(){
-  updateKeyboardInset();
+  const inset=updateKeyboardInset();
   _lastViewportResizeAt=Date.now();
-  const vv=window.visualViewport, app=$('#app');
+  const vv=window.visualViewport;
   if(vv && vv.height>0){
     // Height ONLY. A margin/offset compensation for the iOS visual-viewport shift was tried and
     // reverted: it makes the document taller than the layout viewport, which lets the page scroll,
@@ -4170,13 +5301,10 @@ function applyViewport(){
     // half-size app in the top-left corner, which is exactly the "it resizes and zooms in weirdly" a
     // phone user sees after returning with the browser's remembered zoom. The shell keeps the layout
     // viewport's height; only a real keyboard inset (undoing the scale) may shrink it.
-    const zoomed = vv.scale > 1.01;
-    const inset = Math.max(0, Math.round((window.innerHeight||0) - (vv.height*(vv.scale||1) + (vv.offsetTop||0)*(vv.scale||1))));
-    const height=((zoomed ? Math.max(0, (window.innerHeight||0)-inset) : vv.height))+'px';
-    if(height!==_lastViewportGeometry){
-      _lastViewportGeometry=height;
-      app.style.height=height;
-    }
+    // syncShellHeight is the ONE writer of #app's height; updateKeyboardInset already ran it for this
+    // sample, and the call here keeps applyViewport honest if that order ever changes.
+    syncShellHeight(inset, vv);
+    reanchorVisualViewport();
   }
   scheduleViewportFit(0);
 }
@@ -4185,10 +5313,21 @@ if (window.visualViewport){
     applyViewport();
     scheduleViewportFit(isMobile()?140:40);
   });
-  // Deliberately NO 'scroll' listener: it fires on ordinary page scrolling, and applyViewport
-  // re-measures the grid, so every scroll became a PTY resize. The keyboard changes the viewport
-  // HEIGHT, and 'resize' is what reports that.
+  // A PAN IS NOT A RESIZE: Safari can move the visible window (offsetTop) without firing 'resize' — when
+  // the keyboard finishes settling, or when it re-pans to reveal a field — and on a real session that is
+  // how the keyboard state can be learned with no resize event at all. Keep kb-open and the shell height
+  // in step from the pan sample itself, WITHOUT applyViewport's scheduleViewportFit: that is what turned
+  // every scroll into a PTY resize storm. Geometry only here; the grid is measured on the resize path.
+  visualViewport.addEventListener('scroll', ()=>{
+    try{ updateKeyboardInset(); reanchorVisualViewport(); }catch(e){}
+  });
 }
+// Safari's pan can land AFTER the last 'resize' (the keyboard finishes settling, or switching back to Type
+// re-focuses the prompt bar). Check once more 320ms after the prompt bar - or the Threads composer - takes
+// focus, so a delayed pan is re-anchored too. The same reanchorWanted() gates apply, so a desktop focus or
+// another section costs one no-op check.
+$('#sheettext') && $('#sheettext').addEventListener('focus', ()=>{ setTimeout(reanchorVisualViewport, 320); });
+$('#threadinput') && $('#threadinput').addEventListener('focus', ()=>{ setTimeout(reanchorVisualViewport, 320); });
 new ResizeObserver(()=>scheduleViewportFit(0)).observe($('#term'));
 window.addEventListener('orientationchange', ()=>setTimeout(applyViewport,250));
 
@@ -4350,91 +5489,250 @@ function padUpdateChip(){
   let text='';
   if(s.leaked) text='Pointer input is paused: this session echoed a click back. Exit and reopen the terminal.';
   else if(!s.clickable) text='This app has not armed pointer input. Scrolling stays on this device.';
-  else if(!s.armed) text='Owner-proof mode: taps send; two-finger scroll stays on this device.';
+  else if(!s.armed) text=scrollMode ? 'Owner-proof mode: taps send; the scroll pane stays on this device.' : 'Owner-proof mode: taps send; two-finger scroll stays on this device.';
   if(padChipShown===text) return;
   padChipShown=text;
   el.hidden=!text;
   if(text) el.textContent=text;
 }
-function setPadMode(on){
-  on=!!on;
-  if(on && !isMobile()) return false;              // the pad is a phone surface; the sheet's Pointer section is where it starts
-  if(on && padMode) return true;
-  if(on && sheetSection!==null) sheetClose(false);  // one popup ever: the pad takes the screen from the sheet
-  if(on && mobileView!=='terminal') setMobileView('terminal');
-  padMode=on;
+function padHintText(){
+  const h=document.getElementById('padhint');
+  if(h) h.textContent = scrollMode ? 'left: scroll · right: drag to move · tap to click' : 'drag to move · tap to click · two fingers to scroll';
+  const sw=document.getElementById('padswap');
+  if(sw){
+    sw.textContent = scrollMode ? 'mouse' : 'scroll';
+    sw.setAttribute('aria-label', scrollMode ? 'Switch to Mouse mode' : 'Switch to Scroll mode');
+  }
+  const ex=document.getElementById('padexit');
+  if(ex) ex.setAttribute('aria-label', scrollMode ? 'Exit scroll mode' : 'Exit mouse pad');
+  const u=document.getElementById('padui');
+  if(u) u.setAttribute('aria-label', scrollMode ? 'Scroll pad' : 'Mouse pad');
+}
+function resetPadGestures(keepSides){
+  padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false; padGest.accY=0; padGest.ids=[];
+  resetScrollGest(keepSides);
+}
+// Where the crosshair starts. Mouse mode centres it on the visible grid; Scroll mode starts it in the RIGHT
+// half (the pointer side of the split) so the initial pointer is never parked under the scroll wheel.
+function padHomePoint(r){
+  if(!r) return { x:innerWidth/2, y:innerHeight/2 };
+  if(scrollMode){
+    const mid=innerWidth/2;
+    const l=Math.max(r.left, mid);
+    return { x: l < r.right ? (l+r.right)/2 : (r.left+r.right)/2, y:(r.top+r.bottom)/2 };
+  }
+  return { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 };
+}
+// THE ONE POINTER-MODE SWITCH. mode: false | 'mouse' | 'scroll'. padMode/scrollMode are its mirrors; both
+// modes share the overlay, the chips and the crosshair, and remain mutually exclusive with each other and
+// with the keyboard sheet (one popup ever). Memory-only, like the pad always was.
+function setPointerMode(mode){
+  mode = (mode==='mouse' || mode==='scroll') ? mode : false;
+  if(mode && !isMobile()) return false;            // the pad is a phone surface; the sheet's Pointer section is where it starts
+  if(mode==='mouse' && padMode) return true;
+  if(mode==='scroll' && scrollMode) return true;
+  const prev = padMode ? 'mouse' : (scrollMode ? 'scroll' : false);
+  if(mode && sheetSection!==null) sheetClose(false);  // one popup ever: the pad takes the screen from the sheet
+  if(mode && mobileView!=='terminal') setMobileView('terminal');
+  padMode = mode==='mouse';
+  scrollMode = mode==='scroll';
   const app=$('#app'), termEl=$('#term'), ui=$('#padui');
-  if(app) app.classList.toggle('padmode', on);
-  if(termEl) termEl.classList.toggle('padmode', on);
-  if(ui) ui.hidden=!on;
-  padGest.active=false; padGest.two=false; padGest.three=false; padGest.onExit=false; padGest.accY=0;
-  if(on){
-    const r=padVisibleRect();
-    padPoint = r ? { x:(r.left+r.right)/2, y:(r.top+r.bottom)/2 } : { x:innerWidth/2, y:innerHeight/2 };
+  if(app){ app.classList.toggle('padmode', padMode); app.classList.toggle('scrollmode', scrollMode); }
+  if(termEl){ termEl.classList.toggle('padmode', padMode); termEl.classList.toggle('scrollmode', scrollMode); }
+  if(ui){ ui.hidden=!mode; ui.classList.toggle('scrollui', scrollMode); }
+  resetPadGestures();
+  padChipShown=null;
+  padHintText();
+  if(mode){
+    padPoint = padHomePoint(padVisibleRect());
     padDraw(); padUpdateChip();
-    // One layout turn after the chrome leaves, re-fit the pane to the reclaimed screen and re-centre.
-    setTimeout(()=>{
-      if(!padMode) return;
+    clearTimeout(padRefitTimer);
+    // One layout turn after the chrome leaves: the layout settle (viewport refit + terminal surface heal) runs
+    // for an entry AND for a same-overlay Mouse<->Scroll swap, even when the swap lands inside the entry's
+    // 60 ms window. Only the recentre is fenced: it belongs to an ENTRY, never to a swap, and it never yanks a
+    // pointer the user already moved.
+    const entry = prev===false;
+    const home = entry ? { x:padPoint.x, y:padPoint.y } : null;
+    const entryMode = mode;
+    padRefitTimer=setTimeout(()=>{
+      padRefitTimer=0;
+      if(!padMode && !scrollMode) return;
       try{ applyViewport(); doFit(); healTerminalSurface('padmode'); }catch(e){}
-      const rr=padVisibleRect();
-      if(rr) padPoint={ x:(rr.left+rr.right)/2, y:(rr.top+rr.bottom)/2 };
-      padPoint=padClamp(padPoint); padDraw(); padUpdateChip();
+      if(home && ((entryMode==='scroll')===scrollMode) && padPoint.x===home.x && padPoint.y===home.y)
+        padPoint=padClamp(padHomePoint(padVisibleRect()));
+      padDraw(); padUpdateChip();
     }, 60);
-  } else {
+  } else if(prev){
+    clearTimeout(padRefitTimer); padRefitTimer=0;
     try{ term.focus({preventScroll:true}); }catch(e){}
-    flash('Mouse pad off');
+    flash(prev==='scroll' ? 'Scroll mode off' : 'Mouse pad off');
   }
   return true;
+}
+function setPadMode(on){ return setPointerMode(on ? 'mouse' : false); }
+function setScrollMode(on){ return setPointerMode(on ? 'scroll' : false); }
+// SCROLL-MODE WHEEL SINK. lines is SIGNED notches: positive = scroll UP (finger dragged down), the same
+// polarity as the pad's two-finger scroll and the desktop wheel. Every emission re-checks the route, so a
+// DECRST/disarm, a buffer change, or a tripped leak latch mid-drag can never send stale reports into a shell.
+function scrollLinesPerNotch(){
+  const ch=(cellMetrics().h)||18;
+  return Math.max(1, Math.floor(WHEEL_NOTCH_PX/ch));   // same lines/notch the desktop local wheel moves
+}
+function scrollRoute(){
+  let leaked=false; try{ leaked=!!(mouseGuard.leakBlocked && mouseGuard.leakBlocked()); }catch(e){}
+  let alt=false; try{ alt = term.buffer.active.type==='alternate'; }catch(e){}
+  if(leaked) return alt ? 'leaked-alt' : 'leaked-local';
+  if(appTakesMouse()) return 'armed';
+  return alt ? 'alt' : 'local';
+}
+// Watch the wheel route across session output (DECSET/DECRST, alt-buffer switches, the leak latch) so a
+// sub-notch remainder or velocity window earned on one route is discarded the moment the route changes -
+// before the next delta is integrated. Called from noteSessionOutput and from the left-wheel move.
+function noteScrollRoute(){
+  const r=scrollRoute();
+  if(scrollGest.route && scrollGest.route!==r){ scrollGest.accY=0; scrollGest.samples=[]; scrollGest.prevDir=0; }
+  scrollGest.route=r;
+}
+function scrollEmit(lines){
+  if(!lines) return;
+  const px=-lines*WHEEL_NOTCH_PX;                      // finger down = read up; negative -> button 64 / PageUp
+  const route=scrollRoute();
+  if(route==='armed'){
+    // The app owns the wheel. If sendOwnerWheel declines (no cell under the crosshair) stop here: NEVER fall
+    // through to page keys on an app that is reading the mouse.
+    sendOwnerWheel(px, padPoint.x, padPoint.y, true);
+    markActive(); return;
+  }
+  if(route==='leaked-alt'){ markActive(); return; }      // pointer input paused; alt buffer has no local scrollback
+  if(route==='leaked-local' || route==='local'){
+    noteUserScroll();
+    try{ term.scrollLines(-(lines*scrollLinesPerNotch())); }catch(e){}
+    markActive(); return;
+  }
+  scrollAlternate(px);                                   // unarmed pager: rate-limited page keys, as on the pane
+  markActive();
 }
 (function(){
   const ui=document.getElementById('padui');
   if(!ui) return;
   const exitBtn=document.getElementById('padexit');
-  if(exitBtn) exitBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); });
+  if(exitBtn) exitBtn.addEventListener('click', e=>{ e.preventDefault(); setPointerMode(false); });
   // The hand-off back to the one keyboard sheet. ✕ stays a plain exit (the pad tests pin that); this is the
   // second, explicitly-labelled way back into the same surface the Pointer section launched the pad from.
   const kbBtn=document.getElementById('padkb');
-  if(kbBtn) kbBtn.addEventListener('click', e=>{ e.preventDefault(); setPadMode(false); sheetShow('pointer'); });
+  if(kbBtn) kbBtn.addEventListener('click', e=>{ e.preventDefault(); setPointerMode(false); sheetShow('pointer'); });
+  // Direct Mouse <-> Scroll switch; visible in both modes.
+  const swapBtn=document.getElementById('padswap');
+  if(swapBtn) swapBtn.addEventListener('click', e=>{ e.preventDefault(); setPointerMode(padMode ? 'scroll' : 'mouse'); });
   // Hardware Escape is the second exit, and it must reach us before xterm turns it into a key for the app.
   document.addEventListener('keydown', e=>{
-    if(padMode && e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); setPadMode(false); }
+    if((padMode || scrollMode) && e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); setPointerMode(false); }
   }, true);
 
   const avgY=ts=>{ let s=0; for(const t of ts) s+=t.clientY; return s/ts.length; };
   const avgX=ts=>{ let s=0; for(const t of ts) s+=t.clientX; return s/ts.length; };
+  const nowMs=()=> (window.performance && performance.now) ? performance.now() : Date.now();
+  const isLeft=t=>touchSides.get(t.identifier)==='left';
+  const isRight=t=>touchSides.get(t.identifier)==='right';
+  const CHIP_SEL='#padexit,#padkb,#padswap';
+  // iOS Safari can hand a Text node as Touch.target (a chip's label text); unwrap it to its element first.
+  const elemOf=n=>(n && n.nodeType===3) ? n.parentElement : n;
+  const chipTarget=el=>{ const n=elemOf(el); return !!(n && n.closest && n.closest(CHIP_SEL)); };
+  // Per-TOUCH chip ownership: a finger that landed on a control chip never becomes a surface gesture, and a
+  // surface finger is never mistaken for a chip tap. Real Touch objects carry their own target; synthetic
+  // events without one fall back to the event target.
+  const isChipTouch=(t,evt)=>{ const tg=(t && t.target != null) ? t.target : (evt && evt.target); return chipTarget(tg); };
+  // Touches that STARTED in THIS event. Real events list them in changedTouches — that list is the
+  // authoritative new lifetime: a reused identifier gets its old half/chip mapping cleared before it is
+  // re-classified. Synthetic tests that carry only `touches` fall back to ids not currently admitted or
+  // chip-owned. A finger that began outside the overlay is never admitted.
+  const freshIds=(e,ts)=>{
+    const ch=Array.from(e.changedTouches||[]);
+    if(ch.length) return ch;
+    return ts.filter(t=>!surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+  };
+  // LATCH each new touch's half from the overlay's own rect midpoint (matches the drawn 50% divider) and keep
+  // it for the life of that touch: a drag that crosses the divider never changes side mid-gesture.
+  const latchSides=ts=>{
+    const r=ui.getBoundingClientRect();
+    const midX=r.left + r.width/2;
+    for(const t of Array.from(ts||[])) if(!touchSides.has(t.identifier)) touchSides.set(t.identifier, t.clientX < midX ? 'left' : 'right');
+  };
+  // A size/orientation change mid-drag RE-ANCHORS instead of dropping the drag: the left wheel re-anchors on
+  // its next move (scrollGest.anchor), and the right drag keeps its state with a fresh baseline and click
+  // suppressed (padGest.anchor). Changing baseline can never emit a jump or a click.
+  const reanchor=()=>{
+    resetScrollGest(true);
+    if(padGest.active){ padGest.anchor=true; padGest.accY=0; padGest.dist=9999; padGest.noClick=true; }
+  };
+  window.addEventListener('resize', ()=>{ if(padMode || scrollMode) reanchor(); });
+  window.addEventListener('orientationchange', ()=>{ if(padMode || scrollMode) reanchor(); });
+  // iOS Safari often omits touchend/touchcancel when backgrounded: drop all touch identity then, so a reused
+  // identifier can never route to a stale half.
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.hidden && (padMode || scrollMode)){ padGest.anchor=false; resetPadGestures(false); }
+  });
 
-  ui.addEventListener('touchstart', e=>{
-    if(!padMode) return;
-    const t=e.target;
-    // The exit chip and the keyboard chip own their own taps. Do NOT preventDefault here, or the
-    // synthesized click never lands and the user is trapped by the very control that exists to release them.
-    if(t && t.closest && (t.closest('#padexit') || t.closest('#padkb'))){ padGest.onExit=true; return; }
-    padGest.onExit=false;
-    e.preventDefault(); e.stopPropagation();
-    padUpdateChip();
-    const ts=e.touches||[];
+  // ---- the mouse-pad gesture core, shared by Mouse mode (all surface touches) and Scroll mode's RIGHT half ----
+  function padStart(ts){
+    padGest.ids = ts.map(t=>t.identifier);
+    padGest.anchor=false;
     if(ts.length>=2){
-      padGest.active=true; padGest.two=true; padGest.accY=0;
+      padGest.active=true; padGest.two=true; padGest.three=false; padGest.noClick=true; padGest.accY=0;
       padGest.lastX=avgX(ts); padGest.lastY=avgY(ts);
       return;
     }
     if(ts.length===1){
-      padGest.active=true; padGest.two=false; padGest.dist=0; padGest.t0=Date.now();
+      padGest.active=true; padGest.two=false; padGest.three=false; padGest.noClick=false;
+      padGest.dist=0; padGest.t0=Date.now();
       padGest.lastX=ts[0].clientX; padGest.lastY=ts[0].clientY;
     }
-  }, {passive:false, capture:true});
-
-  ui.addEventListener('touchmove', e=>{
-    if(!padMode || !padGest.active || padGest.onExit) return;
-    e.preventDefault(); e.stopPropagation();
-    const ts=e.touches||[];
+  }
+  // A RIGHT-side finger release (shared by both modes). Called only when a tracked pointer id actually lifted.
+  function padEnd(right){
+    const was=padGest.active, two=padGest.two, three=padGest.three, dist=padGest.dist, dt=Date.now()-padGest.t0, noClick=padGest.noClick;
+    if(right.length===0){
+      padGest.ids=[]; padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+      // A press that moved is a drag; one that did not is a click. Multi-finger scrolls and suppressed
+      // releases (after any multi-touch) never click.
+      if(was && !two && !three && !noClick && dist<8 && dt<300){
+        const cell=padPointCell();
+        if(cell){ clickPtyCell(cell.row, cell.col, '', false, ownerClickPane()); padUpdateChip(); }
+      }
+      return;
+    }
+    if(right.length===1){
+      // A multi-touch release leaving ONE finger: it resumes as a pointer drag from where it is, and its own
+      // release can never click (tap suppression survives the count change).
+      padGest.ids=right.map(t=>t.identifier);
+      padGest.active=true; padGest.two=false; padGest.three=false; padGest.noClick=true;
+      padGest.anchor=false; padGest.accY=0; padGest.lastX=right[0].clientX; padGest.lastY=right[0].clientY;
+      return;
+    }
+    // 2+ fingers remain (e.g. 3->2): re-baseline the centroid and accumulator so the lifted finger's
+    // position cannot cause a jump; click stays suppressed for the rest of the gesture.
+    padGest.ids=right.map(t=>t.identifier);
+    padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0;
+    padGest.lastX=avgX(right); padGest.lastY=avgY(right);
+    if(right.length>=3){ padGest.three=true; padGest.two=true; }
+    else { padGest.two=true; padGest.three=false; }
+  }
+  function padMove(ts){
+    if(padGest.anchor){
+      // Resize/orientation/visibility re-anchor: adopt the surviving fingers' position, move nothing, and
+      // never let the resumed drag end as a click.
+      padGest.anchor=false;
+      padGest.lastX=avgX(ts); padGest.lastY=avgY(ts); padGest.accY=0;
+      padGest.dist=9999; padGest.noClick=true;
+      return;
+    }
     if(padGest.three || ts.length>=3){
       // THREE FINGERS = this device's own scrollback, ALWAYS. Two fingers belong to the app (the wheel
       // report it asked for), but an app that takes the mouse is free to ignore the wheel - and then a
       // phone has no way to reach rows below the pane, or a button at the bottom of its screen. This is
       // the touch equivalent of shift+wheel on a real pane: a capability beside the app's wheel, never a
       // mode the user has to find. It writes nothing into the app's stdin.
-      padGest.three=true;
+      padGest.three=true; padGest.noClick=true;
       const y3=avgY(ts), dy3=y3-padGest.lastY;
       padGest.lastY=y3;
       if(!dy3) return;
@@ -4448,7 +5746,7 @@ function setPadMode(on){
       return;
     }
     if(padGest.two || ts.length>=2){
-      padGest.two=true;
+      padGest.two=true; padGest.noClick=true;
       const y=avgY(ts), dy=y-padGest.lastY;
       padGest.lastY=y;
       if(!dy) return;
@@ -4474,27 +5772,243 @@ function setPadMode(on){
     const gain=2.5;                            // thumb travel is small; the crosshair needs the reach
     padPoint=padClamp({ x:padPoint.x+dx*gain, y:padPoint.y+dy*gain });
     padDraw();
+  }
+
+  // ---- the Scroll-mode LEFT-half wheel: continuous, velocity-accelerated, latched to the first left touch ----
+  function leftAnchor(primary){
+    const g=scrollGest;
+    g.leftId=primary.identifier; g.lastY=primary.clientY; g.lastT=nowMs();
+    g.accY=0; g.samples=[{ t:g.lastT, y:primary.clientY }]; g.prevDir=0; g.anchor=false;
+    try{ g.route=scrollRoute(); }catch(e){}
+  }
+  function leftMove(left){
+    const g=scrollGest;
+    let primary=left.find(t=>t.identifier===g.leftId);
+    if(!primary){ leftAnchor(left[0]); return; }      // primary lifted (another left thumb remains): re-anchor
+    if(g.anchor){ leftAnchor(primary); return; }      // resize/orientation mid-drag: start from here, no jump
+    const y=primary.clientY, dy=y-g.lastY;
+    const now=nowMs();
+    g.lastY=y; g.lastT=now;
+    if(!dy) return;
+    // Route-change guard BEFORE integrating: partial wheel debt or velocity earned on one route (local vs
+    // armed vs pager vs leak-latched) must never be spent after the route changes mid-drag.
+    noteScrollRoute();
+    const dir=dy>0 ? 1 : -1;
+    if(g.prevDir && dir!==g.prevDir){ g.accY=0; g.samples=[]; }   // reversal: reset BEFORE measuring velocity
+    g.prevDir=dir;
+    // velocity over the last ~80 ms (px/ms); elapsed floor keeps coalesced frames stable. After a reset the
+    // window holds only this sample, so a reversal or route change always restarts at baseline gain (1.5x).
+    g.samples.push({ t:now, y:y });
+    while(g.samples.length>2 && now - g.samples[0].t > 80) g.samples.shift();
+    const a=g.samples[0], b=g.samples[g.samples.length-1];
+    const span=Math.max(16, b.t - a.t);
+    const v=Math.abs(b.y - a.y) / span;
+    const gain=Math.min(4.5, Math.max(1.5, 1.5 + v*0.6));
+    g.accY += dy * gain;
+    let lines=Math.trunc(g.accY / WHEEL_NOTCH_PX);
+    if(!lines) return;
+    if(lines>8) lines=8; else if(lines<-8) lines=-8;          // bounded per event
+    g.accY -= lines*WHEEL_NOTCH_PX;
+    if(Math.abs(g.accY) >= WHEEL_NOTCH_PX) g.accY=0;          // a stalled frame never banks a backlog
+    scrollEmit(lines);
+  }
+  function leftEnd(left){
+    const g=scrollGest;
+    if(!left.length){ resetScrollGest(true); return; }
+    if(!left.some(t=>t.identifier===g.leftId)) leftAnchor(left[0]);
+  }
+  // A tracked pad finger that vanished from e.touches WITHOUT an explicit release (the OS dropped its event):
+  // forget it and re-baseline any surviving finger with clicks suppressed. Only a pointer listed in
+  // changedTouches can complete a tap, and an unexplained disappearance never counts as a release.
+  const reconcilePad=(list, dropIds)=>{
+    if(!padGest.active) return false;
+    const ids=padGest.ids;
+    const missing=dropIds || ids.filter(id=>!list.some(t=>t.identifier===id));
+    const gone=ids.filter(id=>missing.includes(id));
+    if(!gone.length) return false;
+    const keep=ids.filter(id=>!gone.includes(id));
+    const surv=list.filter(t=>keep.includes(t.identifier));
+    padGest.ids=keep;
+    if(!keep.length || !surv.length){
+      padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+      padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      return true;
+    }
+    padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0; padGest.dist=9999;
+    padGest.two=keep.length>=2; padGest.three=keep.length>=3;
+    padGest.lastX=avgX(surv); padGest.lastY=avgY(surv);
+    return true;
+  };
+  const pruneIdentity=live=>{
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+  };
+
+  ui.addEventListener('touchstart', e=>{
+    if(!padMode && !scrollMode) return;
+    const ts=Array.from(e.touches||[]);
+    const live=new Set(ts.map(t=>t.identifier));
+    // Prune identity left behind by a missed touchend (e.g. iOS backgrounding): any tracked id no longer in
+    // e.touches is stale, so a reused identifier can never inherit an old half, admission or chip flag.
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+    // A tracked pointer that vanished without a touchend must leave padGest too: otherwise its later
+    // "release" would read as a click. Surviving pad fingers stay tracked, re-baselined with click suppressed.
+    let padTouched=false;
+    if(padGest.active){
+      for(const id of [...padGest.ids]) if(!live.has(id)){ padGest.ids=padGest.ids.filter(x=>x!==id); padTouched=true; }
+    }
+    // Fingers that STARTED in this event are fresh lifetimes: clear any stale mapping for the identifier,
+    // then classify it once from the touch's own target (real Touch.target, else the event target) as
+    // chip-owned or an admitted surface finger. Fingers already held keep their existing classification.
+    const fresh=freshIds(e, ts);
+    for(const t of fresh){
+      const id=t.identifier;
+      touchSides.delete(id); chipIds.delete(id); surfIds.delete(id);
+      if(padGest.active && padGest.ids.includes(id)){ padGest.ids=padGest.ids.filter(x=>x!==id); padTouched=true; }
+      if(scrollGest.leftId===id) scrollGest.leftId=null;
+    }
+    if(padGest.active && padTouched){
+      if(!padGest.ids.length){
+        padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+        padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      } else {
+        const surv=ts.filter(t=>padGest.ids.includes(t.identifier));
+        padGest.active=true; padGest.noClick=true; padGest.anchor=false; padGest.accY=0; padGest.dist=9999;
+        padGest.lastX=avgX(surv); padGest.lastY=avgY(surv);
+        padGest.two=padGest.ids.length>=2; padGest.three=padGest.ids.length>=3;
+      }
+    }
+    for(const t of fresh) if(isChipTouch(t, e)) chipIds.add(t.identifier); else surfIds.add(t.identifier);
+    // Work only with admitted, non-chip surface touches from here on. A finger that began outside the
+    // overlay, or one landing on a chip, never enters gesture math in either mode.
+    const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    if(!surf.length) return;                  // chip-only press: let the browser synthesize the chip click
+    const freshChip=fresh.some(t=>chipIds.has(t.identifier));
+    if(!freshChip){ e.preventDefault(); e.stopPropagation(); }   // a chip finger landing beside a surface finger keeps its click
+    padUpdateChip();
+    if(scrollMode){
+      latchSides(surf.filter(t=>!touchSides.has(t.identifier)));
+      const left=surf.filter(isLeft), right=surf.filter(isRight);
+      if(left.length){
+        const g=scrollGest;
+        const primary=left.find(t2=>t2.identifier===g.leftId) || left[0];
+        if(primary.identifier!==g.leftId || g.anchor) leftAnchor(primary);
+      }
+      // Start/refresh the right-half mouse gesture only when a RIGHT finger is what just arrived; a left
+      // finger (or a chip finger) landing while the right thumb is dragging must not reset the drag.
+      if(right.length){
+        const freshRight = right.some(t2=>fresh.some(t=>t.identifier===t2.identifier));
+        if(freshRight || !padGest.active) padStart(right);
+      }
+      return;
+    }
+    const freshSurf = surf.some(t2=>fresh.some(t=>t.identifier===t2.identifier));
+    if(freshSurf || !padGest.active) padStart(surf);
+  }, {passive:false, capture:true});
+
+  ui.addEventListener('touchmove', e=>{
+    if(!padMode && !scrollMode) return;
+    const ts=Array.from(e.touches||[]);
+    const live=new Set(ts.map(t=>t.identifier));
+    // Reconcile an unexplained vanished pointer BEFORE reading deltas: the survivor re-baselines (dy=0 this
+    // event) with clicks suppressed instead of computing from a stale centroid.
+    pruneIdentity(live);
+    const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    if(!surf.length){ reconcilePad([]); return; }
+    if(!scrollMode && !padGest.active) return;
+    if(scrollMode && !padGest.active && !surf.some(isLeft)) return;
+    e.preventDefault(); e.stopPropagation();
+    if(scrollMode){
+      const left=surf.filter(isLeft), right=surf.filter(isRight);
+      if(left.length) leftMove(left);
+      if(padGest.active){
+        reconcilePad(right);
+        if(right.length && padGest.active) padMove(right);
+      }
+      return;
+    }
+    reconcilePad(surf);
+    if(padGest.active) padMove(surf);
   }, {passive:false, capture:true});
 
   ui.addEventListener('touchend', e=>{
-    if(!padMode) return;
-    if(padGest.onExit){ padGest.onExit=false; return; }
-    e.preventDefault(); e.stopPropagation();
-    const was=padGest.active, two=padGest.two, three=padGest.three, dist=padGest.dist, dt=Date.now()-padGest.t0;
-    padGest.active=false; padGest.two=false; padGest.three=false;
-    if(!was || two || three) return;           // a two- or three-finger gesture is a scroll, never a click
-    if(e.touches && e.touches.length) return;  // a finger is still down
-    // A press that moved is a drag (which just moved the pointer); a press that did not is a click. Same
-    // release-time rule as the desktop gesture, so a thumb's jitter never becomes a click.
-    if(dist<8 && dt<300){
-      const cell=padPointCell();
-      if(cell){
-        clickPtyCell(cell.row, cell.col, '', false, ownerClickPane());
-        padUpdateChip();
-      }
+    if(!padMode && !scrollMode) return;
+    const remainAll=Array.from(e.touches||[]);
+    const live=new Set(remainAll.map(t=>t.identifier));
+    // Chip touches that ended keep their synthesized click: never preventDefault this event for them.
+    let chipEnded=false;
+    for(const id of [...chipIds]) if(!live.has(id)){ chipIds.delete(id); chipEnded=true; }
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    if(scrollGest.leftId!=null && !live.has(scrollGest.leftId)) scrollGest.leftId=null;
+    const chipHere=chipTarget(e.target);
+    if(!(chipEnded || chipHere)){ e.preventDefault(); e.stopPropagation(); }
+    // Surviving fingers counted here are ADMITTED surface touches only: an external finger held before the
+    // overlay opened can never stand in for a press, a release or a click.
+    const remain=remainAll.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    // A lift is EXPLICIT only when changedTouches names it. Synthetic events without changedTouches keep
+    // the legacy inference (a tracked id absent from e.touches counts as ended). A tracked id that
+    // disappeared WITHOUT being named is a lost release: reconcile it with clicks suppressed, never padEnd.
+    const chIds=new Set(Array.from(e.changedTouches||[]).map(t=>t.identifier));
+    const hasCh=chIds.size>0;
+    if(scrollMode){
+      const left=remain.filter(isLeft), right=remain.filter(isRight);
+      leftEnd(left);
+      const prevIds=padGest.ids.slice();
+      const silent=hasCh ? prevIds.filter(id=>!live.has(id) && !chIds.has(id)) : [];
+      if(silent.length) reconcilePad(right, silent);
+      // RIGHT membership transitions only when a right touch actually ended: a left thumb lifting (or a chip
+      // finger lifting) never alters the right gesture, its click, or its multi-touch state.
+      const endedRight=prevIds.some(id=> hasCh ? chIds.has(id) : !right.some(t=>t.identifier===id));
+      if(endedRight) padEnd(right);
+      return;
     }
+    const prevIds=padGest.ids.slice();
+    const silent=hasCh ? prevIds.filter(id=>!live.has(id) && !chIds.has(id)) : [];
+    if(silent.length) reconcilePad(remain, silent);
+    const ended=prevIds.some(id=> hasCh ? chIds.has(id) : !remain.some(t=>t.identifier===id));
+    if(ended) padEnd(remain);
   }, {passive:false, capture:true});
-  ui.addEventListener('touchcancel', ()=>{ padGest.active=false; padGest.two=false; padGest.onExit=false; }, {passive:true});
+  ui.addEventListener('touchcancel', e=>{
+    const ts=Array.from((e && e.touches) || []);
+    const live=new Set(ts.map(t=>t.identifier));
+    for(const id of [...touchSides.keys()]) if(!live.has(id)) touchSides.delete(id);
+    for(const id of [...chipIds]) if(!live.has(id)) chipIds.delete(id);
+    for(const id of [...surfIds]) if(!live.has(id)) surfIds.delete(id);
+    // Cancelled fingers leave. Surviving admitted fingers keep their identity and side, but every gesture is
+    // re-anchored on its next move with clicks suppressed: a cancelled thumb never leaves a live gesture
+    // half-reset that a later press could re-arm into a click, and a survivor keeps working without a jump.
+    const surf=ts.filter(t=>surfIds.has(t.identifier) && !chipIds.has(t.identifier));
+    const reanchorPad=list=>{
+      if(list.length){
+        padGest.ids=list.map(t=>t.identifier);
+        padGest.active=true; padGest.anchor=true; padGest.noClick=true; padGest.accY=0; padGest.dist=9999;
+        padGest.lastX=avgX(list); padGest.lastY=avgY(list);
+        padGest.two=list.length>=2; padGest.three=list.length>=3;
+      } else {
+        padGest.active=false; padGest.two=false; padGest.three=false; padGest.noClick=false; padGest.anchor=false;
+        padGest.ids=[]; padGest.dist=0; padGest.accY=0;
+      }
+    };
+    if(scrollMode){
+      const left=surf.filter(isLeft), right=surf.filter(isRight);
+      const g=scrollGest;
+      if(left.length){
+        const primary=left.find(t=>t.identifier===g.leftId) || left[0];
+        g.leftId=primary.identifier; g.lastY=primary.clientY; g.lastT=nowMs();
+        g.accY=0; g.samples=[]; g.prevDir=0; g.anchor=true;
+      } else resetScrollGest(true);
+      reanchorPad(right);
+      return;
+    }
+    reanchorPad(surf);
+    if(!surf.length) resetScrollGest(true);
+  }, {passive:true, capture:true});
 })();
 
 // One physical wheel notch is ~100-120 px in every engine, but a trackpad reports the same motion as dozens
@@ -4946,12 +6460,15 @@ function sendMouseInput(data){
   return true;
 }
 // Called for every session-output frame (frozen or live) before anything else can swallow it.
-function noteSessionOutput(bytes){
+function noteSessionOutput(bytes, name){
+  const key = String(name || current || '');
+  if(key) sessionOutputSeq[key] = (sessionOutputSeq[key] || 0) + 1;
   const r = mouseGuard.ingestOutput(bytes, Date.now());
   if(r.leaked) sendMouseInput(MOUSE_DISABLE_SEQ);
   // The pad's affordance follows the same output stream that moves the arm state: a fresh DECSET can make
   // it usable, and a caught echo must say so at once, not at the next unrelated tap.
-  if(padMode) padUpdateChip();
+  if(padMode || scrollMode) padUpdateChip();
+  noteScrollRoute();
   return r;
 }
 term.onData(d => {
@@ -5391,9 +6908,10 @@ function explainScrollAffordance(){
 try{ term.buffer.onBufferChange(()=>applyScrollAffordance()); }catch(e){}
 try{ term.onRender(()=>applyScrollAffordance()); }catch(e){}
 // The thread view is a REPAINT of the same buffer, so it follows the terminal's own render cadence rather
-// than polling. It is a no-op unless the phone is actually on that view, and renderThreads() collapses a
-// rebuild by signature, so a burst of writes costs one DOM pass, not one per frame.
-try{ term.onRender(()=>{ if(threadSafeToRender()) renderThreads(false); }); }catch(e){}
+// than polling. A TUI repaints cell-by-cell across several terminal parse chunks; snapshotting on every
+// render catches half-drawn frames ("Pontificat  g…" spinner fragments) and records them as turns. Use the
+// same debounce as output arrival so the observed frame is the settled screen.
+try{ term.onRender(()=>{ if(threadSafeToRender()) scheduleThreadsRender(); }); }catch(e){}
 term.onScroll(()=>{
   if(!viewportRestoreApplying && (!terminalWriteActive || !atBottom())) noteUserScroll();
   if(atBottom()){ newLines=0; showJump(); }
@@ -5496,12 +7014,14 @@ function connect(name, isRetry){
                                      // keeps its mouse modes, a switch to another session does not
   // The pad is bound to the session it was opened on: a switch (not a re-attach) drops it so the overlay
   // cannot carry a stale crosshair onto another app's screen.
-  if(padMode && name!==prevName) setPadMode(false);
+  if((padMode || scrollMode) && name!==prevName) setPointerMode(false);
   if(sheetSection!==null && name!==prevName) sheetClose(false);
   intentional = true;
   if (ws) { try{ ws.onclose=null; ws.close(); }catch(e){} ws=null; }
   intentional = false;
   current = name; LS.set('mux_last', name); markRead(name); syncUrl(name, prevName);
+  if(prevName!==name) threadResetPending=true;
+  if(prevName!==name && typeof onChatSessionChange==='function') onChatSessionChange(prevName||'', name);
   $('#empty').style.display='none';
   clearTermWriteQueue();
   autoFreeze=false; selectMode=false; _frozenBuf=[]; _frozenBytes=0; _frozenLost=false;
@@ -5513,15 +7033,17 @@ function connect(name, isRetry){
   newLines=0; showJump();
   setStatusHtml('busy', `connecting to <span class="name">${esc(name)}</span>&hellip;`);
   renderTabs();
-  // A switch made FROM the conversation surface must stay on it: the whole point of the session chips in
-  // #threadnav is changing session without being ejected into a 200-column grid.
+  // A switch made FROM the conversation surface must stay on it: on a phone the bottom-nav Threads view is
+  // its own view, and on desktop the chat-view class already keeps the grid hidden.
   if(isMobile() && mobileView!=='threads') setMobileView('terminal');
   scheduleViewportFit(0);
   // Drain any already-submitted xterm parser work before resetting for the new tab. A stale callback from
   // the previous session can no longer repaint or restore its viewport after this attachment begins.
   afterTerminalParserDrain(generation, ()=>{
-    if (!isRetry) term.reset();
+    const hadResetPending = threadResetPending;
+    if (!isRetry || hadResetPending) term.reset();
     resetTerminalSurface();
+    threadResetPending = false;
     mouseGuard.reset(prevName === name);   // same session keeps the modes its app already armed; a
                                            // different session starts clean (see reset() for why)
     if(prevName !== name){
@@ -5531,8 +7053,8 @@ function connect(name, isRetry){
       _gridBusy=null; if(_takeTimer){ clearTimeout(_takeTimer); _takeTimer=null; }
       // The accumulated conversation is kept PER SESSION and survives a switch. Deleting it here meant a
       // round trip A -> B -> A lost A's history, even though the turns really happened and the terminal
-      // still holds them. The record is bounded (400 messages / 400k chars) and the renderer starts from
-      // an empty surface per session, so keeping it costs memory, not correctness.
+      // still holds them. The record is bounded (2,000 messages / 1M chars, matching the relay store) and
+      // the renderer windows large histories, so keeping it costs memory, not correctness.
     }
     // A SWITCH IS A NEW SCREEN. The per-session grid state and the "this surface is already painted"
     // latch both belong to the session they were measured on. Carrying them over meant the new tab's
@@ -5565,7 +7087,11 @@ function connect(name, isRetry){
     if(seed){ lastViewportReport=seed.cols+'x'+seed.rows; lastViewportReportSocket=sock; }
     // setStatusHtml, not setStatus: r.3.8 was written against the pre-rename helper, and setStatus sets
     // textContent — it would render this markup as literal text. Its inputQueue.reconnect() is kept.
-    sock.onopen = () => { if(!fresh()) return; reconnectDelay=1000; setStatusHtml('live', `<span class="name">${esc(name)}</span> &middot; live`); scheduleViewportFit(0); term.focus();
+    sock.onopen = () => { if(!fresh()) return; reconnectDelay=1000; setStatusHtml('live', `<span class="name">${esc(name)}</span> &middot; live`); scheduleViewportFit(0);
+      // A (re)connect must not steal the soft keyboard from an open sheet: the Type prompt bar owns focus
+      // while the sheet is open, and moving it to the terminal here is what sent typed keys into the
+      // session instead of the prompt on a live relay (the socket opens asynchronously, after the tap).
+      if(sheetSection===null && !sheetEditable()) term.focus();
       // Fresh socket => fresh signing channel. The queue opens+verifies its own channel.accept and attach
       // replay before it flushes anything; the old channel id and its sequence are burned, never reused.
       if(inputQueue) inputQueue.reconnect(name).catch(err => flash('Buffered input not flushed: '+(err&&err.message||err)));
@@ -5573,7 +7099,7 @@ function connect(name, isRetry){
     sock.onmessage = e => { if(!fresh()) return;
       if(typeof e.data==='string'){ onControl(e.data); return; }     // control frame: shared window size
       const out = new Uint8Array(e.data);
-      noteSessionOutput(out);   // mouse-mode tracking + leak detection, BEFORE the frozen path can swallow it
+      noteSessionOutput(out, name);   // mouse-mode tracking + leak detection, BEFORE the frozen path can swallow it
       if(isFrozen()){ bufferFrozenOutput(out); return; }   // FROZEN for selection: buffer output; a repaint would wipe the highlight
       const wasBottom=atBottom(); enqueueTermWrite(out); muxInstrPaint(); markReadLive();
       // The conversation view reads the buffer, and xterm pauses painting while #term is hidden, so the
@@ -6547,7 +8073,12 @@ function wireQuickKeys(){
   btn.addEventListener('click', ev=>{
     ev.preventDefault();
     if(sheetSection!==null) sheetClose();
-    else sheetShow(LS.get('mux_sheet_section','type'));
+    // The keyboard button always opens Type (the prompt bar, keyboard up). Opening the section that was
+    // open LAST made the button land on Keys/Scroll/Pointer after any earlier visit there (the pad's ⌨
+    // chip opens Pointer, the nav Keys button opens Keys) - a panel with no keyboard, no focused prompt,
+    // which reads as "the keyboard button did not open the keyboard". The sheet's own tabs still switch
+    // between all four sections, and they remember nothing across a close.
+    else sheetShow('type');
   });
   document.addEventListener('touchstart', ev=>{
     if(ev.target.closest && ev.target.closest('#sheetbtn')) markActive();
@@ -6596,12 +8127,11 @@ function sheetSetSection(section){
 function sheetShow(section){
   if(!isMobile()) return false;
   if(!['type','keys','scroll','pointer'].includes(section)) section='type';
-  if(padMode) setPadMode(false);                       // one popup ever
+  if(padMode || scrollMode) setPointerMode(false);     // one popup ever
   if(sheetSection===section) return true;
   if(mobileView!=='terminal') setMobileView('terminal');
   const first = sheetSection===null;
   sheetSection=section;
-  LS.set('mux_sheet_section', section);
   const app=$('#app'), sh=$('#actionsheet');
   app.classList.add('sheet-open');
   sh.hidden=false;
@@ -6635,6 +8165,11 @@ function sheetPointer(){
   // layout turn for the new surface.
   sheetClose(false);
   setPadMode(true);
+}
+function sheetScrollGo(){
+  // Same hand-off for Scroll mode (left scroll wheel, right mouse).
+  sheetClose(false);
+  setScrollMode(true);
 }
 function sheetModsRow(row){
   row.innerHTML='';
@@ -6738,6 +8273,7 @@ function wireSheet(){
     if(b.id==='sheetclose' || b.id==='sheetgrab'){ ev.preventDefault(); sheetClose(); return; }
     if(b.dataset.scroll){ ev.preventDefault(); sheetScroll(b.dataset.scroll); return; }
     if(b.id==='sheetpointergo'){ ev.preventDefault(); sheetPointer(); return; }
+    if(b.id==='sheetscrollgo'){ ev.preventDefault(); sheetScrollGo(); return; }
     if(b.id==='sheetsend'){ ev.preventDefault(); Promise.resolve(sheetSend(false)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
     if(b.id==='sheetsendenter'){ ev.preventDefault(); Promise.resolve(sheetSend(true)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
   });
@@ -6760,11 +8296,18 @@ function wireSheet(){
       ? 'The wheel goes to the app at the pointer when it has armed the mouse; otherwise this device scrolls.'
       : 'Scrolling stays on this device unless the app has taken the mouse and this box is ticked.';
   });
-  // A hardware Escape outside an editable field is a plain way out of the sheet. While typing it is the
-  // app's key (the textarea handler above), never a double-action close.
+  // A hardware Escape outside an editable field. On the KEYS section the sheet IS the session's keyboard,
+  // so Escape is the app's key exactly as it is while typing (HAR-54): it sends one ESC byte and the sheet
+  // stays open. On the other sections (Scroll, Pointer) it stays a plain way out of the sheet.
+  // A MODAL owns Escape: an open copy view / dialog / inert #app (the overlays set inert without closing the
+  // sheet) keep their own Escape - never send ESC into a background PTY and never stop their close.
   document.addEventListener('keydown', e=>{
     if(sheetSection===null || e.key!=='Escape') return;
     if(sheetEditable()) return;                 // the textarea / terminal owns this Escape
+    var appEl=$('#app'), copyEl=$('#copyview');
+    if((appEl && appEl.inert) || (copyEl && !copyEl.hidden) || document.querySelector('dialog[open]')) return;
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;   // an IME / modified Escape is not the app's Esc
+    if(sheetSection==='keys'){ e.preventDefault(); e.stopPropagation(); clearMods(); send('i','\x1b'); markActive(); return; }
     e.preventDefault(); e.stopPropagation(); sheetClose();
   }, true);
   buildSheetKeys();

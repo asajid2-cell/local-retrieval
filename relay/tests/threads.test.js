@@ -450,3 +450,198 @@ test('picker extraction works for non-first selection and alternate-screen menus
   const footer = T.inspectScreen(LIVE_FOOTER, 'normal');
   assert.match(footer.chrome.footerTasks, /171 tasks/);
 });
+
+test('transcriptMessages orders pages oldest-first, carries wire kinds/ordinals, and flags compactions', () => {
+  const T = load();
+  // Page 1 is newest; page 2 holds older messages. Ordinals are file line indexes and must key the ids.
+  const pages = [
+    { page: 1, pages: 2, fetchId: 'f1', messages: [
+      { role: 'assistant', text: 'after compaction', ts: 2000, ordinal: 12 },
+      { role: 'system', text: 'Conversation compacted', ts: 500, ordinal: 10, kind: 'compaction_boundary' },
+    ] },
+    { page: 2, pages: 2, fetchId: 'f1', messages: [
+      { role: 'user', text: 'before compaction', ts: 1000, ordinal: 1 },
+      { role: 'user', text: 'This session is being continued from a previous conversation that ran out of context.',
+        ts: 1500, ordinal: 11, kind: 'compaction_summary' },
+      { role: 'tool', text: 'tool output', ts: 1600, ordinal: 13 },
+    ] },
+    // A page from a different fetch generation must never be mixed into this view.
+    { page: 2, pages: 2, fetchId: 'f2', messages: [{ role: 'user', text: 'stale generation', ordinal: 99 }] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.kind), [
+    'user', 'compaction_summary', 'tool', 'compaction_boundary', 'assistant',
+  ]);
+  assert.deepEqual(Array.from(out, m => m.id), ['o1', 'o11', 'o13', 'o10', 'o12']);
+  assert.equal(out[1].text, 'This session is being continued from a previous conversation that ran out of context.');
+  assert.ok(!out.some(m => m.text === 'stale generation'), 'other fetch generation must be dropped');
+});
+
+test('transcriptMessages recognises legacy compaction text without wire kind/ordinal and keeps id ordering stable', () => {
+  const T = load();
+  const pages = [
+    { page: 1, pages: 1, messages: [
+      { role: 'system', text: 'context compacted' },
+      { role: 'user', text: 'This session is being continued from a previous conversation.' },
+      { role: 'human', text: 'hello' },
+      { role: 'weird', text: 'note' },
+      { role: 'assistant', text: '   ' },
+    ] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.kind), ['compaction_boundary', 'compaction_summary', 'user', 'other']);
+  assert.equal(out[0].text, 'context compacted');
+  assert.equal(out[2].role, 'user', 'human normalizes to user');
+  assert.ok(out.every(m => m.id), 'every message carries a stable id');
+  assert.equal(T.transcriptMessages([]).length, 0);
+});
+
+test('transcriptMessages prefers ordinals, ignores zero/empty timestamps, and drops pages missing the fetch generation', () => {
+  const T = load();
+  const pages = [
+    { page: 1, pages: 1, fetchId: 'f1', messages: [
+      { role: 'assistant', text: 'second by ordinal', ts: 0, ordinal: 2 },
+      { role: 'user', text: 'first by ordinal', ts: '', ordinal: 1 },
+      { role: 'assistant', text: 'third with bad ordinal string', ts: 500, ordinal: '' },
+    ] },
+    { page: 1, pages: 1, fetchId: '', messages: [{ role: 'user', text: 'missing generation page' }] },
+  ];
+  const out = T.transcriptMessages(pages);
+  assert.deepEqual(Array.from(out, m => m.text), [
+    'first by ordinal', 'second by ordinal', 'third with bad ordinal string',
+  ]);
+  assert.deepEqual(Array.from(out, m => m.id), ['o1', 'o2', 'p1i2']);
+  assert.equal(out[0].ts, null, 'empty ts is null, not coerced to 0');
+  assert.equal(out[1].ts, null, 'zero ts from the bridge is a missing timestamp');
+  assert.equal(out[2].ordinal, null, 'empty ordinal string is not ordinal 0');
+});
+
+test('HAR-56 live capture: footer chrome, peer boundary, wrap padding, and transient status', () => {
+  const T = load();
+  const cap = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+  const screen = T.inspectScreen(cap.rows, 'normal', cap.cols);
+  const msgs = screen.messages;
+  assert.ok(!msgs.some(m => /\bin\s*·\s*\d+(?:\.\d+)?k?\s+out\s*·\s*context\s+\d/.test(m.text)),
+    'gateway telemetry footer is chrome, not a message body');
+  assert.ok(msgs.some(m => m.role === 'peer' && /^→ Peer request from Leaf 34/.test(m.text)),
+    'the peer request header starts its own peer message instead of being glued to the thought above');
+  assert.ok(msgs.every(m => !m.text.startsWith(' '.repeat(100))), 'wrapped rows never inherit whitespace-only row padding');
+  const active = msgs.filter(m => /✽ Nebulizing…/.test(m.text));
+  assert.equal(active.length, 1, 'the active spinner is one live status frame');
+  assert.equal(T.isTransientSpinner(active[0]), true, 'and is dropped from accumulated history');
+  assert.match(screen.chrome.spinner || '', /Nebulizing/);
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Nebulizing… (49s · ↓ 2.2k tokens · thinking with high effort)' }), true);
+  assert.equal(T.classify('* Pontificating…     28      74 0').kind, 'status',
+    'ASCII-star animated TUI spinner is a status row, not a markdown bullet');
+  assert.equal(T.classify('· Pontificating…     28      74 0').kind, 'status',
+    'middle-dot animated TUI spinner is a status row');
+  assert.equal(T.classify('* Note: plain markdown bullet').kind, 'body',
+    'ordinary markdown bullet without an immediate activity ellipsis stays body');
+  assert.equal(T.classify('* Note… this is a substantive warning').kind, 'body',
+    'markdown warning with ellipsis is not spinner chrome');
+  assert.equal(T.classify('* Estimate… the total is $42').kind, 'body',
+    'markdown sentence containing the word total is not spinner chrome');
+  assert.equal(T.classify('* Note… the total cost is $500').kind, 'body',
+    'markdown sentence with a dollar total is not spinner chrome');
+  assert.equal(T.classify('* Wait... let me check').kind, 'body',
+    'markdown ellipsis bullet is preserved as content');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Estimate… the total is $42' }), false,
+    'substantive markdown sentence is never transient spinner content');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Working…\n\n42' }), false,
+    'numeric-only continuation content immediately under a spinner is preserved');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Pontificating…     28      74 0' }), true,
+    'animated TUI spinner with redraw counter remnants is transient');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✶ Pontificating…    41    6 1\n\n\n\n\n\n0' }), true,
+    'animated TUI spinner with ornament-only continuation fragments is transient');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '* Waddling…\n\n\n\n\n\n1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 84.2m total' }), true,
+    'trimmed telemetry remainder under a spinner does not make it substantive');
+  assert.equal(T.isGatewayFooterRow('    headarch    7 archive-server · … 13 babyboy · working    9'), true,
+    'live leaf/fleet footer row with a leading matriarch name is chrome');
+  assert.equal(T.isGatewayFooterRow('    7 archive-server · … 13 babyboy · working 16 choralus-neon · … 22 webboy · asleep 10'), true,
+    'live leaf/fleet footer row with numbered leaves is chrome');
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✻ Brewed for 2m 37s' }), false);
+  assert.equal(T.isTransientSpinner({ role: 'status', text: '✽ Nebulizing… (49s)\n\n→ Peer reply from Leaf 19: real content' }), false,
+    'a spinner carrying absorbed real body text is not transient');
+  const activeThought = { role: 'thought', text: '∴ Thinking… 4s · ~422 tokens\n\nVerified: zip matches.' };
+  const tickThought = { role: 'thought', text: '∴ Thinking… 6s · ~510 tokens\n\nVerified: zip matches.' };
+  assert.equal(T.canonicalKey(activeThought), T.canonicalKey(tickThought), 'thought timer/token counters do not change identity');
+  assert.equal(screen.messages[0].clipped, true, 'the captured top fragment carries explicit clipped metadata');
+  const unled = T.inspectScreen([row('  A genuine unled paragraph with no clipping marker.', false, 0)], 'normal');
+  assert.ok(!unled.messages[0].clipped, 'role text without a clipping marker is not marked clipped');
+});
+
+test('HAR-56 quoted telemetry is preserved mid-screen and at the bottom inside a real message', () => {
+  const T = load();
+  const rows = [
+    row('⏺ Here is the telemetry you asked about:', false, 0),
+    row('  Please explain 12 in · 13 out · context 1k/2k (50%)', false, 1),
+    row('', false, 2),
+    row('⏺ Second answer:', false, 3),
+    row('  Please explain 12 in · 13 out · context 1k/2k (50%)', false, 4),
+  ];
+  const screen = T.inspectScreen(rows, 'normal');
+  const text = screen.messages.map(m => m.text).join('\n');
+  assert.equal((text.match(/Please explain 12 in · 13 out · context 1k\/2k \(50%\)/g) || []).length, 2,
+    'quoted telemetry in message bodies survives the bottom chrome gate');
+  assert.equal(T.isGatewayFooterRow('  Please explain 12 in · 13 out · context 1k/2k (50%)'), false,
+    'the telemetry regex is anchored to the chrome-row shape, not an unanchored substring');
+  const footer = '                                                              gh    3    1.3k in · 453 out · context 242.9k/450k (54%) · 207.1k left · 122.7 tok/s 38.3m total';
+  assert.equal(T.isGatewayFooterRow(footer), true, 'the real right-aligned full footer shape is chrome');
+  const exactQuoted = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1),
+    row(footer, false, 2),
+  ];
+  const quotedScreen = T.inspectScreen(exactQuoted, 'normal');
+  assert.ok(quotedScreen.messages.some(m => /context 242\.9k\/450k/.test(m.text)),
+    'exact-shaped quoted telemetry separated by one blank paragraph in a real message is preserved');
+  const realWidget = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1), row('', false, 2), row('', false, 3),
+    row(footer, false, 4),
+  ];
+  const widgetScreen = T.inspectScreen(realWidget, 'normal');
+  assert.ok(!widgetScreen.messages.some(m => /context 242\.9k\/450k/.test(m.text)),
+    'the real footer in the multi-blank bottom widget band is chrome');
+  const twoLineWidget = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1), row('', false, 2), row('', false, 3),
+    row(footer, false, 4),
+    row('    · working    16 choralus-neon · … 22 webboy', false, 5),
+  ];
+  const twoScreen = T.inspectScreen(twoLineWidget, 'normal');
+  assert.ok(!twoScreen.messages.some(m => /context 242\.9k\/450k|choralus-neon/.test(m.text)),
+    'a contiguous multi-row footer/fleet block is dropped as one chrome run');
+  const colZeroStats = [
+    row('⏺ Answer:', false, 0),
+    row('', false, 1), row('', false, 2), row('', false, 3),
+    row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 84.2m total', false, 4),
+    row('· working', false, 5),
+  ];
+  const colZeroScreen = T.inspectScreen(colZeroStats, 'normal');
+  assert.ok(!colZeroScreen.messages.some(m => /context 369k\/450k|working/.test(m.text)),
+    'trimmed/column-0 telemetry and fleet tail in the bottom widget band are chrome');
+  assert.equal(T.isGatewayFooterRow('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 42s total'), true);
+  assert.equal(T.isGatewayFooterRow('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 1h 05m total'), true);
+  const fullRows = [row('⏺ Answer:', false, 0)];
+  for (let i = 1; i < 29; i++) fullRows.push(row('  substantive answer line ' + i, false, i));
+  fullRows.push(row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 42s total', false, 29));
+  const fullScreen = T.inspectScreen(fullRows, 'normal', 80);
+  assert.ok(fullScreen.messages.some(m => /context 369k\/450k/.test(m.text)),
+    'a single adjacent telemetry-shaped line in a tall answer is preserved as quoted content');
+  const fullRows2 = [row('⏺ Answer:', false, 0)];
+  for (let i = 1; i < 28; i++) fullRows2.push(row('  substantive answer line ' + i, false, i));
+  fullRows2.push(row('1.2k in · 398 out · context 369k/450k (82%) · 81k left · 222.7 tok/s 1h 05m total', false, 28));
+  fullRows2.push(row('· working', false, 29));
+  const fullScreen2 = T.inspectScreen(fullRows2, 'normal', 80);
+  assert.ok(!fullScreen2.messages.some(m => /context 369k\/450k|working/.test(m.text)),
+    'full-screen 2-line footer block adjacent to content is still chrome (multi-row evidence)');
+});
+
+test('HAR-56 canonical keys use full substantive content, not a 120-char prefix', () => {
+  const T = load();
+  const prefix = 'x'.repeat(130);
+  const a = { role: 'assistant', text: '● ' + prefix + ' ALPHA ending' };
+  const b = { role: 'assistant', text: '● ' + prefix + ' BETA ending' };
+  assert.notEqual(T.canonicalKey(a), T.canonicalKey(b), 'messages sharing a long prefix remain distinct');
+});

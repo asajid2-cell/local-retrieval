@@ -515,9 +515,10 @@ internal sealed class TeeEngine : IDisposable
     private void InputWriterLoop()
     {
         var translator = new Win32InputTranslator();
-        // Rids whose bytes include a prefix still held by the translator; their "reached the child" ack is
-        // owed once that prefix is actually written, not when it was first seen.
-        var deferred = new List<string?>();
+        // Items whose bytes include a prefix still held by the translator; their "reached the child" ack
+        // is owed once that prefix is actually written, not when it was first seen. Keep the item (not
+        // just the rid) so the link's per-connection receipt token travels with the deferred ack.
+        var deferred = new List<InputItem>();
         try
         {
             while (true)
@@ -543,18 +544,21 @@ internal sealed class TeeEngine : IDisposable
                 catch
                 {
                     NotifyDeferred(deferred, false);
-                    _input.NotifyWritten(item.Rid, false);
+                    _input.NotifyWritten(item.Rid, false, item.ReceiptToken);
                     throw;
                 }
 
                 if (translator.HasPending)
                 {
-                    if (item.Rid is not null) deferred.Add(item.Rid);
+                    if (item.Rid is not null) deferred.Add(item);
                 }
                 else
                 {
+                    // The ack means "these bytes reached the child", which is the only claim muxd's
+                    // write_confirmed can honestly make. Answering at enqueue time would let a remote
+                    // sender believe a keystroke landed when the child had already gone away.
                     NotifyDeferred(deferred, true);
-                    _input.NotifyWritten(item.Rid, true);
+                    _input.NotifyWritten(item.Rid, true, item.ReceiptToken);
                 }
             }
 
@@ -572,10 +576,10 @@ internal sealed class TeeEngine : IDisposable
         }
     }
 
-    private void NotifyDeferred(List<string?> rids, bool ok)
+    private void NotifyDeferred(List<InputItem> items, bool ok)
     {
-        foreach (var rid in rids) _input.NotifyWritten(rid, ok);
-        rids.Clear();
+        foreach (var item in items) _input.NotifyWritten(item.Rid, ok, item.ReceiptToken);
+        items.Clear();
     }
 
     // ---- waiter ---------------------------------------------------------------------------------

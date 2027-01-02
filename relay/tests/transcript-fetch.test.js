@@ -215,11 +215,16 @@ test('transcriptfetch enqueues read-only, needs sessionId + a principal envelope
     assert.equal(ok.body.status, 'pending');
     const failing = await enqueueFetch(h, 's-beta');
     assert.equal(failing.status, 200);
+    const older = await enqueueFetch(h, 's-gamma', { before: 12 });
+    assert.equal(older.status, 200);
 
     const leased = await leaseCommands(h);
     const alpha = leased.find(c => c.id === ok.body.id);
     const beta = leased.find(c => c.id === failing.body.id);
-    assert.ok(alpha && beta, 'both transcriptfetch commands lease');
+    const gamma = leased.find(c => c.id === older.body.id);
+    assert.ok(alpha && beta && gamma, 'all transcriptfetch commands lease');
+    assert.equal(gamma.before, 12, 'the older-history cursor rides the lease to the PC bridge');
+    await ackLeased(h, gamma, { ok: false });
     assert.equal(alpha.type, 'transcriptfetch');
     assert.equal(alpha.replayPolicy, 'read-only');
     assert.equal(alpha.sessionId, 's-alpha');
@@ -350,6 +355,15 @@ test('a page for a session nobody requested is refused, and bad shapes are rejec
       [pageBody(sessionId, 1, 1, 'nope'), /messages must be an array/],
       [pageBody(sessionId, 1, 1, [{ text: 'no role' }]), /role/],
       [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ts: 'soon' }]), /ts must be numeric/],
+      [{ ...pageBody(sessionId, 1, 1, []), truncated: 'yes' }, /truncated must be a boolean/],
+      [{ ...pageBody(sessionId, 1, 1, []), totalMessages: -1 }, /totalMessages must be a non-negative integer/],
+      [{ ...pageBody(sessionId, 1, 1, []), totalMessages: '2' }, /totalMessages must be a non-negative integer/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', kind: 'Bad Kind' }]), /kind must be a short/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 'first' }]), /ordinal must be a non-negative integer/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: -1 }]), /ordinal must be a non-negative integer/],
+      [pageBody(sessionId, 1, 1, [{ role: 'user', text: 'x', ordinal: 1.5 }]), /ordinal must be a non-negative integer/],
+      [{ ...pageBody(sessionId, 1, 1, []), before: -1 }, /before must be a non-negative integer/],
+      [{ ...pageBody(sessionId, 1, 1, []), before: '5' }, /before must be a non-negative integer/],
     ];
     for (const [body, pattern] of bad) {
       const res = await pushPage(h, sessionId, body);
@@ -357,6 +371,137 @@ test('a page for a session nobody requested is refused, and bad shapes are rejec
       assert.match(res.body.error, pattern);
     }
     assert.equal((await h.request('GET', `/api/transcripts/${sessionId}`)).status, 404);
+  });
+});
+
+test('transcript pages carry additive role/kind/ordinal/truncated metadata through the store', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-meta';
+    assert.equal((await enqueueFetch(h, sessionId)).status, 200);
+    const pushed = await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [
+        { role: 'user', text: 'before', ordinal: 0, kind: 'user' },
+        { role: 'system', text: 'Conversation compacted', ordinal: 7, kind: 'compaction_boundary' },
+        { role: 'user', text: 'summary of earlier work', ordinal: 8, kind: 'compaction_summary' },
+        { role: 'assistant', text: 'after', ordinal: 9 },
+      ]),
+      truncated: true,
+      before: 7,
+      totalMessages: 12,
+    });
+    assert.equal(pushed.status, 200, pushed.text);
+    const got = await h.json('GET', `/api/transcripts/${sessionId}`);
+    assert.equal(got.truncated, true);
+    assert.equal(got.before, 7);
+    assert.equal(got.totalMessages, 12);
+    assert.deepEqual(got.messages, [
+      { role: 'user', text: 'before', ordinal: 0, kind: 'user' },
+      { role: 'system', text: 'Conversation compacted', ordinal: 7, kind: 'compaction_boundary' },
+      { role: 'user', text: 'summary of earlier work', ordinal: 8, kind: 'compaction_summary' },
+      { role: 'assistant', text: 'after', ordinal: 9 },
+    ]);
+    // Legacy pages without the additive fields stay readable with safe defaults.
+    const legacyId = 's-legacy';
+    assert.equal((await enqueueFetch(h, legacyId)).status, 200);
+    assert.equal((await pushPage(h, legacyId, pageBody(legacyId, 1, 1, [{ role: 'assistant', text: 'old bridge' }]))).status, 200);
+    const legacy = await h.json('GET', `/api/transcripts/${legacyId}`);
+    assert.equal(legacy.truncated, false);
+    assert.equal(legacy.before, 0);
+    assert.equal(legacy.totalMessages, 0);
+    assert.deepEqual(legacy.messages, [{ role: 'assistant', text: 'old bridge' }]);
+  });
+});
+
+test('older-history pagination batches stay in a side slot and never overwrite the latest capture', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-pages';
+    const head = await enqueueFetch(h, sessionId);
+    assert.equal(head.status, 200);
+    const [headLease] = await leaseCommands(h);
+    const wrongFetch = await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'cross-contaminated page' }]),
+      fetchId: 'another-command',
+    }, { [BRIDGE_HEADER]: headLease.bridgeToken });
+    assert.equal(wrongFetch.status, 409, 'page fetchId must match the command behind its bridge token');
+    assert.match(wrongFetch.body.error, /fetchId does not match/);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'newest head message', ordinal: 9 }]),
+      fetchId: head.body.id, truncated: true, before: 5, totalMessages: 10,
+    }, { [BRIDGE_HEADER]: headLease.bridgeToken })).status, 200);
+
+    const older = await enqueueFetch(h, sessionId, { before: 5, intentId: 'older-batch-1' });
+    assert.equal(older.status, 200);
+    const leases = await leaseCommands(h);
+    const olderLease = leases.find(c => c.id === older.body.id);
+    assert.equal(olderLease.before, 5);
+    // A newer head command is pending while the older command's in-flight page lands: the token +
+    // fetchId still bind the upload to the older command and its side slot, never the newer head.
+    const nextHead = await enqueueFetch(h, sessionId, { intentId: 'next-head-command' });
+    assert.equal(nextHead.status, 200);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'user', text: 'oldest side message', ordinal: 1 }]),
+      fetchId: older.body.id, truncated: false, before: 0, totalMessages: 10,
+    }, { [BRIDGE_HEADER]: olderLease.bridgeToken })).status, 200);
+
+    const latest = await h.json('GET', `/api/transcripts/${sessionId}`);
+    assert.equal(latest.messages[0].text, 'newest head message', 'default GET still serves the latest head');
+    assert.equal(latest.before, 5);
+    assert.equal(latest.truncated, true);
+    assert.equal(latest.requestedBefore, 0);
+    const side = await h.json('GET', `/api/transcripts/${sessionId}?fetchId=${encodeURIComponent(older.body.id)}`);
+    assert.equal(side.messages[0].text, 'oldest side message');
+    assert.equal(side.before, 0);
+    assert.equal(side.truncated, false);
+    assert.equal(side.requestedBefore, 5);
+  });
+});
+
+test('default GET never serves a side batch when no head capture exists', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-sideonly';
+    const older = await enqueueFetch(h, sessionId, { before: 5, intentId: 'side-only' });
+    assert.equal(older.status, 200);
+    const [lease] = await leaseCommands(h);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'user', text: 'side only', ordinal: 1 }]),
+      fetchId: older.body.id, truncated: false, before: 0,
+    }, { [BRIDGE_HEADER]: lease.bridgeToken })).status, 200);
+    assert.equal((await h.request('GET', `/api/transcripts/${sessionId}`)).status, 404,
+      'a side batch must never masquerade as the latest head capture');
+    const side = await h.json('GET', `/api/transcripts/${sessionId}?fetchId=${encodeURIComponent(older.body.id)}`);
+    assert.equal(side.messages[0].text, 'side only');
+  });
+});
+
+test('a delayed upload from an older head command cannot replace a newer head capture', async () => {
+  await withHarness(async h => {
+    const sessionId = 's-outoforder';
+    const a = await enqueueFetch(h, sessionId, { intentId: 'head-a' });
+    assert.equal(a.status, 200);
+    const [leaseA] = await leaseCommands(h);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 2, [{ role: 'assistant', text: 'head A page 1', ordinal: 1 }]),
+      fetchId: a.body.id, truncated: true, before: 2, totalMessages: 4,
+    }, { [BRIDGE_HEADER]: leaseA.bridgeToken })).status, 200);
+    await sleep(5);
+    const b = await enqueueFetch(h, sessionId, { intentId: 'head-b' });
+    assert.equal(b.status, 200);
+    const leases = await leaseCommands(h);
+    const leaseB = leases.find(c => c.id === b.body.id);
+    assert.equal((await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 1, 1, [{ role: 'assistant', text: 'head B newer capture', ordinal: 9 }]),
+      fetchId: b.body.id, truncated: false, before: 0, totalMessages: 1,
+    }, { [BRIDGE_HEADER]: leaseB.bridgeToken })).status, 200);
+    const late = await pushPage(h, sessionId, {
+      ...pageBody(sessionId, 2, 2, [{ role: 'user', text: 'head A late page', ordinal: 1 }]),
+      fetchId: a.body.id, truncated: true, before: 2, totalMessages: 4,
+    }, { [BRIDGE_HEADER]: leaseA.bridgeToken });
+    assert.equal(late.status, 409, 'an older head command must not roll back a newer published head');
+    assert.match(late.body.error, /stale head transcript upload/);
+    const latest = await h.json('GET', `/api/transcripts/${sessionId}`);
+    assert.equal(latest.messages[0].text, 'head B newer capture');
+    assert.equal(latest.fetchId, b.body.id);
+    assert.equal((await h.request('GET', `/api/transcripts/${sessionId}?fetchId=${encodeURIComponent(a.body.id)}`)).status, 404);
   });
 });
 

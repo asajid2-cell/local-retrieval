@@ -215,45 +215,55 @@ test('the visual viewport resize handler applies the keyboard-shrunk viewport an
 
 // This clause originally REQUIRED a visualViewport 'scroll' listener calling applyViewport, for the
 // iOS shift. Shipping it froze the terminal: applyViewport re-measures the grid, ordinary page
-// scrolling fires 'scroll', and every scroll became a PTY resize. The contract was wrong, so it is
-// inverted here rather than deleted — the regression must stay pinned.
-test('viewport re-measurement is never wired to visual viewport scrolling', () => {
+// scrolling fires 'scroll', and every scroll became a PTY resize. The contract was wrong, so it was
+// inverted. Reopened HAR-53 refined it: on a live session the keyboard can present with only a pan
+// ('scroll', no 'resize'), so a scroll listener must re-read the keyboard GEOMETRY (updateKeyboardInset
+// + the coalesced re-anchor check) while still never re-measuring the grid.
+test('visual viewport scrolling re-reads the keyboard geometry and never re-measures the grid', () => {
   const impact = 'every page scroll would re-measure the grid and storm the PTY with resizes, freezing the terminal';
-  // Asserted against the source directly: visualViewportListeners() requires at least one match, so
-  // it cannot express absence.
-  const registered = /(?:window\s*\.\s*)?visualViewport\s*(?:\.|\?\.)\s*addEventListener\s*\(\s*['"]scroll['"]/.test(source);
-  assert.equal(registered, false, `${impact}: a visualViewport 'scroll' listener is registered`);
+  const handlers = visualViewportListeners('scroll', impact);
+  assert.ok(handlers.length > 0, `${impact}: a pan-only keyboard sample is never read`);
+  for (const handler of handlers) {
+    assert.equal(/applyViewport\s*\(/.test(handler), false, `${impact}: a visualViewport 'scroll' listener calls applyViewport`);
+    assert.equal(/scheduleViewportFit\s*\(/.test(handler), false, `${impact}: a visualViewport 'scroll' listener schedules a grid re-measure`);
+    assert.ok(/updateKeyboardInset\s*\(/.test(handler), `${impact}: the scroll listener must re-read the keyboard geometry`);
+  }
 });
 
 // Also inverted from the original contract, same reason as the scroll clause: compensating for the
 // iOS offset by growing the app made the document scrollable, which is what let the scroll storm
 // start. The height assignment is the part that actually fixes the keyboard, and it is pinned here.
-test('applyViewport sets the keyboard-shrunk height without offsetting the document', () => {
+// Reopened HAR-53 moved the one writer of #app's height into syncShellHeight so EVERY geometry sample
+// (resize, pan-only scroll, re-anchor callbacks) sizes the shell, not only the resize path.
+test('applyViewport sizes the shell to the keyboard-shrunk height without offsetting the document', () => {
   const impact = 'the composer will sit under the keyboard, or the app will grow the document and re-enter on scroll';
   const apply = functionSection('applyViewport', impact);
+  const sync = functionSection('syncShellHeight', impact);
+  const both = apply + '\n' + sync;
   const shiftsDocument =
-    /\.\s*style\s*\.\s*(?:marginTop|top|transform)\s*=/.test(apply);
+    /\.\s*style\s*\.\s*(?:marginTop|top|transform)\s*=/.test(both);
   const readsHeight =
-    /(?:\bvisualViewport\b|\bvv\b)\s*\.\s*height\b/.test(apply) ||
-    /\{\s*[^}]*\bheight\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?visualViewport\b/.test(apply);
+    /(?:\bvisualViewport\b|\bvv\b)\s*\.\s*height\b/.test(both) ||
+    /\{\s*[^}]*\bheight\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?visualViewport\b/.test(both);
   const appNames = elementVariableNames('#app');
   const writesAppHeight =
     [...appNames].some(name => new RegExp(
       `\\b${escapeRegExp(name)}\\s*\\.\\s*style\\s*\\.\\s*height\\s*=`
-    ).test(apply)) ||
-    /(?:\$\(\s*['"]#app['"]\s*\)|document\s*\.\s*getElementById\s*\(\s*['"]app['"]\s*\)|document\s*\.\s*querySelector\s*\(\s*['"]#app['"]\s*\))\s*\.\s*style\s*\.\s*height\s*=/.test(apply);
+    ).test(both)) ||
+    /(?:\$\(\s*['"]#app['"]\s*\)|document\s*\.\s*getElementById\s*\(\s*['"]app['"]\s*\)|document\s*\.\s*querySelector\s*\(\s*['"]#app['"]\s*\))\s*\.\s*style\s*\.\s*height\s*=/.test(both);
 
   assert.equal(shiftsDocument, false, `${impact}: applyViewport moves the app with marginTop/top/transform`);
-  assert.ok(readsHeight, `${impact}: applyViewport no longer reads the visual viewport height`);
-  assert.ok(writesAppHeight, `${impact}: applyViewport no longer assigns the visible height to #app`);
+  assert.ok(/syncShellHeight\s*\(/.test(apply), `${impact}: applyViewport must size the shell through syncShellHeight`);
+  assert.ok(readsHeight, `${impact}: applyViewport/syncShellHeight no longer reads the visual viewport height`);
+  assert.ok(writesAppHeight, `${impact}: applyViewport/syncShellHeight no longer assigns the visible height to #app`);
 });
 
-test('applyViewport memoises its viewport DOM write during continuous keyboard animation', () => {
+test('the shell height write is memoised during continuous keyboard animation', () => {
   const impact = 'keyboard animation will cause needless DOM writes and visible input jank';
-  const apply = functionSection('applyViewport', impact);
-  const write = apply.search(/\.\s*style\s*\.\s*(?:height|top)\s*=/);
-  assert.notEqual(write, -1, `${impact}: applyViewport has no tracked viewport style write`);
-  const beforeWrite = apply.slice(0, write);
+  const sync = functionSection('syncShellHeight', impact);
+  const write = sync.search(/\.\s*style\s*\.\s*(?:height|top)\s*=/);
+  assert.notEqual(write, -1, `${impact}: syncShellHeight has no tracked viewport style write`);
+  const beforeWrite = sync.slice(0, write);
   const rememberedValue = /\b_?(?:last|prev|previous|cached|memo(?:ized)?)\w*\b/;
   const comparesRememberedValue =
     new RegExp(`${rememberedValue.source}\\s*(?:===|!==|==|!=)\\s*[A-Za-z_$][\\w$\\.]*`).test(beforeWrite) ||
@@ -263,6 +273,8 @@ test('applyViewport memoises its viewport DOM write during continuous keyboard a
     comparesRememberedValue,
     `${impact}: the style write is not guarded by a comparison with a remembered last value`
   );
+  const apply = functionSection('applyViewport', impact);
+  assert.ok(/syncShellHeight\s*\(/.test(apply), `${impact}: applyViewport must size the shell through syncShellHeight`);
 });
 
 test('buildKeybar delegates focus preservation to the keybar container', () => {
@@ -467,4 +479,75 @@ test('a display-only control never pulls focus into the terminal on a phone', ()
   const ladder = functionSection('cycleSize', 'the size ladder must not open the keyboard');
   assert.match(ladder, /refocusTerminal\(\s*\{\s*ownerTap\s*:\s*true\s*\}\s*\)/,
     'the size chip must hand the tap back rather than focusing the terminal');
+});
+
+// Strip JS comments before matching code tokens, so a comment explaining why something is NOT done never
+// reads as the thing itself.
+function stripJsComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+}
+
+test('the keyboard inset is the visual viewport height loss, never the pan offset', () => {
+  // When the keyboard rises for a field near the bottom - the sheet's prompt bar sits at the bottom of the
+  // page - iOS Safari pans the visual viewport (offsetTop > 0) to reveal it. Counting that pan inside the
+  // inset subtracted it from the height loss, so kb-open never engaged while the prompt bar was being
+  // revealed: the keyboard opened and immediately closed. One helper is the single source of the formula,
+  // consumed by both updateKeyboardInset and applyViewport.
+  const impact = 'a panned visual viewport masks the keyboard inset and kb-open never engages';
+  const inset = stripJsComments(functionSection('keyboardInset', impact));
+  assert.match(inset, /\.height/, `${impact}: the inset must use the visual viewport height`);
+  assert.match(inset, /innerHeight/, `${impact}: the inset must compare against the layout height`);
+  assert.match(inset, /\.scale/, `${impact}: the inset must undo the pinch scale`);
+  assert.doesNotMatch(inset, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  assert.match(inset, /_vvBaseH/, `${impact}: a panned viewport is measured against the unpanned layout height (iOS 26.5 shrinks innerHeight by the pan)`);
+  assert.match(inset, /viewportPanned\s*\(/, `${impact}: the pan decides the baseline, never the subtraction`);
+  const upd = stripJsComments(functionSection('updateKeyboardInset', impact));
+  assert.match(upd, /visualViewport/, `${impact}: the inset must read the visual viewport`);
+  assert.match(upd, /noteViewportBase\s*\(/, `${impact}: the unpanned layout height baseline must be kept up to date`);
+  assert.match(upd, /keyboardInset\s*\(/, `${impact}: updateKeyboardInset must consume the shared inset formula`);
+  assert.match(upd, /kb-open/, `${impact}: the inset must drive the kb-open class`);
+  assert.match(upd, /return inset/, `${impact}: updateKeyboardInset must hand the inset to applyViewport (one formula)`);
+  assert.doesNotMatch(upd, /offsetTop/, `${impact}: the visual viewport pan must not be counted as keyboard`);
+  assert.match(upd, /height\s*>\s*0/, `${impact}: a 0-height geometry sample must not read as a keyboard dismissal`);
+  assert.match(upd, /refillReanchor\s*\(/, `${impact}: a valid dismissal refills the re-anchor budget`);
+  assert.match(upd, /viewportPanned\s*\(/, `${impact}: only an unpanned dismissal may refill the re-anchor budget`);
+  const panned = stripJsComments(functionSection('viewportPanned', impact));
+  assert.match(panned, /offsetTop/, `${impact}: the pan is detected from offsetTop/scrollY`);
+  const base = stripJsComments(functionSection('noteViewportBase', impact));
+  assert.match(base, /scale/, `${impact}: a zoomed viewport is never learned as the unpanned baseline`);
+  assert.match(base, /viewportPanned\s*\(/, `${impact}: a panned innerHeight is never learned as the baseline`);
+  const refill = stripJsComments(functionSection('refillReanchor', impact));
+  assert.match(refill, /clearTimeout/, `${impact}: a dismissal drops a pending retry timer`);
+  assert.match(refill, /cancelAnimationFrame/, `${impact}: a dismissal drops a pending check frame`);
+  assert.ok(source.indexOf('const REANCHOR_MAX') < source.indexOf('function updateKeyboardInset'),
+    `${impact}: the re-anchor state must be declared before updateKeyboardInset can touch it`);
+  const apply = stripJsComments(functionSection('applyViewport', impact));
+  assert.match(apply, /updateKeyboardInset\s*\(/, `${impact}: applyViewport must take its inset from updateKeyboardInset`);
+  assert.doesNotMatch(apply, /offsetTop/, `${impact}: applyViewport must not compute a pan-aware inset of its own`);
+});
+
+test('a panned visual viewport is re-anchored with scrollTo, not by moving the app', () => {
+  const impact = 'a panned visual viewport leaves the shell and the focused prompt bar outside the visible window';
+  const apply = stripJsComments(functionSection('applyViewport', impact));
+  assert.match(apply, /reanchorVisualViewport\s*\(/,
+    `${impact}: applyViewport must ask for a re-anchor instead of moving the app`);
+  const ra = stripJsComments(functionSection('reanchorVisualViewport', impact));
+  assert.match(ra, /scrollTo\s*\(\s*0\s*,\s*0\s*\)/, `${impact}: the re-anchor is window.scrollTo(0,0)`);
+  assert.match(ra, /requestAnimationFrame/, `${impact}: the reset runs outside the resize handler`);
+  assert.match(ra, /_reanchorRaf/, `${impact}: pending re-anchors must coalesce into one rAF`);
+  assert.match(ra, /REANCHOR_MAX/, `${impact}: the re-anchor must be bounded per keyboard presentation`);
+  assert.match(ra, /updateKeyboardInset\s*\(/, `${impact}: the reset must re-read the geometry after scrollTo (it answers with a scroll, not a resize)`);
+  const wanted = stripJsComments(functionSection('reanchorWanted', impact));
+  assert.match(wanted, /isMobile\s*\(/, `${impact}: re-anchor is mobile-only`);
+  assert.match(wanted, /\.scale/, `${impact}: a pinch (zoom) is the user's and is never re-anchored`);
+  assert.match(wanted, /viewportPanned\s*\(/, `${impact}: only a panned viewport is re-anchored (same offsetTop/scrollY test as the inset)`);
+  assert.match(wanted, /sheetSection\s*===\s*'type'/, `${impact}: re-anchor covers the Type sheet`);
+  assert.match(wanted, /activeElement\s*===\s*\$\(\s*'#sheettext'\s*\)/, `${impact}: re-anchor covers the focused Type prompt bar`);
+  assert.match(wanted, /mobileView\s*===\s*'threads'/, `${impact}: re-anchor covers the mobile Threads view`);
+  assert.match(wanted, /activeElement\s*===\s*\$\(\s*'#threadinput'\s*\)/, `${impact}: re-anchor covers the focused Threads composer`);
+  assert.doesNotMatch(wanted, /kb-open/, `${impact}: the re-anchor must not wait for kb-open (the pan is Safari's either way)`);
+  for (const [name, code] of [['applyViewport', apply], ['reanchorVisualViewport', ra], ['reanchorWanted', wanted]]) {
+    assert.doesNotMatch(code, /marginTop|style\.top\b|transform|paddingBottom/,
+      `${impact}: ${name} must not move the app with a layout offset hack`);
+  }
 });

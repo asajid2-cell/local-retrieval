@@ -15,6 +15,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 if (typeof global.window === 'undefined') global.window = global;
 require('./public/threads.js');
@@ -22,6 +23,7 @@ const MuxThreads = global.MuxThreads;
 
 const KEEP = 2000;                 // messages retained per leaf
 const KEEP_CHARS = 1000000;        // and a character budget, so a wall of output stays bounded
+const SCHEMA_VERSION = 2;          // v2: shared mergeHistory + sanitized footer/spinner + legacy repair
 const WRITE_DELAY_MS = 1500;       // persistence is debounced per session; the process copy is authoritative
 
 function safeName(name) {
@@ -48,31 +50,143 @@ function createThreadStore(stateDir) {
 
   function fileFor(name) { return path.join(dir, safeName(name) + '.json'); }
 
+  function legacyArchiveFiles(name) {
+    const prefix = safeName(name) + '.legacy-v1';
+    try {
+      return fs.readdirSync(dir).filter(f => f.startsWith(prefix) && f.endsWith('.json')).sort();
+    } catch { return []; }
+  }
+
+  // Archive a store file with a collision-safe identity and verify the durable copy before the active
+  // file is replaced. Any failure throws; callers must leave the original file untouched (fail closed).
+  function archiveRaw(name, tag, rawText) {
+    const file = fileFor(name);
+    const base = file.replace(/\.json$/, '.' + tag + '.json');
+    let target = base;
+    if (fs.existsSync(target)) {
+      if (fs.readFileSync(target, 'utf8') === rawText) return target;
+      const hash = crypto.createHash('sha256').update(rawText).digest('hex').slice(0, 12);
+      target = file.replace(/\.json$/, '.' + tag + '-' + hash + '.json');
+      if (fs.existsSync(target)) {
+        if (fs.readFileSync(target, 'utf8') === rawText) return target;
+        target = file.replace(/\.json$/, '.' + tag + '-' + hash + '-' + Date.now() + '.json');
+      }
+    }
+    const tmp = target + '.tmp-' + process.pid;
+    try {
+      const fd = fs.openSync(tmp, 'w');
+      try {
+        fs.writeFileSync(fd, rawText, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, target);
+    } catch (error) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      throw error;
+    }
+    const check = fs.readFileSync(target, 'utf8');
+    if (check !== rawText) throw new Error(tag + ' archive verification failed');
+    return target;
+  }
+  function archiveLegacy(name, rawText) { return archiveRaw(name, 'legacy-v1', rawText); }
+  function archivePreRepair(name, rawText) { return archiveRaw(name, 'pre-har60', rawText); }
+
   function load(name) {
     let entry = sessions.get(name);
     if (entry && entry.loaded) return entry;
     entry = entry || { leaves: new Map(), loaded: false, timer: null, dirty: false };
+    entry.legacyError = '';
+    entry.loadError = '';
+    let migrated = false;
+    let repairedAny = false;
+    let rawText = '';
+    const file = fileFor(name);
     try {
-      const raw = JSON.parse(fs.readFileSync(fileFor(name), 'utf8'));
-      if (raw && raw.leaves && typeof raw.leaves === 'object') {
+      if (!fs.existsSync(file)) {
+        entry.loaded = true;
+        sessions.set(name, entry);
+        return entry;
+      }
+      rawText = fs.readFileSync(file, 'utf8');
+      const raw = JSON.parse(rawText);
+      const legacy = !(Number(raw && raw.schemaVersion) >= SCHEMA_VERSION);
+      if (legacy) {
+        // Old v1 stores were polluted by whole-screen duplicate appends and lack provenance to separate
+        // legitimate repeated turns safely. Archive the raw record read-only and verify it before starting
+        // a clean v2 active history from fresh observations. If the archive cannot be verified, fail closed:
+        // keep the original file untouched and do not write a v2 replacement.
+        try {
+          entry.legacyFile = archiveLegacy(name, rawText);
+          migrated = true;
+        } catch (error) {
+          entry.legacyError = error && error.message ? error.message : String(error);
+          console.error('[threads] legacy archive failed for ' + name + ': ' + entry.legacyError);
+        }
+      } else if (raw && raw.leaves && typeof raw.leaves === 'object') {
         for (const [key, leaf] of Object.entries(raw.leaves)) {
           if (!leaf || !Array.isArray(leaf.msgs)) continue;
-          entry.leaves.set(key, { msgs: leaf.msgs, nextId: Number(leaf.nextId) | 0 });
+          let msgs = leaf.msgs;
+          if (MuxThreads.repairHistory) {
+            const repaired = MuxThreads.repairHistory(msgs);
+            if (repaired.length !== msgs.length) { msgs = repaired; repairedAny = true; }
+          }
+          let maxId = Number(leaf.nextId) | 0;
+          for (const m of msgs) {
+            const n = Number(m && m.id);
+            if (Number.isFinite(n) && n > maxId) maxId = n;
+          }
+          entry.leaves.set(key, { msgs, nextId: maxId });
         }
       }
-    } catch {}
+    } catch (error) {
+      // A read/parse failure is not proof the file is absent. Keep it fenced and allow a safe retry on
+      // the next load instead of caching an empty loaded entry that could overwrite valid history.
+      entry.loadError = error && error.message ? error.message : String(error);
+      entry.loaded = false;
+      sessions.set(name, entry);
+      return entry;
+    }
+    if (entry.legacyError) {
+      entry.loaded = false;   // allow a later load to retry a transient archive failure
+      sessions.set(name, entry);
+      return entry;
+    }
+    // A repaired v2 store is rewritten on disk, so retain and verify the ORIGINAL raw file first. If the
+    // backup cannot be verified, fail closed: keep the original active file and do not persist repairs.
+    if (repairedAny && rawText && !migrated) {
+      try {
+        entry.repairBackup = archivePreRepair(name, rawText);
+      } catch (error) {
+        entry.loadError = error && error.message ? error.message : String(error);
+        console.error('[threads] pre-repair archive failed for ' + name + ': ' + entry.loadError);
+        entry.loaded = false;
+        sessions.set(name, entry);
+        return entry;
+      }
+    }
     entry.loaded = true;
     sessions.set(name, entry);
+    if (migrated || repairedAny) {
+      entry.dirty = true;
+      persist(name);
+    }
     return entry;
+  }
+
+  function serializeEntry(entry) {
+    const leaves = {};
+    for (const [key, leaf] of entry.leaves) leaves[key] = { nextId: leaf.nextId, msgs: leaf.msgs };
+    return JSON.stringify({ v: 1, schemaVersion: SCHEMA_VERSION, build: MuxThreads.BUILD, leaves });
   }
 
   function persist(name) {
     const entry = sessions.get(name);
     if (!entry || !entry.dirty) return;
+    if (entry.legacyError || entry.loadError) return;   // fail closed: never overwrite an unreadable/unarchived file
     entry.dirty = false;
-    const leaves = {};
-    for (const [key, leaf] of entry.leaves) leaves[key] = { nextId: leaf.nextId, msgs: leaf.msgs };
-    const body = JSON.stringify({ v: 1, build: MuxThreads.BUILD, leaves });
+    const body = serializeEntry(entry);
     const file = fileFor(name);
     const tmp = file + '.tmp-' + process.pid;
     try {
@@ -87,6 +201,7 @@ function createThreadStore(stateDir) {
   function scheduleWrite(name) {
     const entry = sessions.get(name);
     if (!entry) return;
+    if (entry.legacyError || entry.loadError) return;
     entry.dirty = true;
     if (entry.timer) return;
     entry.timer = setTimeout(() => {
@@ -97,40 +212,18 @@ function createThreadStore(stateDir) {
   }
 
   // Merge one observation into the leaf's record. The screen shows a TAIL of the conversation, so the
-  // merge is an ALIGNMENT: find the longest run at the end of the record that is also the start of what
-  // is on screen. That is what makes a streaming reply grow in place instead of appending twice, and
-  // what keeps two turns that merely open the same way distinct.
+  // merge is the shared MuxThreads.mergeHistory rule: tolerant suffix/prefix alignment, transient
+  // spinner chrome dropped before merge, streaming updates in place, and only new turns appended.
   function merge(leaf, live) {
-    const rec = leaf.msgs;
-    let overlap = 0;
-    for (let k = Math.min(rec.length, live.length); k > 0; k--) {
-      let ok = true;
-      for (let i = 0; i < k; i++) {
-        if (msgKey(rec[rec.length - k + i]) !== msgKey(live[i])) { ok = false; break; }
-      }
-      if (ok) { overlap = k; break; }
-    }
-    let changed = false;
-    for (let i = 0; i < overlap; i++) {
-      const r = rec[rec.length - overlap + i];
-      const m = live[i];
-      if (r.text !== m.text || (m.kind && r.kind !== m.kind)) { r.text = m.text; r.kind = m.kind || r.kind; changed = true; }
-    }
-    for (let i = overlap; i < live.length; i++) {
-      const m = live[i];
-      if (!m || !String(m.text || '').trim()) continue;
-      rec.push({ id: ++leaf.nextId, role: m.role, lead: m.lead, text: m.text, kind: m.kind || 'text' });
-      changed = true;
-    }
-    let total = 0;
-    for (const m of rec) total += String(m.text || '').length;
-    let cut = 0;
-    while (cut < rec.length && (rec.length - cut > KEEP || total > KEEP_CHARS)) {
-      total -= String(rec[cut].text || '').length;
-      cut++;
-    }
-    if (cut) { leaf.msgs = rec.slice(cut); changed = true; }
-    return changed;
+    if (!MuxThreads.mergeHistory) return false;
+    const result = MuxThreads.mergeHistory(leaf.msgs || [], live, {
+      keep: KEEP,
+      keepChars: KEEP_CHARS,
+      nextId: () => ++leaf.nextId,
+    });
+    if (result && Array.isArray(result.msgs) && result.msgs !== leaf.msgs) leaf.msgs = result.msgs;
+    if (!result.changed) return false;
+    return true;
   }
 
   // Observe the server's current copy of a session's screen. `snap` is screenModel.rows(name).
@@ -145,6 +238,7 @@ function createThreadStore(stateDir) {
     if (!live.length) return false;
     const key = activeLeafKey(screen.chrome);
     const entry = load(name);
+    if (entry.legacyError || entry.loadError) return false;   // fail closed: never write over an unreadable/unarchived file
     let leaf = entry.leaves.get(key);
     if (!leaf) { leaf = { msgs: [], nextId: 0 }; entry.leaves.set(key, leaf); }
     if (!merge(leaf, live)) return false;
@@ -158,7 +252,31 @@ function createThreadStore(stateDir) {
     for (const [key, leaf] of entry.leaves) {
       leaves.push({ key, messages: leaf.msgs.map(m => ({ id: m.id, role: m.role, lead: m.lead || '', text: m.text, kind: m.kind || 'text' })) });
     }
-    return { name, build: MuxThreads.BUILD, leaves };
+    const archived = legacyArchiveFiles(name);
+    return {
+      name, build: MuxThreads.BUILD,
+      schemaVersion: (entry.legacyError || entry.loadError) ? 1 : SCHEMA_VERSION,
+      legacyArchived: archived.length > 0,
+      legacyError: entry.legacyError || undefined,
+      loadError: entry.loadError || undefined,
+      leaves,
+    };
+  }
+
+  function legacy(name) {
+    const files = legacyArchiveFiles(name);
+    if (!files.length) return null;
+    return {
+      name,
+      archived: true,
+      note: 'Read-only v1 archive preserved because the old store contained repeated repaint snapshots. '
+        + 'Active Live history starts clean; Transcript is the full authoritative conversation archive.',
+      records: files.map(f => {
+        let data = null;
+        try { data = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch {}
+        return { file: f, data };
+      }),
+    };
   }
 
   function reset(name) {
@@ -166,6 +284,51 @@ function createThreadStore(stateDir) {
     if (entry && entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
     sessions.delete(name);
     try { fs.rmSync(fileFor(name), { force: true }); } catch {}
+  }
+
+  // Explicit archive-then-clear of one session's thread store (owner-only reset endpoint). The raw
+  // active file is copied to a verified, collision-safe `.pre-reset.json` archive FIRST; if that
+  // archive cannot be written and read back byte-identical, this throws and the active store is left
+  // untouched (fail closed). Only once the archive is proven is the active file removed and the
+  // in-memory leaf map dropped so the next observation starts a clean history. Legacy archives are
+  // never touched.
+  function resetWithArchive(name) {
+    const file = fileFor(name);
+    const entry = sessions.get(name);
+    // Observations merged since the last debounced write live only in memory (entry.dirty), and a
+    // store observed before its first write has no file at all. Persist the latest in-memory history
+    // synchronously and verify the round-trip BEFORE archiving; if that fails, throw without
+    // cancelling the timer or dropping memory (fail closed, nothing lost).
+    if (entry && entry.leaves && entry.leaves.size && !(entry.legacyError || entry.loadError)
+        && (entry.dirty || !fs.existsSync(file))) {
+      const body = serializeEntry(entry);
+      const tmp = file + '.tmp-reset-' + process.pid;
+      try {
+        fs.writeFileSync(tmp, body);
+        fs.renameSync(tmp, file);
+        if (fs.readFileSync(file, 'utf8') !== body) throw new Error('active store verification failed');
+      } catch (error) {
+        try { fs.rmSync(tmp, { force: true }); } catch {}
+        throw new Error('cannot persist latest history before reset: ' + (error && error.message ? error.message : error));
+      }
+      entry.dirty = false;
+    }
+    let rawText = null;
+    try {
+      if (fs.existsSync(file)) rawText = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      throw new Error('cannot read active store: ' + (error && error.message ? error.message : error));
+    }
+    if (rawText === null) {
+      if (entry && entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+      sessions.delete(name);
+      return { removed: false, archived: null };
+    }
+    const backup = archiveRaw(name, 'pre-reset', rawText);   // verified read-back; throws on failure
+    if (entry && entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+    fs.rmSync(file, { force: true });
+    sessions.delete(name);
+    return { removed: true, archived: path.basename(backup) };
   }
 
   function stats() {
@@ -178,7 +341,7 @@ function createThreadStore(stateDir) {
     return { sessions: sessions.size, bytes };
   }
 
-  return { observe, list, reset, persist, stats };
+  return { observe, list, legacy, reset, resetWithArchive, persist, stats };
 }
 
 module.exports = { createThreadStore, MuxThreads };

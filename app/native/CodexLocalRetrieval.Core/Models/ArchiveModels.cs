@@ -968,9 +968,15 @@ public sealed class ArchiveMessage
     [JsonPropertyName("codeBlocks")]
     public ObservableCollection<CodeBlock> CodeBlocks { get; set; } = new();
 
-    // What this entry is, for the reader: "user" | "assistant" | "tool" | "reasoning". Falls back to Role.
+    // What this entry is, for the reader: "user" | "assistant" | "tool" | "reasoning", plus the transcript
+    // transfer kinds "compaction_boundary" / "compaction_summary". Falls back to Role.
     [JsonIgnore]
     public string Kind { get; set; } = "";
+
+    // Zero-based source line index in the transcript file, when the extractor knows it. Carried on the
+    // transcript transfer wire as a stable ordinal so pages can be ordered across refreshes.
+    [JsonIgnore]
+    public long Ordinal { get; set; } = -1;
 
     // For Kind == "tool": a short label (e.g. the command/tool name) and its (collapsible) output.
     [JsonIgnore]

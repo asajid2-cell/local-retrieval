@@ -2267,7 +2267,7 @@ test('terminal attachment boundaries reset emulator and alternate-buffer scrolli
   const html = fs.readFileSync(path.join(REPO, 'public', 'index.html'), 'utf8');
   assert.match(html, /function scrollAlternate\(deltaY\)/);
   assert.match(html, /deltaY<0 \? '\\x1b\[5~' : '\\x1b\[6~'/);
-  assert.match(html, /if \(!isRetry\) term\.reset\(\);\s*resetTerminalSurface\(\)/);
+  assert.match(html, /if \(!isRetry \|\| hadResetPending\) term\.reset\(\);\s*resetTerminalSurface\(\)/);
   assert.match(html, /autoFreeze=false;\s*selectMode=false;\s*_frozenBuf=\[\]/);
   assert.match(html, /\\x1b\[\?1049l\\x1b\[\?25h/);
 });

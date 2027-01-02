@@ -8,6 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 const { RelayHarness, REPO, freePort, launchBrowser, waitFor, sleep } = require('./harness');
 
@@ -222,4 +223,182 @@ test('scrolling back through history keeps the reader where they were', async t 
   });
   assert.equal(after.anchor, mid.anchor, 'the reader stays on the same message');
   assert.ok(after.scrollTop > 0, 'and is not thrown to the top of the list');
+});
+
+const LIVE_CAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har56-live-screen.json'), 'utf8'));
+function liveAnsi(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  for (const r of rows) {
+    if (/Nebulizing/.test(r.text)) {
+      r.text = r.text.replace(/\(\d+s\b/, '(' + (49 + tick) + 's').replace(/↓\s*[\d.]+k tokens/, '↓ ' + (2.2 + tick / 10).toFixed(1) + 'k tokens');
+    }
+    if (/Thinking… 4s/.test(r.text)) {
+      r.text = r.text.replace(/4s · ~422 tokens/, (4 + tick) + 's · ~' + (422 + tick * 3) + ' tokens');
+    }
+    if (/in\s*·\s*280 out\s*·\s*context/.test(r.text)) {
+      r.text = r.text.replace(/712 in · 280 out/, (712 + tick) + ' in · ' + (280 + tick) + ' out');
+    }
+  }
+  return '\x1b[2J\x1b[H' + rows.map(r => String(r.text || '')).join('\r\n');
+}
+
+function liveAnsiSustained(tick) {
+  const rows = LIVE_CAP.rows.map(r => Object.assign({}, r));
+  // Replace the spinner row with a real new turn so progress is visible while output continues.
+  rows[43] = Object.assign({}, rows[43], { text: '⏺ Sustained live reply ' + tick });
+  for (let i = 44; i <= 48; i++) rows[i] = Object.assign({}, rows[i], { text: '' });
+  return '\x1b[2J\x1b[H' + rows.map(r => String(r.text || '')).join('\r\n');
+}
+
+test('HAR-56 live capture: repeated spinner/footer ticks do not flood the phone conversation', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const row = Object.assign(teedRow(SESSION), { cols: LIVE_CAP.cols, rows: LIVE_CAP.rows.length });
+  const host = await harness.connectHost([row]);
+  t.after(() => host.close());
+  const { context, page } = await openPhone(harness);
+  t.after(async () => { await context.close(); await harness.stop(); });
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === SESSION), 'scrollback request', TEST_TIMEOUT_MS);
+  host.sendScrollback(SESSION, liveAnsi(0));
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(SESSION) && text.includes('live') ? true : null;
+  }, 'live terminal status', TEST_TIMEOUT_MS);
+
+  await page.click('[data-mobile-view="threads"]');
+  await waitFor(async () => await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length > 0), 'threads open', 5000);
+  await sleep(400);
+  const snap = () => page.evaluate(() => ({
+    count: document.querySelectorAll('#threads .th-msg').length,
+    texts: [...document.querySelectorAll('#threads .th-body')].map(n => n.textContent),
+    loadEarlier: (document.querySelector('#threads .th-earlier, #threads .th-later') || {}).textContent || '',
+    scrollHeight: document.querySelector('#threads').scrollHeight,
+    clientHeight: document.querySelector('#threads').clientHeight,
+  }));
+  let first = await snap();
+  assert.ok(first.count >= 5 && first.count <= 12, `captured screen is one tight block, got ${first.count} bubbles`);
+  assert.equal(first.texts.filter(x => /Running 3 bash commands/.test(x)).length, 1, 'no duplicate bash-progress bubble');
+  assert.equal(first.texts.filter(x => /Peer request from Leaf 34/.test(x)).length, 1, 'peer request is one preserved bubble');
+  assert.ok(!first.texts.some(x => /\bin\s*·\s*280 out\s*·\s*context\s+259/.test(x)), 'gateway footer is not a bubble');
+  assert.ok(!/Load earlier/.test(first.loadEarlier), 'no bogus Load earlier count for one visible block');
+
+  for (let tick = 1; tick <= 12; tick++) {
+    host.sendOutput(SESSION, liveAnsi(tick));
+    await sleep(120);
+  }
+  await sleep(500);
+  const after = await snap();
+  assert.equal(after.count, first.count, 'pure spinner/footer ticks must not add bubbles');
+  assert.equal(after.texts.filter(x => /Running 3 bash commands/.test(x)).length, 1);
+  assert.equal(after.texts.filter(x => /Peer request from Leaf 34/.test(x)).length, 1);
+  assert.ok(after.scrollHeight > after.clientHeight, 'the live conversation is genuinely scrollable');
+  assert.equal(after.loadEarlier, first.loadEarlier, 'Load earlier count is unchanged and truthful');
+});
+
+test('HAR-56 sustained live output still paints within the bounded sampling window', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const row = Object.assign(teedRow(SESSION), { cols: LIVE_CAP.cols, rows: LIVE_CAP.rows.length });
+  const host = await harness.connectHost([row]);
+  t.after(() => host.close());
+  const { context, page } = await openPhone(harness);
+  t.after(async () => { await context.close(); await harness.stop(); });
+  await waitFor(() => host.messages.some(m => m.t === 'sb' && m.s === SESSION), 'scrollback request', TEST_TIMEOUT_MS);
+  host.sendScrollback(SESSION, liveAnsi(0));
+  await waitFor(async () => {
+    const text = await page.locator('#status').innerText();
+    return text.includes(SESSION) && text.includes('live') ? true : null;
+  }, 'live terminal status', TEST_TIMEOUT_MS);
+  await page.click('[data-mobile-view="threads"]');
+  await waitFor(async () => await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length > 0), 'threads open', 5000);
+  await sleep(400);
+
+  let stop = false;
+  const burst = (async () => {
+    for (let tick = 0; tick < 24 && !stop; tick++) {
+      host.sendOutput(SESSION, liveAnsiSustained(tick));
+      await sleep(80);
+    }
+  })();
+  await waitFor(async () => await page.evaluate(() =>
+    [...document.querySelectorAll('#threads .th-body')].some(n => /Sustained live reply/.test(n.textContent))
+  ), 'new turn painted while output continues', 1400);
+  stop = true;
+  await burst;
+  await sleep(400);
+  const count = await page.evaluate(() => document.querySelectorAll('#threads .th-msg').length);
+  assert.ok(count >= 2, 'sustained output paints the new turn without stalling until the burst ends');
+});
+
+test('HAR-56 hydration retries after a transient HTTP 503 and renders stored history', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const host = await harness.connectHost([teedRow(SESSION)]);
+  t.after(() => host.close());
+  t.after(async () => { await harness.stop(); });
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Stored-only history survives a 503 retry\r\n');
+  await waitFor(async () => {
+    const r = await fetch(`http://127.0.0.1:${harness.port}/api/threads/${SESSION}`);
+    if (!r.ok) return null;
+    const body = await r.json();
+    return (body.leaves || []).flatMap(l => l.messages).some(m => /Stored-only history survives a 503 retry/.test(m.text)) ? true : null;
+  }, 'stored turn available', 8000);
+  // Move the live screen on so the stored turn is NOT present in the viewer's current screen; it can
+  // only appear through hydration.
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Live-only screen message\r\n');
+  await sleep(300);
+
+  const { context, page } = await openPhone(harness);
+  t.after(() => context.close());
+  let hits = 0;
+  await page.route('**/api/threads/**', async route => {
+    hits++;
+    if (hits === 1) await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' });
+    else await route.continue();
+  });
+  await page.click('[data-mobile-view="threads"]');
+  const text = await waitFor(async () => await page.evaluate(() => {
+    const hit = [...document.querySelectorAll('#threads .th-body')].find(n => /Stored-only history survives a 503 retry/.test(n.textContent));
+    return hit ? hit.textContent : null;
+  }), 'hydration retried and rendered', 6000);
+  assert.match(text, /Stored-only history survives a 503 retry/);
+  assert.ok(hits >= 2, 'the first failed hydration was retried after the 503');
+});
+
+test('HAR-56 persistent 503 hydration failures are fenced by exponential backoff under repeated renders', async t => {
+  if (!browser) return t.skip(`Chromium unavailable. ${INSTALL} ${browserError && browserError.message}`);
+  const harness = new RelayHarness();
+  harness.start = () => startBrowserRelay(harness);
+  await harness.start();
+  const host = await harness.connectHost([teedRow(SESSION)]);
+  t.after(() => host.close());
+  t.after(async () => { await harness.stop(); });
+  host.sendOutput(SESSION, '\x1b[2J\x1b[H⏺ Initial live screen\r\n');
+  await sleep(200);
+
+  const { context, page } = await openPhone(harness);
+  t.after(() => context.close());
+  const reqTimes = [];
+  await page.route('**/api/threads/**', async route => {
+    reqTimes.push(Date.now());
+    await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' });
+  });
+  await page.click('[data-mobile-view="threads"]');
+  await waitFor(() => reqTimes.length >= 1 ? true : null, 'first hydration request', 4000);
+  // Repeated render signals during the retry window must not bypass the fence.
+  for (let i = 0; i < 6; i++) {
+    host.sendOutput(SESSION, `\x1b[2J\x1b[H⏺ Live screen update ${i}\r\n`);
+    await sleep(100);
+  }
+  await waitFor(() => reqTimes.length >= 2 ? true : null, 'second hydration request after backoff', 3000);
+  await sleep(300);
+  assert.ok(reqTimes.length <= 4, `fenced retries stay bounded under render pressure (got ${reqTimes.length})`);
+  const gap = reqTimes[1] - reqTimes[0];
+  assert.ok(gap >= 300, `second request waits for the 400ms backoff fence (gap ${gap}ms)`);
 });
