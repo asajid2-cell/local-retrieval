@@ -1881,7 +1881,7 @@ function hydrateThreadHistory(accKey, leafKey){
 //
 // One click into the pty at a buffer cell: no view change, no session change. A leaf tap is input to the
 // app, not navigation of the multiplex page.
-function clickPtyCell(row, col, label, fromCarousel, ownerProof){
+function clickPtyCell(row, col, label, fromCarousel, ownerProof, fencedLive){
   if(!current) return false;
   try{
     const armed = appTakesMouse();
@@ -1918,6 +1918,13 @@ function clickPtyCell(row, col, label, fromCarousel, ownerProof){
     if(!(row1>=1 && row1<=term.rows && col1>=1 && col1<=term.cols)){ flash('That leaf row is not on the live screen'); return false; }
     const at='\x1b[<0;'+col1+';'+row1;
     const seq=at+'M'+at+'m';
+    if(fencedLive){
+      Promise.resolve(dispatchThreadKey(seq, {
+        name: current, live: true, signedRaw: true, label: 'Leaf tap',
+        onAccepted: ()=>{ if(label) flash('Switching to '+label); }
+      })).catch(()=>{});
+      return true;
+    }
     mouseGuard.noteForwarded(seq, Date.now());
     sendMouseInput(seq);
     markActive();
@@ -1960,14 +1967,14 @@ function tapThreadLeaf(leaf, idx, leaves){
   const lf=same[0] || null;
   if(!lf){ flash('That leaf is no longer on the live screen'); return; }
   if(lf.active) return;
-  clickPtyCell(lf.row, lf.col, lf.label, true);
+  clickPtyCell(lf.row, lf.col, lf.label, true, false, threadNavLiveStructured);
   pollLiveAfterLeafTap();
 }
 function tapThreadArrow(which){
   const bar=currentLeafBar();
   const cell=bar && bar.arrows && bar.arrows[which];
   if(!cell){ flash('The leaf bar is no longer on the live screen'); return; }
-  clickPtyCell(cell.row, cell.col, '', true);
+  clickPtyCell(cell.row, cell.col, '', true, false, threadNavLiveStructured);
   pollLiveAfterLeafTap();
 }
 
@@ -2259,7 +2266,7 @@ function onChatSessionChange(prev, next){
   if(prev===next) return;
   for(const k in threadBucketEpoch) threadBucketEpoch[k]=(threadBucketEpoch[k]||0)+1;
   threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
-  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; tuiSig=''; liveChatRenderSig='';
+  transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; lastThreadChromeKey=''; tuiSig=''; liveChatRenderSig='';
   const chatHost=$('#threads'); if(chatHost){ delete chatHost.dataset.livechat; }
   if(!chatSurfaceActive()) return;
   if(chatMode==='transcript'){
@@ -2279,13 +2286,16 @@ function onChatSessionChange(prev, next){
 }
 
 let threadNavSig='';
+let threadNavLiveStructured=false;
 let threadResetPending=false;
 // THE CHAT BAR. It carries the Live | Transcript mode switch, and in Live mode the session's LEAF chips
 // (family members of the session on screen, parsed from the gateway's own carousel). Tab switching is the
 // Tabs menu's job - the top tab strip on desktop, the Sessions view on a phone - and is deliberately NOT
 // duplicated here. Transcript mode hides leaf chips: transcript pages are the linked chat's archive, and a
 // leaf chip that mutates the hidden terminal while the transcript stays put would mislead.
-function renderThreadNav(name, chrome){
+function renderThreadNav(name, chrome, opts){
+  opts=opts||{};
+  threadNavLiveStructured=!!opts.liveStructured;
   const host=$('#threadnav'); if(!host) return;
   const canLeaves=segmenterMatches();
   const bar=(chatMode==='live' && canLeaves) ? ((chrome && chrome.leafBar) || null) : null;
@@ -2294,7 +2304,7 @@ function renderThreadNav(name, chrome){
   const tstat=chatMode==='transcript' ? transcriptStatusText(name) : lcStatus;
   const sig=name+'|'+chatMode+'|'+tstat+'|'
     +leaves.map(l=>l.label+':'+(l.active?'*':'')+'@'+l.row+','+l.col).join(',')+'|'
-    +(bar&&bar.arrows ? bar.arrows.prev.row+','+bar.arrows.prev.col+'>'+bar.arrows.next.col : '')+'|'+(canLeaves?'L':'x');
+    +(bar&&bar.arrows ? bar.arrows.prev.row+','+bar.arrows.prev.col+'>'+bar.arrows.next.col : '')+'|'+(canLeaves?'L':'x')+'|'+(threadNavLiveStructured?'F':'u');
   if(sig===threadNavSig) return;
   threadNavSig=sig;
   host.innerHTML='';
@@ -2377,8 +2387,9 @@ function renderTuiControls(chrome, opts){
   const liveStructured=!!(opts.live && chatMode==='live');
   const target=opts.name || current || '';
   const liveStatus=String(opts.liveStatus||'');
-  const picker=chrome && chrome.picker;
-  const spinner=(chrome && chrome.spinner) || (liveStructured && liveStatus==='running' && !(picker && picker.options.length) ? 'Working' : '');
+  const leafMismatch=!!(chrome && chrome.leafMismatch);
+  const picker=leafMismatch ? null : (chrome && chrome.picker);
+  const spinner=leafMismatch ? '' : ((chrome && chrome.spinner) || (liveStructured && liveStatus==='running' && !(picker && picker.options.length) ? 'Working' : ''));
   const modeKey=target+'|'+(liveStructured?'L':'S')+'|';
   const sig=(picker && picker.options && picker.options.length)
     ? modeKey+'p|'+picker.selected+'|'+picker.options.map(o=>o.text).join(',')
@@ -2417,15 +2428,22 @@ function pickerChoiceSeq(picker, index){
   const delta=(index|0)-((picker&&picker.selected)|0);
   return (delta>0?'\x1b[B':'\x1b[A').repeat(Math.abs(delta)||0)+'\r';
 }
+function pickerMenuSig(picker){
+  if(!picker || !picker.options || !picker.options.length) return '';
+  return String(picker.selected|0)+'\u0001'+picker.options.map(o=>String(o.text||'')).join('\u0002');
+}
 // A numbered option answers with its digit; a cursor menu answers with arrows. Both end in Enter.
-// In structured Live the choice is re-checked against the fresh screen before the fenced send, so a stale
-// button cannot answer a menu that has already changed or disappeared.
+// In structured Live the choice is revalidated (full menu identity, not just one option) immediately before
+// the fenced send, so a menu replaced on the same leaf during preflight can never be answered by a stale click.
 function sendPickerChoice(picker, index, opts){
   opts=opts||{};
   const liveTarget=!!opts.live && chatMode==='live';
   if(liveTarget){
     const name=opts.name||current;
     const e=liveChatState[name];
+    if(!e || e.status!=='ready'){
+      flash('Live event stream unavailable — picker choice not sent'); return Promise.resolve(false);
+    }
     if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen || !threadsTermIdle()
       || (threadsLastSignalAt && Date.now()-threadsLastSignalAt<150)){
       flash('The terminal is updating — try the picker again'); return Promise.resolve(false);
@@ -2433,13 +2451,39 @@ function sendPickerChoice(picker, index, opts){
     const fresh=liveScreenChrome(name, e);
     const fp=fresh && fresh.picker;
     const wanted=String((picker&&picker.options&&picker.options[index]||{}).text||'');
-    if(!fp || !fp.options || !fp.options.length || (e && e.status==='ready' && !fp.options.some(o=>String(o.text||'')===wanted))){
+    if(!wanted || !fp || !fp.options || !fp.options.length){
       flash('That option is no longer on screen — not sent'); return Promise.resolve(false);
     }
-    let idx=fp.options.findIndex(o=>String(o.text||'')===wanted);
-    if(idx<0) idx=(index>=0 && index<fp.options.length)?index:-1;
-    if(idx<0){ flash('That option is no longer on screen — not sent'); return Promise.resolve(false); }
-    return dispatchThreadKey(pickerChoiceSeq(fp, idx), {name, live:true, label:'Option'});
+    const matches=fp.options.map((o,i)=>({i,text:String(o.text||'')})).filter(o=>o.text===wanted);
+    if(matches.length!==1){
+      flash(matches.length>1?'That picker option is ambiguous — not sent':'That option is no longer on screen — not sent');
+      return Promise.resolve(false);
+    }
+    const expectedSig=pickerMenuSig(fp);
+    return dispatchThreadKey(null, {
+      name, live:true, label:'Option',
+      resolveSeq: ()=>{
+        if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen || !threadsTermIdle()
+          || (threadsLastSignalAt && Date.now()-threadsLastSignalAt<150)){
+          flash('The terminal is updating — picker choice not sent'); return null;
+        }
+        const eNow=liveChatState[name];
+        if(chatMode!=='live' || current!==name || !eNow || eNow.status!=='ready'){
+          flash('Live event stream unavailable — picker choice not sent'); return null;
+        }
+        const freshNow=liveScreenChrome(name, eNow);
+        const fpNow=freshNow && freshNow.picker;
+        if(!fpNow || !fpNow.options || !fpNow.options.length || pickerMenuSig(fpNow)!==expectedSig){
+          flash('The picker menu changed — choice not sent'); return null;
+        }
+        const nowMatches=fpNow.options.map((o,i)=>({i,text:String(o.text||'')})).filter(o=>o.text===wanted);
+        if(nowMatches.length!==1){
+          flash(nowMatches.length>1?'That picker option is ambiguous — not sent':'That option is no longer on screen — not sent');
+          return null;
+        }
+        return pickerChoiceSeq(fpNow, nowMatches[0].i);
+      }
+    });
   }
   const seq=pickerChoiceSeq(picker, index);
   try{ send('i', seq); }catch(e){}
@@ -2453,10 +2497,14 @@ async function dispatchThreadKey(seq, opts){
   opts=opts||{};
   const name=opts.name||current;
   if(!name) return false;
-  const seqValue=typeof seq==='function'?seq():seq;
   const lc=liveChatState[name];
-  const structuredLive=!!(opts.live && chatMode==='live' && lc && lc.status==='ready');
-  if(!structuredLive){
+  const wantsStructured=!!opts.live;
+  if(wantsStructured){
+    if(chatMode!=='live'){ flash('Action not sent — Live mode is not active'); return false; }
+    if(!lc || lc.status!=='ready'){ flash('Live event stream unavailable — action not sent'); return false; }
+  }
+  const seqValue=typeof seq==='function'?seq():seq;
+  if(!wantsStructured){
     try{ send('i', seqValue); }catch(e){}
     markActive();
     return true;
@@ -2479,18 +2527,32 @@ async function dispatchThreadKey(seq, opts){
     if(current!==name){ flash('Active session changed — action not sent'); return false; }
     if(changedFromOrigin()){ flash('Active leaf changed — action not sent'); return false; }
     const lcNow=liveChatState[name];
+    if(!lcNow || lcNow.status!=='ready'){ flash('Live event stream unavailable — action not sent'); return false; }
     if(!(ws && ws.readyState===1)){ flash('Not sent — live connection needed to verify the active leaf'); return false; }
+    let seqFinal=seqValue;
+    if(typeof opts.resolveSeq==='function'){
+      seqFinal=opts.resolveSeq();
+      if(seqFinal===null || seqFinal===undefined || seqFinal===false){ return false; }
+    }
     const fence=beginLiveChatFence(name, lcNow);
     if(!fence.rid){ flash('Not sent — could not fence the active leaf'); return false; }
     let result=null;
     try{
       composerInputNoQueue=true;
-      result=await send('i', seqValue);
+      if(opts.signedRaw){
+        const raw=await sendMouseInput(seqFinal, frame=>{
+          mouseGuard.noteForwarded(seqFinal, Date.now());
+          return send('i', frame);
+        });
+        result=(raw==='sent'||raw===true)?'sent':'dropped';
+      } else {
+        result=await send('i', seqFinal);
+      }
     }catch(e){ result='dropped'; }
     finally{ composerInputNoQueue=false; }
     if(result!=='sent'){
       cancelLiveChatFence(name, fence.rid);
-      flash('Not sent — live input could not be sent');
+      flash(opts.signedRaw ? 'Not sent — pointer input could not be signed and sent' : 'Not sent — live input could not be sent');
       return false;
     }
     const ack=await fence.promise;
@@ -2502,6 +2564,7 @@ async function dispatchThreadKey(seq, opts){
     }
     if(changedFromOrigin()){ flash('Active leaf changed — action not confirmed'); pollLiveChat(name); return false; }
     markActive();
+    if(typeof opts.onAccepted==='function'){ try{ opts.onAccepted(); }catch(e){} }
     pollLiveChat(name);
     return true;
   } finally { threadActionInFlight=false; }
@@ -2592,6 +2655,7 @@ let threadNodes={};   // accKey -> array of rendered .th-msg nodes (live), align
 let threadsRenderedFor='';
 let threadLeafKey='';
 let lastThreadChrome={};   // the chrome from the last screen parse, for the composer's slash tray
+let lastThreadChromeKey=''; // explicit stream/leaf provenance for the screen-chrome cache
 
 function threadSigHash(s){
   let h=2166136261>>>0;
@@ -3038,22 +3102,36 @@ function liveLeafMatchesChrome(lcLeaf, chromeLeaf){
 }
 // Screen MODEL chrome only (picker/spinner/completions/leaf bar) for structured Live. The transcript stream
 // stays the authority for messages; screen messages/prose are never fed into the bubble list. When the
-// terminal is mid-repaint keep the last chrome, and when the screen's active leaf contradicts the stream's
-// leaf suppress action chrome until both agree (leaf chips themselves stay usable).
+// terminal is mid-repaint keep only chrome cached for the SAME stream/leaf origin; when the screen's active
+// leaf contradicts the stream's leaf return a mismatch marker so every action control is suppressed until
+// both agree (leaf chips themselves stay usable).
+function liveChromeOriginKey(name, lc){
+  const e=lc||liveChatState[name]||{};
+  const leaf=e.leaf || {};
+  return String(name||'')+'|'+String(e.streamKey||'')+'|'+String(e.viewedSessionId||'')
+    +'|'+String(leaf.name||leaf.label||'')+'|'+(e.resetGen||0)+'|'+String(e.fileId||'')+'|'+String(e.status||'');
+}
 function liveScreenChrome(name, lc){
+  const origin=liveChromeOriginKey(name, lc);
+  const cached=()=> (lastThreadChromeKey===origin ? (lastThreadChrome||{}) : {});
   try{
-    if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen) return lastThreadChrome || {};
-    if(!threadsTermIdle() || (threadsLastSignalAt && Date.now()-threadsLastSignalAt<150)) return lastThreadChrome || {};
+    if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen) return cached();
+    if(!threadsTermIdle() || (threadsLastSignalAt && Date.now()-threadsLastSignalAt<150)) return cached();
     const buf=threadRowsFromBuffer();
     const screen=MuxThreads.inspectScreen(buf.rows, buf.kind, term.cols);
     const chrome=(screen && screen.chrome) || {};
     const bar=chrome.leafBar;
     if(bar && bar.leaves && lc && lc.leaf){
       const active=bar.leaves.find(l=>l.active);
-      if(active && !liveLeafMatchesChrome(lc.leaf, active)) return { leafBar: bar };
+      if(active && !liveLeafMatchesChrome(lc.leaf, active)){
+        const mismatch={ leafBar: bar, leafMismatch: true };
+        lastThreadChrome=mismatch; lastThreadChromeKey=origin;
+        return mismatch;
+      }
     }
+    lastThreadChrome=chrome; lastThreadChromeKey=origin;
     return chrome;
-  }catch(e){ return lastThreadChrome || {}; }
+  }catch(e){ return cached(); }
 }
 function renderLiveChatLoading(host, name){
   const e=liveEntry(name);
@@ -3211,7 +3289,7 @@ function renderThreads(force){
   if(chatMode==='live'){
     const lc=ensureLiveChatLoaded(current);
     if(lc.status==='loading'){
-      lastThreadChrome={};
+      lastThreadChrome={}; lastThreadChromeKey='';
       renderThreadNav(current, null);
       renderTuiControls({}, {live:true, name:current, liveStatus:'loading'});
       renderSlashTray({});
@@ -3220,8 +3298,8 @@ function renderThreads(force){
     }
     if(lc.status==='ready'){
       const chrome=liveScreenChrome(current, lc);
-      lastThreadChrome=chrome;
-      renderThreadNav(current, chrome);
+      lastThreadChrome=chrome; lastThreadChromeKey=liveChromeOriginKey(current, lc);
+      renderThreadNav(current, chrome, {liveStructured:true});
       renderTuiControls(chrome, {live:true, name:current, liveStatus:lc.liveStatus});
       renderSlashTray(chrome);
       renderLiveChatThreads(force, current);
@@ -3255,7 +3333,7 @@ function renderThreads(force){
   const screen=(window.MuxThreads && MuxThreads.inspectScreen)
     ? MuxThreads.inspectScreen(buf.rows, buf.kind, term.cols)
     : { kind:buf.kind, messages:((window.MuxThreads&&MuxThreads.segment)?MuxThreads.segment(buf.rows):[]), chrome:{} };
-  lastThreadChrome=screen.chrome||{};
+  lastThreadChrome=screen.chrome||{}; lastThreadChromeKey='';
   // WHICH LEAF IS THIS? A leaf switch inside one multiplex session is a different agent's conversation, so
   // the accumulation and the rendered list are keyed by session AND leaf. Without that, switching leaves
   // left the previous leaf's turns on screen and merged the two transcripts.
@@ -3834,8 +3912,10 @@ function initMobileViews(){
           const escapeEntry=liveChatState[current];
           if(escapeEntry && escapeEntry.status==='ready'){
             void dispatchThreadKey(escKeySeq(), {name:current, live:true, label:'Escape'});
-          } else {
+          } else if(escapeEntry && liveChatLegacySendAllowed(escapeEntry)){
             send('i', escKeySeq()); markActive();
+          } else {
+            flash('Live event stream unavailable — Escape not sent');
           }
           return;
         }
@@ -7456,18 +7536,25 @@ function escKeySeq(){ try{ return mouseGuard.escSequence(); }catch(e){ return '\
 // the mouse path calls send('i', …) directly. principal-auth.js (r.2 trust leaf) installs the signer; until
 // it lands the write goes out unsigned exactly as it does today. A signer that is present and THROWS sends
 // nothing: a failed signature must never silently degrade into an unsigned frame.
-function sendMouseInput(data){
+function sendMouseInput(data, sendFrame){
   if(!data) return false;
+  const emit = typeof sendFrame === 'function';
   let signer = null;
   try{ signer = window.principalAuth; }catch(e){ signer = null; }
   if(signer && typeof signer.signInputRaw === 'function'){
     try{
       const signed = signer.signInputRaw({ kind:'input.raw', session:current, data });
-      if(signed && typeof signed.then === 'function') signed.then(frame => { if(frame) send('i', frame); }, () => {});
+      if(signed && typeof signed.then === 'function'){
+        if(emit) return signed.then(frame => frame ? sendFrame(frame) : 'dropped', () => 'dropped');
+        signed.then(frame => { if(frame) send('i', frame); }, () => {});
+        return true;
+      }
+      if(emit) return signed ? sendFrame(signed) : 'dropped';
       else if(signed) send('i', signed);
       return true;
     }catch(e){ return false; }
   }
+  if(emit) return sendFrame(data);
   send('i', data);
   return true;
 }

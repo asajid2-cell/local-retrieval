@@ -1131,6 +1131,7 @@ test('structured Live draws the live leaf bar and polls the structured stream af
       return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
     },
   }, async ({ page, host, requests }) => {
+    const fenced = wireFenceHost(host);
     await waitRendered(page);
     const geo = await page.evaluate(() => ({ rows: term.rows, cols: term.cols }));
     host.sendOutput(SESSION, '\x1b[?1000h\x1b[?1006h' + paintBottom([
@@ -1150,14 +1151,26 @@ test('structured Live draws the live leaf bar and polls the structured stream af
     assert.equal(nav.events, 17, 'screen leaf bar does not inject terminal prose as messages');
 
     const beforeReq = requests.length;
-    const mark = host.messages.length;
-    await page.locator('#threadnav .tchip.leaf').nth(1).click();
-    await waitFor(() => host.messages.slice(mark).some(m => m && m.t === 'i'), 'leaf tap sent a terminal click', 4000);
-    const tapInputs = host.messages.slice(mark)
-      .filter(m => m && m.t === 'i')
-      .map(m => Buffer.from(String(m.d || ''), 'base64').toString('utf8')).join('');
-    assert.match(tapInputs, /\x1b\[<0;\d+;\d+M\x1b\[<0;\d+;\d+m/, 'leaf chip sends an SGR mouse click pair');
+    await page.evaluate(() => {
+      const b = [...document.querySelectorAll('#threadnav .tchip.leaf')][1];
+      b.click(); b.click(); // serialized: the second tap must not race the first
+    });
+    await waitFor(() => fenced.inputs.length >= 1, 'leaf tap sent a fenced terminal click', 6000);
+    await page.waitForTimeout(300);
+    assert.equal(fenced.fences.length, 1, 'leaf tap acquires the shared one-shot fence');
+    assert.equal(fenced.inputs.length, 1, 'double leaf tap sends one serialized mouse input');
+    assert.equal(fenced.fences[0].kind, 'livechat');
+    assert.equal(fenced.fences[0].key, FIXTURE.streamKey);
+    assert.equal(fenced.fences[0].leaf, basePayload().viewedSessionId);
+    assert.match(fenced.inputs[0].text, /\x1b\[<0;\d+;\d+M\x1b\[<0;\d+;\d+m/, 'leaf chip sends an SGR mouse click pair');
     await waitFor(() => requests.length > beforeReq, 'structured livechat poll after leaf tap', 5000);
+
+    // Offline refusal: a later leaf tap with no live socket must fail closed before fence/input.
+    await page.evaluate(() => { Object.defineProperty(ws, 'readyState', { value: 3, configurable: true }); });
+    await page.evaluate(() => { [...document.querySelectorAll('#threadnav .tchip.leaf')][1].click(); });
+    await page.waitForTimeout(500);
+    assert.equal(fenced.fences.length, 1, 'offline leaf tap sends no fence');
+    assert.equal(fenced.inputs.length, 1, 'offline leaf tap sends no mouse input');
   });
 });
 
@@ -1229,11 +1242,30 @@ test('structured Live keeps Jump to latest visible when scrolled up, preserves k
   });
 });
 
-test('structured Live suppresses a screen picker when the screen leaf contradicts the stream leaf', async t => {
+test('structured Live composer Escape fails closed when the stream ceases ready', async t => {
   await withLivePage(t, {
     handler: m => {
-      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', liveStatus: 'awaiting-approval', events: FIXTURE.events });
-      return basePayload({ liveStatus: 'awaiting-approval', events: [], startOffset: 1000, endOffset: 2000 });
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page, host }) => {
+    const fenced = wireFenceHost(host);
+    await waitRendered(page);
+    await page.evaluate(() => { liveChatState['tab-2bf8'].status = 'unavailable'; });
+    await page.focus('#threadinput');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(400);
+    assert.equal(fenced.fences.length, 0, 'unavailable structured stream cannot fence an Escape');
+    assert.equal(fenced.inputs.length, 0, 'unavailable structured stream never downgrades Escape to raw input');
+  });
+});
+
+test('structured Live suppresses a screen picker when the screen leaf contradicts the stream leaf', async t => {
+  let status = 'awaiting-approval';
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', liveStatus: status, events: FIXTURE.events });
+      return basePayload({ liveStatus: status, events: [], startOffset: 1000, endOffset: 2000 });
     },
   }, async ({ page, host }) => {
     await waitRendered(page);
@@ -1270,5 +1302,78 @@ test('structured Live suppresses a screen picker when the screen leaf contradict
     }));
     assert.ok(fresh.opts.some(o => /No, explain/.test(o)), 'matching screen leaf restores the live picker');
     assert.match(fresh.approval, /Approval needed — choose an option below/);
+
+    // Running state with the screen still on another leaf: the synthesized Working spinner and
+    // interrupt strip must also be suppressed until the screen and transcript agree again.
+    status = 'running';
+    await sendBottom(host, page, SESSION, [
+      '⏺ Working.',
+      '  < Leaf 12: other | 14 brandnew > All 2',
+    ]);
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /running/.test((document.querySelector('#threadnav .tstat') || {}).textContent || ''), null, { timeout: 8000 });
+    await page.waitForTimeout(250);
+    const runMismatch = await page.evaluate(() => ({
+      on: document.querySelector('#tuiControls').classList.contains('on'),
+      buttons: [...document.querySelectorAll('#tuiControls button')].map(b => b.textContent),
+      approval: (document.querySelector('#threads .lc-approval') || {}).textContent || '',
+      chips: document.querySelectorAll('#threadnav .tchip.leaf').length,
+    }));
+    assert.equal(runMismatch.on, false, 'running spinner/interrupt controls suppressed on a leaf mismatch');
+    assert.equal(runMismatch.buttons.length, 0, 'no synthesized esc/^C controls while the leaves disagree');
+    assert.equal(runMismatch.approval, '', 'no approval banner in the running mismatch state');
+    assert.equal(runMismatch.chips, 2, 'leaf bar remains usable during the running mismatch');
+
+    await sendBottom(host, page, SESSION, [
+      '⏺ Working.',
+      '  < Leaf 13: babyboy | 14 brandnew > All 2',
+    ]);
+    await page.waitForFunction(() => document.querySelector('#tuiControls').classList.contains('on')
+      && [...document.querySelectorAll('#tuiControls button')].some(b => b.textContent === '^C'), null, { timeout: 8000 });
+  });
+});
+
+test('structured Live picker rejects a same-leaf menu replacement during fence preflight', async t => {
+  await withLivePage(t, {
+    handler: async m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', liveStatus: 'awaiting-approval', events: FIXTURE.events });
+      // Hold the preflight verification open so the picker menu can be replaced on the same leaf.
+      await new Promise(resolve => setTimeout(resolve, 450));
+      return basePayload({ liveStatus: 'awaiting-approval', events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page, host }) => {
+    const fenced = wireFenceHost(host);
+    await waitRendered(page);
+    await sendBottom(host, page, SESSION, [
+      '⏺ Approval required: deploy?',
+      '  1. Approve deploy',
+      '❯ 2. Hold deploy',
+      '  Esc to cancel',
+    ]);
+    await page.waitForFunction(() => document.querySelector('#tuiControls').classList.contains('on')
+      && [...document.querySelectorAll('#tuiControls button.opt')].some(b => /Hold deploy/.test(b.textContent)), null, { timeout: 8000 });
+
+    await page.evaluate(() => {
+      const b = [...document.querySelectorAll('#tuiControls button.opt')].find(x => /Hold deploy/.test(x.textContent));
+      b.click();
+    });
+    // Different menu arrives on the SAME leaf while the initial click is awaiting preflight.
+    await sendBottom(host, page, SESSION, [
+      '⏺ Approval required: delete branch?',
+      '  1. Approve delete',
+      '❯ 2. Cancel operation',
+      '  Esc to cancel',
+    ]);
+    await page.waitForTimeout(800);
+    assert.equal(fenced.fences.length, 0, 'replaced menu never receives a fence');
+    assert.equal(fenced.inputs.length, 0, 'replaced menu never receives the stale option key sequence');
+    await page.waitForFunction(() => [...document.querySelectorAll('#tuiControls button.opt')].some(b => /Cancel operation/.test(b.textContent)), null, { timeout: 5000 });
+    await page.evaluate(() => {
+      const b = [...document.querySelectorAll('#tuiControls button.opt')].find(x => /Cancel operation/.test(x.textContent));
+      b.click();
+    });
+    await waitFor(() => fenced.inputs.length >= 1, 'fresh menu choice reaches the host', 6000);
+    assert.equal(fenced.fences.length, 1, 'fresh choice is fenced once');
+    assert.equal(fenced.inputs[0].text, '2\r', 'fresh click sends the new menu option sequence');
   });
 });
