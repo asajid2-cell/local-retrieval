@@ -32,6 +32,8 @@ import time
 MAX_PAGE_BYTES = 256 * 1024
 MAX_PAGE_EVENTS = 120
 MAX_RECORD_BYTES = 8 * 1024 * 1024
+MAX_LINE_SCAN_BYTES = MAX_RECORD_BYTES + 65536
+MAX_RUN_BACK_BYTES = MAX_PAGE_BYTES
 MAX_EVENT_TEXT = 12000
 MAX_TOOL_INPUT = 4000
 MAX_JSON_FIELD = 800
@@ -103,10 +105,13 @@ ZERO_WIDTH = "\u200b\u200c\u200d\ufeff"
 
 # Secret shapes that must not travel from a transcript over the relay/browser. Mirrors Gateway's own
 # redactSecrets patterns (best-effort scrub of well-known credential shapes).
-_REDACT_AUTH_HEADERS = re.compile(r"\b(Authorization|Proxy-Authorization)\s*:\s*[^\r\n\"']+", re.I)
+_REDACT_AUTH_HEADERS = re.compile(r"\b(Authorization|Proxy-Authorization)\s*:[^\r\n]*", re.I)
 _REDACT_BEARER = re.compile(r"\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=\-]{8,}", re.I)
 _REDACT_FLAGS = re.compile(r"(--(?:password|passwd|token|api-key|apikey|secret))(\s+|=)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)", re.I)
 _REDACT_ASSIGN = re.compile(r"\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|key)\b(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"'&;]+)", re.I)
+_REDACT_JSON_ASSIGN = re.compile(
+    r'("(?:[^"\\]|\\.)*?(?:\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|secret|token|key)\b)(?:[^"\\]|\\.)*?"\s*:\s*)'
+    r'(?:"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\s,}\]]+)', re.I)
 _REDACT_PREFIX = re.compile(r"\b(sk-ant-?|sk-|rk-|ghp_|gho_|ghu_|ghs_|xoxb-|xoxp-|AKIA|ASIA|AIza)[A-Za-z0-9_\-]{8,}\b")
 
 _TOOL_NAMES = {}  # streamKey -> { tool_use id -> name } bounded
@@ -115,7 +120,8 @@ _TOOL_NAMES = {}  # streamKey -> { tool_use id -> name } bounded
 def _config_home(config_home=None):
     if config_home:
         return os.path.abspath(config_home)
-    override = os.environ.get("MUX_LIVECHAT_CONFIG_HOME", "").strip()
+    override = os.environ.get("MUX_LIVECHAT_CONFIG_HOME", "").strip() \
+        or os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     if override:
         return os.path.abspath(override)
     return os.path.join(os.path.expanduser("~"), ".claude")
@@ -129,6 +135,52 @@ def _read_json(path, limit=2 * 1024 * 1024):
             return json.load(fh)
     except Exception:
         return None
+
+
+def _process_identity_token_matches(pid, expected_start_token):
+    if os.name != "nt":
+        return False
+    expected = str(expected_start_token or "")
+    if not expected:
+        return False
+    try:
+        return _process_start_token(pid) == expected
+    except Exception:
+        return False
+
+
+def _process_start_token(pid):
+    """Windows FILETIME creation token (hex) matching muxd's session child_start_token."""
+    if os.name != "nt":
+        return ""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.GetProcessTimes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_ulonglong),
+        ]
+        kernel32.GetProcessTimes.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x1000, 0, int(pid))
+        if not handle:
+            return ""
+        try:
+            created = ctypes.c_ulonglong()
+            exited = ctypes.c_ulonglong()
+            kernel = ctypes.c_ulonglong()
+            user = ctypes.c_ulonglong()
+            if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user)):
+                return ""
+            return "%016x" % created.value
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
 
 
 def _is_under(path, root):
@@ -175,11 +227,19 @@ def _process_table_windows():
     """pid -> parent pid, from one Toolhelp snapshot."""
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = ctypes.c_int
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
     except Exception:
         return {}
     snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)
     invalid = ctypes.c_void_p(-1).value
-    if snapshot == invalid:
+    if not snapshot or snapshot == invalid or snapshot == 0xFFFFFFFFFFFFFFFF:
         return {}
     table = {}
     try:
@@ -306,15 +366,16 @@ def _viewer_selection(family_root, self_sid, gateway_pid, config_home):
         data = _read_json(os.path.join(directory, fname))
         if not isinstance(data, dict):
             continue
+        try:
+            marker_pid = int(data.get("pid") or 0)
+        except Exception:
+            marker_pid = 0
         if str(data.get("sessionId") or "") not in (self_sid, ""):
-            if int(data.get("pid") or 0) != gateway_pid:
+            if marker_pid != gateway_pid:
                 continue
         else:
-            try:
-                if int(data.get("pid") or 0) not in (gateway_pid, 0):
-                    continue
-            except Exception:
-                pass
+            if marker_pid not in (gateway_pid, 0):
+                continue
         selected = str(data.get("selected") or "")
         if not _valid_sid(selected):
             continue
@@ -380,8 +441,14 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
         candidates = direct
     if not candidates:
         return {"ok": False, "code": "no-gateway-session", "detail": "no Gateway session is running under this tab"}
+    distinct_pids = sorted({int(row[0]) for row in candidates})
+    if len(distinct_pids) > 1:
+        return {"ok": False, "code": "ambiguous-gateway",
+                "detail": "multiple Gateway sessions are running under this tab"}
+    candidates = [row for row in candidates if int(row[0]) == distinct_pids[0]]
 
-    # Choose the newest candidate whose transcript can be resolved (multiple gateways may share a tree).
+    # Single authoritative Gateway process under this tab. Fail closed if the viewer-selected leaf cannot
+    # be resolved instead of substituting another conversation (e.g. the root transcript).
     last_error = {"ok": False, "code": "no-gateway-session", "detail": "no Gateway session is running under this tab"}
     for gw_pid, process_sid, _mtime, live_status in candidates:
         index_self = _index_entry(process_sid, config_home)
@@ -389,22 +456,29 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
         if not _valid_sid(family_root):
             family_root = process_sid
         members = _family_members(family_root, config_home)
-        selected = _viewer_selection(family_root, process_sid, gw_pid, config_home) or process_sid
-        viewed_sid = selected if _valid_sid(selected) else process_sid
-        projects_roots = [projects_root]
-        transcript = _find_transcript_path(viewed_sid, family_root, members, config_home, projects_roots)
-        if not transcript:
-            # The selected leaf may be stale or not linked; fall back to the process's own session.
-            if viewed_sid != process_sid:
-                viewed_sid = process_sid
-                transcript = _find_transcript_path(viewed_sid, family_root, members, config_home, projects_roots)
-        if not transcript:
-            last_error = {
-                "ok": False,
-                "code": "unresolved-transcript",
-                "detail": "Gateway session " + process_sid[:8] + " has no readable transcript",
-            }
-            continue
+        selected_marker = _viewer_selection(family_root, process_sid, gw_pid, config_home)
+        if selected_marker and _valid_sid(selected_marker) and selected_marker != process_sid:
+            viewed_sid = selected_marker
+            projects_roots = [projects_root]
+            transcript = _find_transcript_path(viewed_sid, family_root, members, config_home, projects_roots)
+            if not transcript:
+                last_error = {
+                    "ok": False,
+                    "code": "unresolved-leaf",
+                    "detail": "selected leaf " + viewed_sid[:8] + " has no readable transcript",
+                }
+                continue
+        else:
+            viewed_sid = process_sid
+            projects_roots = [projects_root]
+            transcript = _find_transcript_path(viewed_sid, family_root, members, config_home, projects_roots)
+            if not transcript:
+                last_error = {
+                    "ok": False,
+                    "code": "unresolved-transcript",
+                    "detail": "Gateway session " + process_sid[:8] + " has no readable transcript",
+                }
+                continue
         member = members.get(viewed_sid) or {}
         if viewed_sid == process_sid and not member:
             # The process's own session might be named in the index of its family root.
@@ -442,14 +516,27 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
 
 def _redact_secrets(text):
     try:
-        text = _REDACT_AUTH_HEADERS.sub(lambda m: m.group(1) + ": [redacted]", text)
-        text = _REDACT_BEARER.sub(lambda m: m.group(1) + " [redacted]", text)
         text = _REDACT_FLAGS.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+        text = _REDACT_JSON_ASSIGN.sub(lambda m: m.group(1) + '"[redacted]"', text)
         text = _REDACT_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+        text = _REDACT_BEARER.sub(lambda m: m.group(1) + " [redacted]", text)
+        text = _REDACT_AUTH_HEADERS.sub(lambda m: m.group(1) + ": [redacted]", text)
         text = _REDACT_PREFIX.sub("[redacted-key]", text)
         return text
     except Exception:
         return text
+
+
+def _sanitize_peer(peer):
+    """Allowlist and bound peer metadata; never forward the raw nested body/summary payload."""
+    if not isinstance(peer, dict):
+        return {}
+    out = {}
+    for key, cap in (("kind", 40), ("sender", 300), ("senderSession", 120),
+                     ("messageId", 120), ("replyTo", 120), ("summary", 300)):
+        if key in peer and peer.get(key) not in (None, ""):
+            out[key] = _one_line(peer.get(key), cap)
+    return out
 
 
 def _clean_text(value, cap=MAX_EVENT_TEXT):
@@ -583,6 +670,8 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
         return []
     if record.get("isSidechain") is True:
         return []  # subagent sidechain records are not the main conversation
+    if record.get("isPreservedTailCopy") is True:
+        return []  # compaction tail-preserved copy already emitted before the boundary
     rtype = str(record.get("type") or "")
     uuid = str(record.get("uuid") or "")
     base_id = uuid or fallback_id
@@ -611,6 +700,8 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
         if kind:
             event["kind"] = kind
         for key, value in extra.items():
+            if key == "peer" and isinstance(value, dict):
+                value = _sanitize_peer(value)
             if value is not None and value != "" and value != {}:
                 event[key] = value
         events.append(event)
@@ -646,19 +737,18 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
         return events
 
     if rtype == "user":
-        content = message.get("content")
-        if isinstance(content, str):
-            body = content.strip()
-            if not body:
-                return events
-            if record.get("isCompactSummary") is True or body.startswith("<<<OPERATOR_WORDS>>>") \
-                    or body.startswith("<<<COMPACT_BOUNDARY_POINTER>>>") \
-                    or body.startswith("This session is being continued from a previous conversation"):
-                push("compaction", "compaction_summary", _clean_text(body))
-                return events
-            body_class = body
-            if body.startswith("Stop hook feedback:"):
-                stop_rest = body[len("Stop hook feedback:"):].lstrip("\n ")
+        def classify_user_text(body, meta_flag=False):
+            text = str(body or "").strip()
+            if not text:
+                return
+            if record.get("isCompactSummary") is True or text.startswith("<<<OPERATOR_WORDS>>>") \
+                    or text.startswith("<<<COMPACT_BOUNDARY_POINTER>>>") \
+                    or text.startswith("This session is being continued from a previous conversation"):
+                push("compaction", "compaction_summary", _clean_text(text))
+                return
+            body_class = text
+            if body_class.startswith("Stop hook feedback:"):
+                stop_rest = body_class[len("Stop hook feedback:"):].lstrip("\n ")
                 if stop_rest.startswith("Gateway peer "):
                     blocks = re.split(r"\n(?=Gateway peer )", stop_rest)
                     parsed = False
@@ -676,14 +766,14 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
                     if parsed:
                         for chunk in leftovers:
                             push("system", "meta", _clean_text(_one_line(chunk, 2000)), systemKind="stop-hook")
-                        return events
+                        return
                 body_class = stop_rest
             if body_class.startswith("Questions rail") or body_class.startswith("Question rail"):
                 push("system", "rail", _clean_text(_one_line(body_class, 2000)), systemKind="rail")
-                return events
+                return
             if body_class.startswith("[heartbeat]"):
                 push("system", "heartbeat", _clean_text(_one_line(body_class, 2000)), systemKind="heartbeat")
-                return events
+                return
             leaf_wire = re.match(r"^Message from Leaf\s*#?(\d+)\s*:?\s*(.*)$", body_class, re.S)
             if leaf_wire:
                 leaf_text = re.sub(r"\nLEAF_REPORT_BACK_LINE[^\n]*$", "", leaf_wire.group(2)).rstrip()
@@ -691,24 +781,28 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
                         "sender": "Leaf " + leaf_wire.group(1), "senderSession": "",
                         "messageId": "", "replyTo": "", "summary": "", "text": leaf_text}
                 push("peer", "leaf", leaf_text, peer=peer)
-                return events
-            if body.startswith("Stop hook feedback:"):
-                push("system", "meta", _clean_text(_one_line(body, 2000)), systemKind="transcript-meta")
-                return events
-            cross = _parse_cross_session_message(body)
+                return
+            if body_class.startswith("Stop hook feedback:"):
+                push("system", "meta", _clean_text(_one_line(body_class, 2000)), systemKind="transcript-meta")
+                return
+            cross = _parse_cross_session_message(body_class)
             if cross:
                 push("peer", cross["kind"], cross["text"], peer=cross)
-                return events
-            peer = _parse_peer_header(body)
+                return
+            peer = _parse_peer_header(body_class)
             if peer:
                 push("peer", peer["kind"], peer["text"], peer=peer)
-                return events
-            if body.startswith("<local-command") or body.startswith("<command-") \
-                    or body.startswith("<task-notification>") or body.startswith("<system-reminder>") \
-                    or body.startswith("[Request interrupted") or is_meta:
-                push("system", "meta", _clean_text(_one_line(body, 2000)), systemKind="transcript-meta")
-                return events
-            push("user", "text", _clean_text(body))
+                return
+            if body_class.startswith("<local-command") or body_class.startswith("<command-") \
+                    or body_class.startswith("<task-notification>") or body_class.startswith("<system-reminder>") \
+                    or body_class.startswith("[Request interrupted") or meta_flag or is_meta:
+                push("system", "meta", _clean_text(_one_line(body_class, 2000)), systemKind="transcript-meta")
+                return
+            push("user", "text", _clean_text(body_class))
+
+        content = message.get("content")
+        if isinstance(content, str):
+            classify_user_text(content)
             return events
         if isinstance(content, list):
             for block in content:
@@ -746,15 +840,7 @@ def _parse_jsonl_line(raw, fallback_id, tool_names):
                     push("tool", "result", result_text, toolId=tid, toolName=name,
                          error=True if block.get("is_error") else None)
                 elif btype == "text":
-                    body = _clean_text(block.get("text") or "")
-                    if not body.strip():
-                        continue
-                    cross = _parse_cross_session_message(body)
-                    peer = cross or _parse_peer_header(body)
-                    if peer:
-                        push("peer", peer["kind"], peer["text"], peer=peer)
-                    else:
-                        push("user", "text", body)
+                    classify_user_text(block.get("text") or "")
                 elif btype == "image":
                     src = block.get("source") if isinstance(block.get("source"), dict) else {}
                     media = str(src.get("media_type") or "image")
@@ -816,29 +902,230 @@ def _trim_events_by_line(entries, max_events, keep_tail=True):
     return entries[:cut]
 
 
+def _assistant_record_info(raw):
+    """Return (record, message_id) for a mainline assistant record, else None."""
+    if not raw or len(raw) > MAX_RECORD_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        record = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(record, dict) or record.get("type") != "assistant":
+        return None
+    if record.get("isSidechain") is True:
+        return None
+    if record.get("isPreservedTailCopy") is True:
+        return None
+    message = record.get("message") if isinstance(record.get("message"), dict) else {}
+    message_id = str(message.get("id") or "")
+    if not message_id:
+        return None
+    return record, message_id
+
+
+def _gap_event(start, length, reason="oversized"):
+    return {
+        "id": "gap:" + str(start) + ":" + str(start + int(length)),
+        "role": "system",
+        "kind": "gap",
+        "systemKind": "gap",
+        "text": "Skipped " + reason + " transcript record (" + str(int(length)) + " bytes)",
+        "ts": "",
+    }
+
+
+def _capped_events(events, start, end):
+    """Keep one record/run page within the shared event budget, reporting omitted events explicitly."""
+    if len(events) <= MAX_PAGE_EVENTS:
+        return events
+    keep = MAX_PAGE_EVENTS - 1
+    omitted = len(events) - keep
+    return events[:keep] + [{
+        "id": "gap:overflow:" + str(start) + ":" + str(end),
+        "role": "system", "kind": "gap", "systemKind": "gap",
+        "text": "Omitted " + str(omitted) + " events from oversized record",
+        "ts": "",
+    }]
+
+
+def _parse_assistant_run(run_records, tool_names):
+    """Reconstruct one assistant turn from streamed/duplicated message.id records.
+
+    Real Gateway transcripts write streaming deltas as one content block per line (all sharing
+    message.id, stop_reason null until the final chunk), and replay earlier turns later in the file.
+    Coalesce consecutive records with the same message.id into one thinking segment, one text segment
+    and one event per tool_use (by stable tool id). A record that itself carries multiple blocks of the
+    same type starts distinct numbered segments, so repeated identical blocks are never collapsed.
+    """
+    if not run_records:
+        return []
+    first_rec = run_records[0][2]
+    first_msg = first_rec.get("message") if isinstance(first_rec.get("message"), dict) else {}
+    message_id = str(first_msg.get("id") or "")
+    ts = str(first_rec.get("timestamp") or "")
+    if not ts:
+        for _s, _raw, rec in run_records:
+            if rec.get("timestamp"):
+                ts = str(rec.get("timestamp"))
+                break
+    think_segments = []
+    text_segments = []
+    items = []
+    tool_ordinal = 0
+    for _start, _raw, record in run_records:
+        message = record.get("message") if isinstance(record.get("message"), dict) else {}
+        content = message.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            continue
+        type_counts = {}
+        for block in content:
+            if isinstance(block, dict):
+                btype = str(block.get("type") or "")
+                type_counts[btype] = type_counts.get(btype, 0) + 1
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            if btype == "thinking":
+                raw_value = block.get("thinking") or block.get("text") or ""
+                if not str(raw_value).strip():
+                    continue
+                if type_counts.get(btype, 0) > 1:
+                    think_segments.append(str(raw_value))
+                    items.append({"kind": "think", "idx": len(think_segments) - 1})
+                elif think_segments:
+                    think_segments[-1] += str(raw_value)
+                else:
+                    think_segments.append(str(raw_value))
+                    items.append({"kind": "think", "idx": 0})
+            elif btype == "text":
+                raw_value = block.get("text") or ""
+                if not str(raw_value).strip():
+                    continue
+                if type_counts.get(btype, 0) > 1:
+                    text_segments.append(str(raw_value))
+                    items.append({"kind": "text", "idx": len(text_segments) - 1})
+                elif text_segments:
+                    text_segments[-1] += str(raw_value)
+                else:
+                    text_segments.append(str(raw_value))
+                    items.append({"kind": "text", "idx": 0})
+            elif btype == "tool_use":
+                tid = str(block.get("id") or "")
+                name = str(block.get("name") or "tool")
+                if tid:
+                    tool_names[tid] = name
+                tool_ordinal += 1
+                items.append({
+                    "kind": "tool", "tid": tid, "name": name,
+                    "input": block.get("input"), "ord": tool_ordinal,
+                })
+    events = []
+    seen_tools = set()
+    for item in items:
+        if item["kind"] == "think":
+            body = _clean_text(think_segments[item["idx"]])
+            if not body.strip():
+                continue
+            events.append({
+                "id": "msg:" + message_id + "#think:" + str(item["idx"]),
+                "role": "thought", "kind": "thought", "text": body, "ts": ts,
+            })
+        elif item["kind"] == "text":
+            body = _clean_text(text_segments[item["idx"]])
+            if not body.strip():
+                continue
+            events.append({
+                "id": "msg:" + message_id + "#text:" + str(item["idx"]),
+                "role": "assistant", "kind": "text", "text": body, "ts": ts,
+            })
+        else:
+            tid = item["tid"]
+            if tid:
+                if tid in seen_tools:
+                    continue
+                seen_tools.add(tid)
+                tool_key = tid
+            else:
+                digest = hashlib.sha1(
+                    (item["name"] + "\x00" + str(item["ord"])).encode("utf-8", "replace")
+                ).hexdigest()[:16]
+                tool_key = "noid-" + digest
+            event = {
+                "id": "msg:" + message_id + "#tool:" + tool_key,
+                "role": "toolcall", "kind": "toolcall",
+                "text": _clean_text(_toolcall_summary(item["name"], item["input"])),
+                "ts": ts,
+                "toolName": item["name"],
+                "input": _json_stringify(item["input"], MAX_TOOL_INPUT),
+            }
+            if tid:
+                event["toolId"] = tid
+            events.append(event)
+    return events
+
+
 def _normalize_lines(entries, stream_key):
     """entries: [(line_start_offset, raw_line_bytes)]. Returns [(event, start, end)]."""
+    if stream_key not in _TOOL_NAMES and len(_TOOL_NAMES) >= 256:
+        try:
+            _TOOL_NAMES.pop(next(iter(_TOOL_NAMES)))
+        except Exception:
+            pass
     tool_names = _TOOL_NAMES.setdefault(stream_key, {})
     out = []
     seen_ids = set()
-    for start, raw in entries:
+    i = 0
+    total_entries = len(entries)
+    while i < total_entries:
+        start, raw = entries[i]
         if not raw or not raw.strip():
+            i += 1
             continue
         if len(raw) > MAX_RECORD_BYTES:
-            continue  # explicit bound for a malformed/oversized single record
+            gap = _gap_event(start, len(raw), "oversized")
+            if gap["id"] not in seen_ids:
+                seen_ids.add(gap["id"])
+                out.append((gap, start, start + len(raw) + 1))
+            i += 1
+            continue
+        info = _assistant_record_info(raw)
+        if info:
+            run = [(start, raw, info[0])]
+            j = i + 1
+            while j < total_entries:
+                st2, raw2 = entries[j]
+                info2 = _assistant_record_info(raw2)
+                if not info2 or info2[1] != info[1]:
+                    break
+                run.append((st2, raw2, info2[0]))
+                j += 1
+                msg2 = info2[0].get("message") if isinstance(info2[0].get("message"), dict) else {}
+                if msg2.get("stop_reason"):
+                    break  # message complete; any later same message.id record is a replay, not a chunk
+            run_end = run[-1][0] + len(run[-1][1]) + 1
+            run_events = _capped_events(_parse_assistant_run(run, tool_names), start, run_end)
+            for event in run_events:
+                if event["id"] in seen_ids:
+                    continue
+                seen_ids.add(event["id"])
+                out.append((event, start, run_end))
+            i = j
+            continue
         fallback_id = "r" + str(start)
-        events = _parse_jsonl_line(raw, fallback_id, tool_names)
+        events = _capped_events(_parse_jsonl_line(raw, fallback_id, tool_names),
+                                start, start + len(raw) + 1)
         for idx, event in enumerate(events):
-            # A record with multiple blocks already gets id base#i; raw offset fallback keeps #i too.
             if not event.get("id"):
                 event["id"] = fallback_id + "#" + str(idx)
-            # Real Gateway transcripts replay earlier history blocks on resume/fork (same record
-            # uuid + timestamp repeated later in the file). One logical event is one stable id: emit
-            # it once per page; the page's seen-set keeps that exact-once across pages too.
             if event["id"] in seen_ids:
                 continue
             seen_ids.add(event["id"])
             out.append((event, start, start + len(raw) + 1))
+        i += 1
     if len(tool_names) > 4000:
         trimmed = dict(list(tool_names.items())[-2000:])
         tool_names.clear()
@@ -866,19 +1153,43 @@ def _read_at(path, start, length):
         return fh.read(length)
 
 
-def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS):
-    size = os.path.getsize(path)
+def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None):
+    if size is None:
+        size = os.path.getsize(path)
+    size = int(size)
     if size <= 0:
         return {"events": [], "startOffset": 0, "endOffset": 0, "hasOlder": False, "reset": True}
     raw_start = max(0, size - max_bytes)
-    # Grow back to the start of the line the byte window landed in: the newest record can be larger
-    # than the byte budget, and skipping it would leave the newest event unreadable until another one
-    # arrived. A chunk that begins at a line boundary needs no "discard first partial line" rule.
+    skipped = None
     start = _line_start_at_or_before(path, raw_start)
-    chunk = _read_at(path, start, size - start)
-    entries, consumed = _split_complete_lines(chunk, start)
-    end_offset = start + consumed
+    if start is None:
+        # The line containing raw_start is larger than the bounded backward scan. Start at raw_start,
+        # discard the partial leading line (explicit gap), and keep every complete line after it.
+        start = raw_start
+        chunk = _read_at(path, start, size - start)
+        first_nl = chunk.find(b"\n")
+        if first_nl < 0:
+            return {"events": [ _gap_event(start, len(chunk), "oversized/partial") ],
+                    "startOffset": start, "endOffset": size, "hasOlder": start > 0, "reset": True}
+        skipped_len = first_nl + 1
+        skipped = (start, start + skipped_len)
+        start = start + skipped_len
+        chunk = chunk[skipped_len:]
+        entries, consumed = _split_complete_lines(chunk, start)
+        end_offset = start + consumed
+    else:
+        # Grow back to the start of an assistant streaming message run so coalescing never sees only
+        # a suffix of one message at a page edge.
+        run_start = _assistant_run_start_before(path, start, size=size)
+        if run_start < start:
+            start = run_start
+        chunk = _read_at(path, start, size - start)
+        entries, consumed = _split_complete_lines(chunk, start)
+        end_offset = start + consumed
     normalized = _normalize_lines(entries, stream_key)
+    if skipped:
+        normalized.insert(0, (_gap_event(skipped[0], skipped[1] - skipped[0], "partial/oversized"),
+                              skipped[0], skipped[1]))
     normalized = _trim_events_by_line(normalized, max_events, keep_tail=True)
     if not normalized:
         return {"events": [], "startOffset": start, "endOffset": end_offset,
@@ -888,18 +1199,40 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
             "endOffset": end_offset, "hasOlder": start_offset > 0, "reset": True}
 
 
-def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS):
-    size = os.path.getsize(path)
+def _skip_oversized_line(path, pos, size, limit=MAX_LINE_SCAN_BYTES):
+    """Skip one forward record line whose newline lies beyond the initial read window.
+
+    Bounded scan: never returns a cursor in the middle of a line. If no newline appears within the
+    scan budget, consume the remainder as one explicit oversized gap (cursor reaches EOF).
+    """
+    cursor = pos
+    end_limit = min(size, pos + limit)
+    while cursor < end_limit:
+        block = _read_at(path, cursor, min(65536, end_limit - cursor))
+        if not block:
+            break
+        idx = block.find(b"\n")
+        if idx >= 0:
+            return cursor + idx + 1
+        cursor += len(block)
+    return size
+
+
+def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None):
+    if size is None:
+        size = os.path.getsize(path)
+    size = int(size)
     if after < 0 or after > size:
         return None  # caller resets to a fresh tail
     pos = after
-    entries = []
-    while pos < size and (pos - after) < max_bytes and len(entries) < max_events * 4:
+    raw_entries = []
+    gap_tuples = []
+    torn_tail = False
+    hard_cap = max_bytes * 4
+    while pos < size and (pos - after) < hard_cap:
         want = min(65536, size - pos)
-        # Ensure a single long record can be completed up to MAX_RECORD_BYTES.
         line_read = 0
         chunk_base = pos
-        saw_nl = False
         while True:
             block = _read_at(path, chunk_base, min(want if line_read == 0 else 65536, size - chunk_base))
             if not block:
@@ -909,73 +1242,154 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
             saw_nl = b"\n" in block
             if saw_nl or line_read >= MAX_RECORD_BYTES or chunk_base >= size:
                 break
-        # Parse complete lines from the original start over what we just read; advance to last newline.
-        window_bytes = chunk_base - pos
-        read_chunk = _read_at(path, pos, window_bytes)
+        read_chunk = _read_at(path, pos, chunk_base - pos)
         last_nl = read_chunk.rfind(b"\n")
         if last_nl < 0:
             if chunk_base >= size:
-                # Only a torn trailing record exists: leave it unread for the next poll.
-                return {"events": [], "startOffset": after, "endOffset": after, "hasNewer": False, "reset": False}
-            # A single line larger than MAX_RECORD_BYTES: skip it entirely so the cursor cannot wedge.
-            pos = chunk_base
+                torn_tail = True
+                break  # torn trailing record: leave it unread for the next poll
+            skip_start = pos
+            skip_end = _skip_oversized_line(path, pos, size)
+            if skip_end <= skip_start:
+                break
+            gap_tuples.append((_gap_event(skip_start, skip_end - skip_start, "oversized"),
+                               skip_start, skip_end))
+            pos = skip_end
             continue
         consumed_bytes = last_nl + 1
-        sub = read_chunk[:consumed_bytes]
-        ents, _ = _split_complete_lines(sub, pos)
-        new_entries = _normalize_lines(ents, stream_key)
-        entries.extend(new_entries)
+        ents, _ = _split_complete_lines(read_chunk[:consumed_bytes], pos)
+        raw_entries.extend(ents)
         pos += consumed_bytes
-        if len(entries) >= max_events or (pos - after) >= max_bytes:
+        last_raw = raw_entries[-1][1] if raw_entries else b""
+        info = _assistant_record_info(last_raw)
+        run_complete = True
+        if info:
+            msg = info[0].get("message") if isinstance(info[0].get("message"), dict) else {}
+            run_complete = bool(msg.get("stop_reason"))
+        if len(raw_entries) >= max_events * 4 or (pos - after) >= max_bytes:
+            if not run_complete and pos < size and (pos - after) < hard_cap:
+                continue  # finish the streamed assistant message before ending this page
             break
+    normalized = _normalize_lines(raw_entries, stream_key) if raw_entries else []
+    entries = normalized + gap_tuples
+    entries.sort(key=lambda row: (row[1], row[2]))
     if not entries:
-        return {"events": [], "startOffset": after, "endOffset": pos, "hasNewer": pos < size, "reset": False}
+        return {"events": [], "startOffset": after, "endOffset": pos,
+                "hasNewer": (pos < size) and not torn_tail, "reset": False}
     trimmed = _trim_events_by_line(entries, max_events, keep_tail=False)
-    end_offset = trimmed[-1][2]  # end of last returned line (includes its newline)
+    end_offset = trimmed[-1][2]  # end of last returned record (includes its newline)
+    more_entries = len(trimmed) < len(entries)
+    has_newer = more_entries or ((end_offset < size) and not torn_tail)
     return {"events": [e for e, _s, _e in trimmed], "startOffset": after,
-            "endOffset": min(end_offset, size), "hasNewer": (end_offset < size), "reset": False}
+            "endOffset": min(end_offset, size), "hasNewer": has_newer, "reset": False}
 
 
 def _line_start_at_or_before(path, pos):
-    """The start of the line containing byte `pos`, or `pos` itself when it is a line boundary."""
+    """Bounded start of the line containing byte `pos`, or None when the line exceeds the scan cap."""
     if pos <= 0:
         return 0
     with open(path, "rb") as fh:
         fh.seek(pos - 1)
         if fh.read(1) == b"\n":
             return pos
+    lower = max(0, pos - MAX_LINE_SCAN_BYTES)
     scan = pos
-    while scan > 0:
-        base = max(0, scan - 65536)
+    while scan > lower:
+        base = max(lower, scan - 65536)
         data = _read_at(path, base, scan - base)
         idx = data.rfind(b"\n")
         if idx >= 0:
             return base + idx + 1
         scan = base
-    return 0
+    return None
 
 
-def _read_before(path, stream_key, before, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS):
-    size = os.path.getsize(path)
+def _read_line_at(path, offset, size=None, limit=MAX_LINE_SCAN_BYTES):
+    if size is None:
+        size = os.path.getsize(path)
+    pos = offset
+    chunks = []
+    total = 0
+    while pos < size and total < limit:
+        block = _read_at(path, pos, min(65536, min(limit - total, size - pos)))
+        if not block:
+            break
+        idx = block.find(b"\n")
+        if idx >= 0:
+            chunks.append(block[:idx])
+            return b"".join(chunks), pos + idx + 1
+        chunks.append(block)
+        pos += len(block)
+        total += len(block)
+    return None, None
+
+
+def _assistant_run_start_before(path, start, max_back=MAX_RUN_BACK_BYTES, size=None):
+    """If the line at `start` is part of an assistant message run, walk back to the run's first line."""
+    if start <= 0:
+        return start
+    if size is None:
+        size = os.path.getsize(path)
+    size = int(size)
+    line, _next = _read_line_at(path, start, size)
+    info = _assistant_record_info(line) if line is not None else None
+    if not info:
+        return start
+    message_id = info[1]
+    window_start = max(0, start - max_back)
+    chunk = _read_at(path, window_start, start - window_start)
+    entries, _consumed = _split_complete_lines(chunk, window_start)
+    current = start
+    for offset, raw in reversed(entries):
+        info2 = _assistant_record_info(raw)
+        if info2 and info2[1] == message_id:
+            current = offset
+        else:
+            break
+    return current
+
+
+def _read_before(path, stream_key, before, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None):
+    if size is None:
+        size = os.path.getsize(path)
+    size = int(size)
     if before <= 0:
         return {"events": [], "startOffset": 0, "endOffset": 0, "hasOlder": False, "reset": False}
     before = min(before, size)
     raw_start = max(0, before - max_bytes)
-    # Back up to a line boundary so a chunk that lands inside a huge record still includes that
-    # complete record instead of an unparseable tail with no cursor progress (the before=start loop).
+    skipped = None
     start = _line_start_at_or_before(path, raw_start)
-    chunk = _read_at(path, start, before - start)
-    entries, consumed = _split_complete_lines(chunk, start)
+    if start is None:
+        start = raw_start
+        chunk = _read_at(path, start, before - start)
+        first_nl = chunk.find(b"\n")
+        if first_nl < 0:
+            gap = _gap_event(start, before - start, "partial/oversized")
+            return {"events": [gap], "startOffset": start, "endOffset": before,
+                    "hasOlder": start > 0, "reset": False}
+        skipped_len = first_nl + 1
+        skipped = (start, start + skipped_len)
+        start = start + skipped_len
+        entries, consumed = _split_complete_lines(chunk[skipped_len:], start)
+        end_offset = start + consumed
+    else:
+        run_start = _assistant_run_start_before(path, start, size=size)
+        if run_start < start:
+            start = run_start
+        chunk = _read_at(path, start, before - start)
+        entries, consumed = _split_complete_lines(chunk, start)
+        end_offset = start + consumed
     normalized = _normalize_lines(entries, stream_key)
+    if skipped:
+        normalized.insert(0, (_gap_event(skipped[0], skipped[1] - skipped[0], "partial/oversized"),
+                              skipped[0], skipped[1]))
     normalized = _trim_events_by_line(normalized, max_events, keep_tail=True)
     if not normalized:
-        # Every chunk starts at a line boundary strictly before `before` (start <= raw_start < before),
-        # so this cursor always moves strictly backward even when the chunk holds only skipped records.
-        return {"events": [], "startOffset": start, "endOffset": before,
+        return {"events": [], "startOffset": start, "endOffset": end_offset,
                 "hasOlder": start > 0, "reset": False}
     start_offset = normalized[0][1]
     return {"events": [e for e, _s, _e in normalized], "startOffset": start_offset,
-            "endOffset": start + consumed, "hasOlder": start_offset > 0, "reset": False}
+            "endOffset": end_offset, "hasOlder": start_offset > 0, "reset": False}
 
 
 def _file_identity(st):
@@ -1023,8 +1437,12 @@ def _parse_cursor(value, name):
     return number
 
 
-def handle_request(name, root_pid, options=None, config_home=None, descendants=None):
+def handle_request(name, root_pid, options=None, config_home=None, descendants=None,
+                   expected_start_token=""):
     """Entry point for the muxd `livechat` host command. Pure read-only; never raises on bad input."""
+    if expected_start_token and not _process_identity_token_matches(root_pid, expected_start_token):
+        return {"ok": False, "code": "stale-session",
+                "detail": "registered tab process instance is gone or changed"}
     options = options if isinstance(options, dict) else {}
     try:
         after = _parse_cursor(options.get("after"), "after")
@@ -1089,31 +1507,31 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
     cursor = before if before is not None else after
     try:
         if client_key and not key_matches:
-            return finish(_read_tail(path, stream_key), True, "leaf-changed")
+            return finish(_read_tail(path, stream_key, size=size), True, "leaf-changed")
         if client_gen and not gen_matches:
-            return finish(_read_tail(path, stream_key), True, "file-changed")
+            return finish(_read_tail(path, stream_key, size=size), True, "file-changed")
         if after is not None and after > size:
-            return finish(_read_tail(path, stream_key), True, "truncated")
+            return finish(_read_tail(path, stream_key, size=size), True, "truncated")
         if before is not None and before > size:
-            return finish(_read_tail(path, stream_key), True, "truncated")
+            return finish(_read_tail(path, stream_key, size=size), True, "truncated")
         if cursor is not None and key_matches and gen_matches and client_key:
             expected_anchor = _cursor_anchor(path, cursor, size)
             if rewrite_suspected or client_sig != expected_anchor:
-                return finish(_read_tail(path, stream_key), True, "rewritten")
+                return finish(_read_tail(path, stream_key, size=size), True, "rewritten")
             if before is not None:
-                page = _read_before(path, stream_key, before)
+                page = _read_before(path, stream_key, before, size=size)
                 result = finish(page, False)
                 result["hasNewer"] = result.get("endOffset", 0) < size
                 return result
             if after is not None:
-                page = _read_after(path, stream_key, after)
+                page = _read_after(path, stream_key, after, size=size)
                 if page is not None:
                     result = finish(page, False)
                     result["hasOlder"] = after > 0
                     return result
-                return finish(_read_tail(path, stream_key), True, "truncated")
+                return finish(_read_tail(path, stream_key, size=size), True, "truncated")
         reason = "rewritten" if cursor is not None else "initial"
-        return finish(_read_tail(path, stream_key), True, reason)
+        return finish(_read_tail(path, stream_key, size=size), True, reason)
     except Exception as error:
         return {"ok": False, "code": "read-error", "detail": str(error)[:200]}
 

@@ -382,6 +382,45 @@ class ResolverAndHandleTests(unittest.TestCase):
         self.assertEqual([e["text"] for e in switched["events"]], ["root operator prompt"])
         self.assertEqual(switched["resetReason"] != "initial", True)
 
+    def test_size_snapshot_ignores_concurrent_append_and_keeps_cursor_anchor(self):
+        first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(first["ok"])
+        appended = (json.dumps({"type": "assistant", "uuid": "race-append-1",
+                                "message": {"role": "assistant",
+                                            "content": [{"type": "text", "text": "race appended"}]}}) + "\n").encode()
+        state = {"done": False}
+        orig = live_chat._read_after
+
+        def growing(path, stream_key, after, *args, **kwargs):
+            if not state["done"]:
+                with open(self.leaf_path, "ab") as fh:
+                    fh.write(appended)
+                state["done"] = True
+            return orig(path, stream_key, after, *args, **kwargs)
+
+        live_chat._read_after = growing
+        try:
+            raced = live_chat.handle_request(
+                "tab-2bf8", 11256,
+                {"key": first["streamKey"], "gen": first["fileId"],
+                 "sig": first["endAnchor"], "after": first["endOffset"]},
+                config_home=self.cfg, descendants={self.gw_pid})
+        finally:
+            live_chat._read_after = orig
+        self.assertTrue(raced["ok"])
+        self.assertFalse(raced["reset"])
+        self.assertLessEqual(raced["endOffset"], first["fileSize"],
+                             "page offsets stay inside the stat snapshot prefix")
+        # The signed anchor must match the returned offset on the next poll (no false rewrite reset).
+        follow = live_chat.handle_request(
+            "tab-2bf8", 11256,
+            {"key": first["streamKey"], "gen": first["fileId"],
+             "sig": raced["endAnchor"], "after": raced["endOffset"]},
+            config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(follow["ok"])
+        self.assertFalse(follow["reset"])
+        self.assertIn("race appended", [e["text"] for e in follow["events"]])
+
     def test_truncation_and_bad_cursors(self):
         first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
         truncated = live_chat.handle_request(
@@ -456,10 +495,10 @@ class ResolverAndHandleTests(unittest.TestCase):
                          {"rootSessionId": self.root_sid})
         self._set_viewer(evil_sid, updated="2027-01-01T23:10:00Z")
         r = self._resolve()
-        # falls back to the process session's own transcript, never the escaped path
-        self.assertTrue(r["ok"])
-        self.assertNotEqual(r["viewedSessionId"], evil_sid)
-        self.assertEqual(os.path.normcase(r["transcriptPath"]), os.path.normcase(os.path.realpath(self.root_path)))
+        # Fail closed on the selected leaf instead of silently substituting the root transcript.
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["code"], "unresolved-leaf")
+        self.assertNotIn("transcriptPath", r)
 
     def test_missing_transcript_reports_unresolved(self):
         os.remove(self.root_path)
@@ -472,7 +511,27 @@ class ResolverAndHandleTests(unittest.TestCase):
         os.remove(self.leaf_path)
         r = self._resolve()
         self.assertFalse(r["ok"])
-        self.assertEqual(r["code"], "unresolved-transcript")
+        self.assertEqual(r["code"], "unresolved-leaf")
+
+        # With no viewer marker (selected root) a missing root transcript is unresolved-transcript.
+        self._set_viewer(self.proc_sid)
+        r2 = self._resolve()
+        self.assertFalse(r2["ok"])
+        self.assertEqual(r2["code"], "unresolved-transcript")
+
+    def test_ambiguous_gateway_and_stale_session_token_fail_closed(self):
+        other_pid = self.gw_pid + 1
+        self._write_json(os.path.join(self.cfg, "gateway-sessions", "other-session.json"), {
+            "peer": {"sessionId": "11111111-2222-4333-8444-555555555555", "pid": other_pid,
+                     "status": "idle"},
+        })
+        r = live_chat.resolve_transcript(11256, descendants={self.gw_pid, other_pid}, config_home=self.cfg)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["code"], "ambiguous-gateway")
+        stale = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg,
+                                        descendants={self.gw_pid}, expected_start_token="deadbeef")
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["code"], "stale-session")
 
 
 class RealClassifierTests(unittest.TestCase):
@@ -555,6 +614,172 @@ class RealClassifierTests(unittest.TestCase):
         self.assertTrue(any(e["role"] == "tool" and "image/png" in e["text"] for e in events))
         self.assertTrue(any(e["role"] == "user" and "image/jpeg" in e["text"] for e in events))
         self.assertFalse(any("AAAA" * 100 in e["text"] for e in events))
+
+
+class HardeningTests(unittest.TestCase):
+    def setUp(self):
+        live_chat.reset_caches()
+        self.tmp = tempfile.mkdtemp(prefix="har61-hardening-")
+        self.path = os.path.join(self.tmp, "t.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, raw_lines):
+        data = b"".join((line if isinstance(line, bytes) else json.dumps(line).encode()) + b"\n"
+                        for line in raw_lines)
+        with open(self.path, "wb") as fh:
+            fh.write(data)
+        entries, _ = live_chat._split_complete_lines(data, 0)
+        return entries
+
+    def test_streamed_chunks_coalesce_by_message_id_and_replay_once(self):
+        def chunk(kind, text, stop=None):
+            return {"type": "assistant", "uuid": "u-" + kind + "-" + text[:4], "timestamp": "2027-01-01T10:00:00Z",
+                    "message": {"id": "msg_stream_A", "role": "assistant", "stop_reason": stop,
+                                "content": [{"type": kind, ("thinking" if kind == "thinking" else "text"): text}]}}
+        stream = [
+            chunk("thinking", "Let me "), chunk("text", "Dismissed"),
+            chunk("thinking", "check."), chunk("text", " the standing chron", "end_turn"),
+        ]
+        entries = self._write(stream + stream)  # exact replay later in the file (separate message run)
+        events = [e for e, _s, _x in live_chat._normalize_lines(entries, "stream|chunks")]
+        self.assertEqual([e["role"] for e in events], ["thought", "assistant"])
+        self.assertEqual(events[0]["text"], "Let me check.")
+        self.assertEqual(events[1]["text"], "Dismissed the standing chron")
+        self.assertEqual(len({e["id"] for e in events}), 2, "replayed stream chunks keep one stable id each")
+
+        # A single record with two identical text blocks must NOT collapse into one event.
+        rec = {"type": "assistant", "uuid": "u-repeat", "timestamp": "2027-01-01T10:01:00Z",
+               "message": {"id": "msg_repeat_B", "role": "assistant", "content": [
+                   {"type": "text", "text": "same words"}, {"type": "text", "text": "same words"}]}}
+        events2 = [e for e, _s, _x in live_chat._normalize_lines([(0, json.dumps(rec).encode())], "stream|repeat")]
+        self.assertEqual([e["role"] for e in events2], ["assistant", "assistant"])
+        self.assertNotEqual(events2[0]["id"], events2[1]["id"])
+        self.assertEqual([e["text"] for e in events2], ["same words", "same words"])
+
+    def test_read_after_torn_trailing_keeps_complete_events_and_wakes_on_completion(self):
+        complete = json.dumps({"type": "user", "uuid": "complete-1",
+                               "message": {"role": "user", "content": "complete first"}}).encode() + b"\n"
+        torn_head = b'{"type":"assistant","uuid":"torn-1","message":{"role":"assistant","content":[{"type":"text","text":"torn event"}]}'
+        with open(self.path, "wb") as fh:
+            fh.write(complete + torn_head)
+        page = live_chat._read_after(self.path, "torn|k", 0, max_bytes=5000)
+        self.assertEqual([e["text"] for e in page["events"]], ["complete first"])
+        self.assertFalse(page["hasNewer"], "incomplete trailing bytes must not spin-poll")
+        self.assertEqual(page["endOffset"], len(complete))
+        with open(self.path, "ab") as fh:
+            fh.write(b"}\n")
+        poll = live_chat._read_after(self.path, "torn|k", page["endOffset"], max_bytes=5000)
+        self.assertEqual([e["text"] for e in poll["events"]], ["torn event"])
+        self.assertFalse(poll["reset"])
+
+    def test_preserved_tail_copies_dropped_and_list_user_blocks_classified(self):
+        records = [
+            {"type": "assistant", "uuid": "assist-keep", "isPreservedTailCopy": False,
+             "message": {"id": "msg_tail_A", "role": "assistant",
+                         "content": [{"type": "text", "text": "assistant content"}]}},
+            {"type": "assistant", "uuid": "assist-copy", "isPreservedTailCopy": True,
+             "message": {"id": "msg_tail_A", "role": "assistant",
+                         "content": [{"type": "text", "text": "assistant content"}]}},
+            {"type": "user", "uuid": "user-copy", "isPreservedTailCopy": True,
+             "message": {"role": "user", "content": "preserved operator copy must drop"}},
+            {"type": "user", "uuid": "list-meta", "message": {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>runtime note</system-reminder>"},
+                {"type": "text", "text": "[Request interrupted by user for tool use]"},
+                {"type": "text", "text": "Message from Leaf 9: peer results"},
+                {"type": "text", "text": "real operator prompt"},
+            ]}},
+            {"type": "user", "uuid": "list-meta-flag", "isMeta": True,
+             "message": {"role": "user", "content": [{"type": "text", "text": "internal meta"}]}},
+        ]
+        entries = [(i, json.dumps(rec).encode()) for i, rec in enumerate(records)]
+        events = [e for e, _s, _x in live_chat._normalize_lines(entries, "tail|classifier")]
+        self.assertFalse(any("preserved operator copy" in e["text"] for e in events))
+        self.assertEqual([e["text"] for e in events if e["role"] == "assistant"], ["assistant content"])
+        users = [e["text"] for e in events if e["role"] == "user"]
+        self.assertEqual(users, ["real operator prompt"])
+        self.assertTrue(any(e["role"] == "system" and "runtime note" in e["text"] for e in events))
+        self.assertTrue(any(e["role"] == "system" and "Request interrupted" in e["text"] for e in events))
+        self.assertTrue(any(e["role"] == "peer" and e["peer"].get("sender") == "Leaf 9" for e in events))
+        self.assertTrue(any(e["role"] == "system" and "internal meta" in e["text"] for e in events))
+
+    def test_peer_payload_allowlisted_redacted_and_bounded(self):
+        raw_peer = "\n".join([
+            'Gateway peer message from "agent" (peer-session-1)',
+            "Kind: message",
+            "Message ID: m-1",
+            "Reply-to: r-1",
+            "Summary: token=supersecret " + ("S" * 900),
+            "",
+            "body Authorization: Bearer abcdefghijklmnop password=\"hunter2\" sk-ant-abcdef1234567890 " + ("B" * 5000),
+        ])
+        rec = {"type": "user", "uuid": "peer-raw", "timestamp": "2027-01-01T10:02:00Z",
+               "message": {"role": "user", "content": raw_peer}}
+        events = [e for e, _s, _x in live_chat._normalize_lines([(0, json.dumps(rec).encode())], "peer|raw")]
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev["role"], "peer")
+        peer = ev["peer"]
+        self.assertNotIn("text", peer, "nested peer metadata never forwards the raw body")
+        self.assertNotIn("supersecret", json.dumps(peer))
+        self.assertNotIn("abcdefghijklmnop", json.dumps(peer))
+        self.assertLessEqual(len(peer["summary"]), 300)
+        self.assertNotIn("sk-ant-abcdef1234567890", ev["text"])
+        self.assertNotIn("hunter2", ev["text"])
+        self.assertLessEqual(len(ev["text"]), live_chat.MAX_EVENT_TEXT + 100)
+
+        # Quoted JSON credential keys in tool inputs are redacted too.
+        tool_rec = {"type": "assistant", "uuid": "u-tool-secret", "timestamp": "2027-01-01T10:03:00Z",
+                    "message": {"id": "msg_tool_secret", "role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_secret", "name": "Bash",
+                         "input": {"password": "hunter2", "api_key": "sk-ant-abcdef1234567890", "cmd": "echo hi"}}]}}
+        tool_events = [e for e, _s, _x in live_chat._normalize_lines(
+            [(0, json.dumps(tool_rec).encode())], "tool|secret")]
+        self.assertEqual(len(tool_events), 1)
+        self.assertNotIn("hunter2", tool_events[0]["input"])
+        self.assertNotIn("sk-ant-abcdef1234567890", tool_events[0]["input"])
+        self.assertNotIn("hunter2", tool_events[0]["text"])
+
+    def test_bounded_scan_and_oversized_forward_gap_without_midline_cursor(self):
+        # Shrink bounds for a deterministic small test.
+        old_record, old_scan, old_events = (live_chat.MAX_RECORD_BYTES, live_chat.MAX_LINE_SCAN_BYTES,
+                                            live_chat.MAX_PAGE_EVENTS)
+        live_chat.MAX_RECORD_BYTES = 200
+        live_chat.MAX_LINE_SCAN_BYTES = 300
+        live_chat.MAX_PAGE_EVENTS = 4
+        try:
+            huge = json.dumps({"type": "user", "uuid": "huge-1",
+                               "message": {"role": "user", "content": "X" * 1000}}).encode()
+            normal = json.dumps({"type": "user", "uuid": "after-1",
+                                 "message": {"role": "user", "content": "after huge"}}).encode()
+            with open(self.path, "wb") as fh:
+                fh.write(huge + b"\n" + normal + b"\n")
+            self.assertIsNone(live_chat._line_start_at_or_before(self.path, len(huge)))
+            tail = live_chat._read_tail(self.path, "k", max_bytes=5000)
+            self.assertTrue(any(e.get("kind") == "gap" for e in tail["events"]))
+            self.assertTrue(any(e.get("text") == "after huge" for e in tail["events"]))
+
+            # Forward oversized record: skip to the newline, never leave a cursor inside the huge line.
+            page = live_chat._read_after(self.path, "k", 0, max_bytes=5000)
+            self.assertTrue(any(e.get("kind") == "gap" for e in page["events"]))
+            self.assertEqual(page["endOffset"], len(huge) + 1 + len(normal) + 1)
+            self.assertTrue(any(e.get("text") == "after huge" for e in page["events"]))
+
+            # A record with more blocks than the page budget is explicitly capped with a gap event.
+            live_chat.MAX_RECORD_BYTES = 4096
+            blocks = [{"type": "text", "text": "t%d" % i} for i in range(10)]
+            big = {"type": "assistant", "uuid": "u-many", "timestamp": "2027-01-01T10:05:00Z",
+                   "message": {"id": "msg_many_C", "role": "assistant", "content": blocks}}
+            evs = [e for e, _s, _x in live_chat._normalize_lines(
+                [(0, json.dumps(big).encode())], "cap|events")]
+            self.assertLessEqual(len(evs), live_chat.MAX_PAGE_EVENTS)
+            self.assertEqual(evs[-1]["kind"], "gap")
+            self.assertIn("Omitted", evs[-1]["text"])
+        finally:
+            live_chat.MAX_RECORD_BYTES = old_record
+            live_chat.MAX_LINE_SCAN_BYTES = old_scan
+            live_chat.MAX_PAGE_EVENTS = old_events
 
 
 if __name__ == "__main__":

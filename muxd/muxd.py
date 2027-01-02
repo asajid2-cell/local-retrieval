@@ -7274,14 +7274,23 @@ async def main():
                                             "code": "unknown-session", "detail": "session is not registered",
                                         }))
                                         return
-                                    pid = live_chat.tab_pid_from_name(name) or int(getattr(session, "child_pid", 0) or 0)
+                                    pid = int(getattr(session, "child_pid", 0) or 0)
+                                    token = str(getattr(session, "child_start_token", "") or "")
+                                    if pid <= 0 or not _same_process_instance(pid, token):
+                                        await ws.send(json.dumps({
+                                            "t": "livechatr", "rid": rid, "ok": False,
+                                            "code": "stale-session",
+                                            "detail": "registered tab process instance is gone or changed",
+                                        }))
+                                        return
                                     opts = {"after": m.get("after"), "before": m.get("before"),
                                             "key": m.get("key", ""), "gen": m.get("gen", ""),
                                             "sig": m.get("sig", "")}
                                     try:
                                         result = await asyncio.get_running_loop().run_in_executor(
                                             None,
-                                            lambda: live_chat.handle_request(name, pid, opts),
+                                            lambda: live_chat.handle_request(
+                                                name, pid, opts, expected_start_token=token),
                                         )
                                     except Exception as error:
                                         result = {"ok": False, "code": "resolve-error",

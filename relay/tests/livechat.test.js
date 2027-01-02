@@ -175,6 +175,39 @@ test('relay refuses an old host lacking livechat and gates public reads', async 
   });
 });
 
+test('relay allowlists nested peer metadata and refuses over-budget event pages without slicing', async t => {
+  await withRelay(t, [...HOST_CAPS, 'livechat'], async ({ harness, host }) => {
+    const seen = [];
+    let mode = 'peer';
+    respondLiveChat(host, seen, () => mode === 'peer' ? ({
+      ok: true, tab: SESSION, streamKey: FIXTURE.streamKey, speaker: 'Leaf 13: babyboy',
+      fileSize: 1, startOffset: 0, endOffset: 1, fileId: 'g', startAnchor: '', endAnchor: '',
+      hasOlder: false, hasNewer: false, reset: false, resetReason: '',
+      events: [{
+        id: 'p1', role: 'peer', text: 'redacted text only', ts: '2027-01-01T10:00:00Z',
+        peer: { sender: 'Leaf 1', kind: 'message', summary: 'S'.repeat(900), text: 'RAW SECRET BODY', extra: 'drop me' },
+      }],
+    }) : ({
+      ok: true, tab: SESSION, streamKey: FIXTURE.streamKey, speaker: 'Leaf 13: babyboy',
+      fileSize: 1, startOffset: 0, endOffset: 1, fileId: 'g', startAnchor: '', endAnchor: '',
+      hasOlder: false, hasNewer: false, reset: false, resetReason: '',
+      events: Array.from({ length: 401 }, (_, i) => ({ id: 'e' + i, role: 'system', text: 'x' })),
+    }));
+    const res = await harness.request('GET', `/api/livechat/${SESSION}?after=0&key=${encodeURIComponent(FIXTURE.streamKey)}&gen=g&sig=x`);
+    assert.equal(res.status, 200, res.text);
+    const peer = res.body.events[0].peer;
+    assert.equal(peer.text, undefined, 'nested raw peer body is never forwarded');
+    assert.equal(peer.extra, undefined, 'only allowlisted peer keys survive');
+    assert.ok(peer.summary.length <= 300);
+    assert.equal(peer.sender, 'Leaf 1');
+    mode = 'overflow';
+    const over = await harness.request('GET', `/api/livechat/${SESSION}?after=0&key=${encodeURIComponent(FIXTURE.streamKey)}&gen=g&sig=x`);
+    assert.equal(over.status, 200, over.text);
+    assert.equal(over.body.ok, false, 'an over-budget host page is refused, not silently sliced');
+    assert.equal(over.body.code, 'bad-host-reply');
+  });
+});
+
 test('relay single-flights identical livechat polls and rejects pending on host disconnect', async t => {
   await withRelay(t, [...HOST_CAPS, 'livechat'], async ({ harness, host }) => {
     const seen = [];

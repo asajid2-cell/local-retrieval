@@ -1393,21 +1393,36 @@ function pickLiveChatResult(raw, rid) {
   if (raw.ok === false) {
     return { ok: false, code: String(raw.code || 'unavailable'), detail: String(raw.detail || '') };
   }
-  const events = Array.isArray(raw.events) ? raw.events.slice(0, 400).map(ev => ({
-    id: String(ev && ev.id || ''),
-    role: String(ev && ev.role || 'text'),
-    text: String(ev && ev.text || ''),
-    ts: String(ev && ev.ts || ''),
-    ...(ev && ev.kind ? { kind: String(ev.kind) } : {}),
-    ...(ev && ev.toolName ? { toolName: String(ev.toolName) } : {}),
-    ...(ev && ev.toolId ? { toolId: String(ev.toolId) } : {}),
-    ...(ev && ev.input ? { input: String(ev.input) } : {}),
-    ...(ev && ev.peer && typeof ev.peer === 'object' ? { peer: ev.peer } : {}),
-    ...(ev && ev.systemKind ? { systemKind: String(ev.systemKind) } : {}),
-    ...(ev && ev.error ? { error: true } : {}),
-    ...(ev && ev.trigger ? { trigger: String(ev.trigger) } : {}),
-    ...(ev && ev.preTokens ? { preTokens: Number(ev.preTokens) || 0 } : {}),
-  })).filter(ev => ev.id) : [];
+  if (Array.isArray(raw.events) && raw.events.length > 400) {
+    return { ok: false, code: 'bad-host-reply', detail: 'livechat event page exceeded the wire budget' };
+  }
+  const events = Array.isArray(raw.events) ? raw.events.map(ev => {
+    const out = {
+      id: String(ev && ev.id || ''),
+      role: String(ev && ev.role || 'text'),
+      text: String(ev && ev.text || ''),
+      ts: String(ev && ev.ts || ''),
+    };
+    if (ev && ev.kind) out.kind = String(ev.kind);
+    if (ev && ev.toolName) out.toolName = String(ev.toolName).slice(0, 200);
+    if (ev && ev.toolId) out.toolId = String(ev.toolId).slice(0, 200);
+    if (ev && ev.input) out.input = String(ev.input).slice(0, 8000);
+    if (ev && ev.peer && typeof ev.peer === 'object') {
+      // Allowlist/bound nested peer metadata at the relay boundary too (never forward raw nested text).
+      out.peer = {};
+      for (const [key, cap] of [['kind', 40], ['sender', 300], ['senderSession', 120],
+        ['messageId', 120], ['replyTo', 120], ['summary', 300]]) {
+        if (ev.peer[key] !== undefined && ev.peer[key] !== null && ev.peer[key] !== '') {
+          out.peer[key] = String(ev.peer[key]).slice(0, cap);
+        }
+      }
+    }
+    if (ev && ev.systemKind) out.systemKind = String(ev.systemKind).slice(0, 80);
+    if (ev && ev.error) out.error = true;
+    if (ev && ev.trigger) out.trigger = String(ev.trigger).slice(0, 80);
+    if (ev && ev.preTokens) out.preTokens = Number(ev.preTokens) || 0;
+    return out;
+  }).filter(ev => ev.id) : [];
   const out = {
     ok: true,
     tab: String(raw.tab || ''),
@@ -4157,6 +4172,15 @@ wssHost.on('connection', (ws, req) => {
         return;
       }
       const prior = hostWs;
+      if (prior && prior !== ws) {
+        // Requests already sent on the replaced link cannot be answered by the new socket; settle them
+        // now instead of hanging until the 5s timeout (the prior close handler no longer owns hostWs).
+        for (const [rid, finish] of pendingLiveChats) {
+          pendingLiveChats.delete(rid);
+          finish({ ok: false, code: 'host-offline' });
+        }
+        liveChatFlights.clear();
+      }
       hostWs = ws;
       helloAccepted = true;
       hostLabel = opaqueIdentity(m.host) || 'pc';

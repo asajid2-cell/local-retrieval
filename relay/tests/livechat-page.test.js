@@ -67,7 +67,9 @@ async function withLivePage(t, opts, fn) {
       requests.push(m);
       let out;
       try { out = opts.handler(m, requests); } catch (e) { out = { ok: false, code: 'test-handler', detail: String(e && e.message || e) }; }
-      host.ws.send(JSON.stringify({ t: 'livechatr', s: m.s, rid: m.rid, ...out }));
+      Promise.resolve(out).then(resolved => {
+        try { host.ws.send(JSON.stringify({ t: 'livechatr', s: m.s, rid: m.rid, ...resolved })); } catch {}
+      });
     });
     context = await browser.newContext({ viewport: opts.viewport || { width: 1280, height: 800 }, locale: 'en-US' });
     context.setDefaultTimeout(15000);
@@ -462,6 +464,140 @@ test('composer is fenced to the displayed leaf: a switch during send leaves the 
     assert.match(out.boundary, /Now viewing Leaf 14: brandnew/);
     const inputs = host.messages.filter(m => m && (m.t === 'i' || m.t === 'r'));
     assert.equal(inputs.length, 0, 'no terminal input reached the session across the leaf switch');
+  });
+});
+
+test('composer fails closed on unresolved Gateway stream, serializes double submit, and re-verifies after paste', async t => {
+  // 1) unresolved Gateway stream blocks sends and keeps the draft.
+  await withLivePage(t, {
+    handler: m => ({ ok: false, code: 'unresolved-leaf', detail: 'selected leaf has no readable transcript' }),
+  }, async ({ page, host }) => {
+    await page.waitForFunction(() => /unresolved-leaf/.test((document.querySelector('#threadnav .tstat') || {}).textContent || ''));
+    await page.evaluate(() => {
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'do not send unresolved';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({ text: document.querySelector('#threadinput').value, tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '' }));
+    assert.equal(state.text, 'do not send unresolved', 'draft kept when Gateway stream is unresolved');
+    assert.match(state.tstat, /unresolved-leaf/);
+    const inputs = host.messages.filter(m => m && (m.t === 'i' || m.t === 'r'));
+    assert.equal(inputs.length, 0, 'nothing reaches the terminal while the stream is unresolved');
+  });
+
+  // 2) double Submit in one tick sends once; second verification after paste catches a leaf switch.
+  const events = [{ id: 'serial-1#0', role: 'user', kind: 'text', text: 'serial base', ts: '2027-01-01T10:00:00Z' }];
+  let nonKey = 0;
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, endOffset: 2000, startOffset: 1000 });
+      nonKey += 1;
+      if (nonKey === 1) return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+      return basePayload({
+        reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf15', speaker: 'Leaf 15: other',
+        viewedSessionId: 'leaf15', leaf: { sessionId: 'leaf15', number: 15, name: 'other', label: 'Leaf 15: other', isRoot: false },
+        startOffset: 10, endOffset: 90, hasOlder: false,
+        events: [{ id: 'other-15#0', role: 'user', kind: 'text', text: 'other leaf', ts: '2027-01-01T23:20:00Z' }],
+      });
+    },
+  }, async ({ page, host }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Pastes = [];
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      try { ws.send = data => { window.__har61Inputs.push(String(data)); }; } catch (e) {}
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'single serialized send';
+      const form = document.querySelector('#composer');
+      form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => /Leaf 15: other/.test((document.querySelector('#threads .th-live-boundary span') || {}).textContent || ''), null, { timeout: 8000 });
+    await page.waitForTimeout(300);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'single serialized send', 'draft remains when post-paste verification rejects');
+    assert.equal(out.inputs.filter(d => d === 'isingle serialized send').length, 1, 'double submit pasted exactly once');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'Enter is never sent after the leaf changed during paste');
+    assert.ok(!out.disabled, 'send button is re-enabled after the in-flight lock clears');
+  });
+});
+
+test('concurrent live poll does not cancel load-earlier, and reset clears stale unseen/scroll state', async t => {
+  const initial = Array.from({ length: 12 }, (_, i) => ({
+    id: `gen-base-${i}#0`, role: i % 2 ? 'assistant' : 'user', kind: 'text', text: `base ${i} ` + 'y'.repeat(80),
+  }));
+  const earlier = [{ id: 'gen-earlier#0', role: 'user', kind: 'text', text: 'earlier page event' }];
+  const added = { id: 'gen-added#0', role: 'assistant', kind: 'text', text: 'added during load earlier' };
+  let phase = 'initial';
+  await withLivePage(t, {
+    viewport: { width: 1280, height: 620 },
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', startOffset: 1000, endOffset: 2000, hasOlder: true, events: initial });
+      if (m.before === 1000) {
+        return new Promise(resolve => setTimeout(() => resolve(basePayload({
+          startOffset: 500, endOffset: 1000, hasOlder: false, hasNewer: true, events: earlier,
+        })), 450));
+      }
+      if (phase === 'append') return basePayload({ startOffset: 2000, endOffset: 2500, hasNewer: false, events: [added] });
+      if (phase === 'append2') return basePayload({ startOffset: 2500, endOffset: 2600, hasNewer: false, events: [{ id: 'gen-added2#0', role: 'assistant', kind: 'text', text: 'second tail for unseen pill' }] });
+      if (phase === 'reset') return basePayload({
+        reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf14', speaker: 'Leaf 14: brandnew',
+        viewedSessionId: 'leaf14', leaf: { sessionId: 'leaf14', number: 14, name: 'brandnew', label: 'Leaf 14: brandnew', isRoot: false },
+        startOffset: 10, endOffset: 90, hasOlder: false,
+        events: [{ id: 'leaf14-only#0', role: 'user', kind: 'text', text: 'leaf 14 only', ts: '2027-01-01T23:30:00Z' }],
+      });
+      return basePayload({ startOffset: 2000, endOffset: 2000, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 12);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+      document.querySelector('#threads .tchip.older').click();
+    });
+    phase = 'append';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="gen-earlier#0"]') && !!document.querySelector('#threads [data-id="gen-added#0"]'), null, { timeout: 8000 });
+    const merged = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      olderBtn: !!document.querySelector('#threads .tchip.older'),
+      loading: (window.__muxLiveChatDebug.state['tab-2bf8'] || {}).loadingOlder,
+    }));
+    assert.equal(merged.ids[0], 'gen-earlier#0', 'earlier page prepended despite concurrent poll');
+    assert.equal(merged.ids[merged.ids.length - 1], 'gen-added#0');
+    assert.equal(new Set(merged.ids).size, merged.ids.length);
+    assert.equal(merged.loading, false, 'loadingOlder clears even across concurrent append');
+
+    // Scroll to the top, get an unseen jump pill, then reset the stream: no stale pill or scroll offset.
+    await page.evaluate(() => { document.querySelector('#threads').scrollTop = 0; });
+    phase = 'append2';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-updated'), null, { timeout: 5000 });
+    phase = 'reset';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="leaf14-only#0"]'), null, { timeout: 5000 });
+    const reset = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const e = window.__muxLiveChatDebug.state['tab-2bf8'];
+      return {
+        ids: [...h.querySelectorAll('.th-msg[data-id]')].map(n => n.dataset.id),
+        pill: !!h.querySelector('.th-updated'), unseen: e.unseen || 0,
+        atBottom: h.scrollHeight - h.scrollTop - h.clientHeight < 80,
+        boundary: (h.querySelector('.th-live-boundary span') || {}).textContent || '',
+      };
+    });
+    assert.deepEqual(reset.ids, ['leaf14-only#0']);
+    assert.equal(reset.pill, false, 'stale jump pill removed on reset');
+    assert.equal(reset.unseen, 0, 'unseen counter reset with the stream');
+    assert.equal(reset.atBottom, true, 'reset snaps to the new leaf live tail');
+    assert.match(reset.boundary, /Now viewing Leaf 14: brandnew/);
   });
 });
 

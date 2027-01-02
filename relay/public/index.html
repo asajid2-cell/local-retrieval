@@ -2565,7 +2565,7 @@ function liveEntry(name){
     e={ status:'idle', events:[], ids:new Set(), streamKey:'', startOffset:0, endOffset:0, hasOlder:false,
         hasNewer:false, leaf:null, speaker:'', viewedSessionId:'', processSessionId:'', rootSessionId:'',
         fileSize:0, fileId:'', startAnchor:'', endAnchor:'', liveStatus:'', detail:'', code:'', attemptedAt:0, inflight:false,
-        loadingOlder:false, olderError:'', unseen:0, boundaryLabel:'', lastError:'', gen:0, loadGen:0 };
+        loadingOlder:false, olderError:'', unseen:0, boundaryLabel:'', lastError:'', gen:0, resetGen:0, loadGen:0 };
     liveChatState[name]=e;
   }
   return e;
@@ -2608,7 +2608,9 @@ function setLiveEntryFromTail(e, d){
   e.processSessionId=String(d.processSessionId||''); e.rootSessionId=String(d.rootSessionId||'');
   e.fileSize=Number(d.fileSize)||0; e.liveStatus=String(d.liveStatus||'');
   e.detail=''; e.code=''; e.lastError=''; e.olderError=''; e.loadingOlder=false;
-  e.attemptedAt=Date.now(); e.gen=(e.gen||0)+1;
+  e.unseen=0;
+  e.attemptedAt=Date.now(); e.resetGen=(e.resetGen||0)+1;
+  forceBottomRender=true;
   if(prevKey && e.streamKey && prevKey!==e.streamKey){
     e.boundaryLabel='Now viewing '+(e.speaker || (e.leaf&&e.leaf.label) || e.viewedSessionId);
   }
@@ -2620,7 +2622,6 @@ function appendLiveEvents(e, d){
     if(!ev || !ev.id || e.ids.has(ev.id)) continue;
     e.ids.add(ev.id); e.events.push(ev); added++;
   }
-  if(added) e.gen=(e.gen||0)+1;
   return added;
 }
 function liveChatStatusText(name){
@@ -2647,11 +2648,11 @@ function liveChatSkipHydration(name){
   // A Gateway tab whose structured stream failed must not rehydrate the old screen-derived store on top
   // of the mirror: that is exactly the duplicate/cross-speaker source HAR-61 removes. An old muxd
   // without the capability (unsupported) or a non-Gateway tab keeps the previous screen-mirror path.
-  return !!(e.code && ['unresolved-transcript','read-error','resolve-error','unknown-session'].includes(e.code));
+  return !!(e.code && ['unresolved-transcript','unresolved-leaf','ambiguous-gateway','stale-session','read-error','resolve-error','unknown-session'].includes(e.code));
 }
 function liveChatSig(name, e){
   const parts=[name,e.status,e.streamKey,e.speaker||'',e.liveStatus||'',e.events.length,e.startOffset,e.endOffset,
-    e.hasOlder?'o':'',e.hasNewer?'n':'',e.loadingOlder?'l':'',e.olderError||'',e.boundaryLabel||'',e.unseen||0];
+    e.hasOlder?'o':'',e.hasNewer?'n':'',e.loadingOlder?'l':'',e.olderError||'',e.boundaryLabel||'',e.unseen||0,e.lastError||''];
   const tail=e.events.map(ev=>String(ev.id||'')+':'+String(ev.role||'')+':'+String(ev.text||'').length+':'
     +threadSigHash(String(ev.text||'')+String((ev.peer&&ev.peer.summary)||''))).join(',');
   return parts.join('|')+'#'+threadSigHash(tail);
@@ -2662,7 +2663,7 @@ function ensureLiveChatLoaded(name){
   if(e.status==='unsupported') return e;
   if(Date.now()-(e.attemptedAt||0)<5000) return e;
   e.status='loading'; e.attemptedAt=Date.now(); e.lastError=''; e.code=''; e.detail='';
-  const gen=++e.gen; e.loadGen=gen;
+  const gen=++e.loadGen;
   liveChatFetch(name, {}).then(d=>{
     if(e.loadGen!==gen) return;
     if(d && d.ok){
@@ -2684,18 +2685,19 @@ function ensureLiveChatLoaded(name){
 function pollLiveChat(name){
   const e=liveChatState[name]; if(!e || e.status!=='ready' || e.inflight) return;
   if(!liveChatActive(name)) return;
-  e.inflight=true; const gen=e.gen;
+  e.inflight=true; const gen=e.resetGen||0;
   const p = liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}).then(d=>{
     e.inflight=false;
-    if(gen!==e.gen) return;
+    if(gen!==(e.resetGen||0)) return;
     if(!liveChatActive(name)) return;
     if(!d || !d.ok){
-      if(d && ['unknown-session','no-gateway-session','unresolved-transcript','unsupported'].includes(d.code)){
+      if(d && ['unknown-session','no-gateway-session','unresolved-transcript','unresolved-leaf','ambiguous-gateway','stale-session','unsupported'].includes(d.code)){
         e.status = d.code==='unsupported' ? 'unsupported' : 'unavailable';
         e.code=d.code; e.detail=d.detail||''; e.attemptedAt=Date.now();
         renderThreads(true);
       } else {
         e.lastError=(d&&(d.detail||d.code))||'poll failed';
+        renderThreads(false);
       }
       return;
     }
@@ -2733,10 +2735,10 @@ function pollLiveChat(name){
 function loadEarlierLiveChat(name){
   const e=liveChatState[name]; if(!e || e.status!=='ready' || e.loadingOlder) return;
   if(!(e.hasOlder && e.startOffset>0)) return;
-  e.loadingOlder=true; e.olderError=''; const gen=e.gen;
+  e.loadingOlder=true; e.olderError=''; const gen=e.resetGen||0;
   liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.startAnchor, before:e.startOffset}).then(d=>{
     e.loadingOlder=false;
-    if(gen!==e.gen) return;
+    if(gen!==(e.resetGen||0)){ renderThreads(false); return; }
     if(!liveChatActive(name)) return;
     if(!d || !d.ok){ e.olderError=(d&&(d.detail||d.code))||'load failed'; renderThreads(false); return; }
     if(d.reset){
@@ -2756,7 +2758,6 @@ function loadEarlierLiveChat(name){
     e.startOffset=Number(d.startOffset)||0; e.hasOlder=!!d.hasOlder;
     if(d.startAnchor!==undefined) e.startAnchor=String(d.startAnchor||'');
     if(e.events.length && e.startOffset===0) e.hasOlder=false;
-    if(added) e.gen++;
     renderThreads(false);
   }).catch(err=>{ e.loadingOlder=false; e.olderError=String(err&&err.message||err); renderThreads(false); });
 }
@@ -2770,20 +2771,31 @@ function refreshLiveChat(name){
 // Fence the composer to the leaf the reader is actually looking at. Sending blind while the stream
 // is unresolved, or after a leaf switch has changed the displayed conversation, could put the text
 // into a different agent than the one on screen.
+function liveChatLegacySendAllowed(e){
+  // An old muxd without livechat, or a non-Gateway tab using the screen mirror, keeps the legacy
+  // composer path. A Gateway tab whose structured stream is unresolved or failed stays fail-closed.
+  return !!(e && (e.status==='unsupported' || e.code==='no-gateway-session'));
+}
 async function fenceLiveChatBeforeSend(name){
   if(chatMode!=='live') return true;
   const e=liveChatState[name];
-  if(!e) return true;
+  if(!e){ flash('Live event stream unavailable — not sent'); return false; }
+  if(liveChatLegacySendAllowed(e)) return true;
   if(e.status==='loading'){ flash('Loading the live event stream — try again in a moment'); return false; }
-  if(e.status!=='ready') return true;
+  if(e.status!=='ready'){
+    flash('Live event stream unavailable — not sent');
+    return false;
+  }
   const startKey=e.streamKey;
+  const startReset=e.resetGen||0;
   if(e.inflight && e.inflightPromise){ try{ await e.inflightPromise; }catch(err){} }
+  if(liveChatLegacySendAllowed(e)) return true;
   if(e.status!=='ready'){ flash('Live stream unavailable — not sent'); return false; }
-  if(e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
+  if((e.resetGen||0)!==startReset || e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
   let d;
   try{ d=await liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}); }
   catch(err){ d=null; }
-  if(e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
+  if((e.resetGen||0)!==startReset || e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
   if(!d || !d.ok){ flash('Could not confirm the active leaf — not sent'); return false; }
   if(d.reset){
     const prevKey=e.streamKey;
@@ -2799,8 +2811,11 @@ async function fenceLiveChatBeforeSend(name){
     return false;
   }
   const added=appendLiveEvents(e, d);
-  e.endOffset=Number(d.endOffset)||e.endOffset;
-  if(d.endAnchor!==undefined) e.endAnchor=String(d.endAnchor||'');
+  const nextEnd=Number(d.endOffset);
+  if(Number.isFinite(nextEnd) && nextEnd>=e.endOffset){
+    e.endOffset=nextEnd;
+    if(d.endAnchor!==undefined) e.endAnchor=String(d.endAnchor||'');
+  }
   if(added) { liveChatRenderSig=''; renderThreads(false); }
   return true;
 }
@@ -2819,7 +2834,7 @@ function renderLiveChatLoading(host, name){
 function renderLiveChatThreads(force, name){
   const host=$('#threads'); if(!host) return;
   const e=liveEntry(name);
-  if(!window.MuxLiveChat || !window.MuxLiveChat.buildList || !window.MuxLiveChat.nodeFor){
+  if(!window.MuxLiveChat || !window.MuxLiveChat.syncList || !window.MuxLiveChat.nodeFor){
     e.status='unsupported'; e.code='renderer-missing'; e.detail='livechat.js renderer not loaded'; return;
   }
   if(host.dataset.livechat!=='1'){ liveChatRenderSig=''; threadsLastSig=''; }
@@ -2907,6 +2922,15 @@ function renderLiveChatThreads(force, name){
     }
   }
 }
+function liveChatScrollNote(){
+  const host=$('#threads'); if(!host || !chatSurfaceActive() || chatMode!=='live' || !current) return;
+  const e=liveChatState[current]; if(!e || e.status!=='ready' || !e.unseen) return;
+  if(host.scrollHeight-host.scrollTop-host.clientHeight<80){
+    e.unseen=0;
+    const b=host.querySelector('.th-updated'); if(b) b.remove();
+  }
+}
+if($('#threads')) $('#threads').addEventListener('scroll', liveChatScrollNote, {passive:true});
 // Periodic poll keeps the live stream moving even while the terminal repaints silently.
 setInterval(()=>{
   if(document.hidden) return;
@@ -3369,36 +3393,51 @@ function scheduleThreadsRender(){
 // The composer is not a second input channel: it hands text to the SAME path the terminal uses (term.paste
 // -> onData -> send), so the lease checks, mouse-report stripping and signing all still apply. Sending is
 // text plus one CR, which is exactly what pressing Enter in the terminal does.
+let threadSendInFlight=false;
 async function sendThreadMessage(){
   const ta=$('#threadinput'); if(!ta) return;
+  if(threadSendInFlight) return;
   if(chatMode==='transcript'){ flash('Switch to Live to send into this session'); return; }
   const text=ta.value; if(!text.trim()) return;
   if(!current){ flash('No session open'); return; }
   const sendTarget=current;
-  if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
-  if(current!==sendTarget) return;
-  // The one case we can settle without touching the terminal: no socket and no queue means no path at all.
-  // Anything else has to attempt the send, because only the buffer knows whether it can hold the bytes -
-  // and a refused buffer is a DROP, not a queue. Clearing the box before that was known is how a message
-  // could disappear with nothing on screen and nothing in the session.
-  if(!(ws && ws.readyState===1) && !inputQueue){ flash('Not sent - no connection. Your text is still here.'); return; }
-  const seen=[];
-  inputSendProbe.sink=seen;
-  let pasted=true;
-  try{ term.paste(text); }catch(e){ pasted=false; }
-  finally { inputSendProbe.sink=null; }
-  let settled=[]; try{ settled=await Promise.all(seen.map(r=>Promise.resolve(r))); }catch(e){}
-  const status = (!pasted || settled.includes('dropped') || !settled.length) ? 'dropped'
-               : (settled.includes('sent') ? 'sent' : 'queued');
-  if(status==='dropped'){ flash('Not sent - nothing reached the session. Your text is still here.'); return; }
-  // Only now is the text committed: clear the box, then send the Enter the terminal would have sent.
-  ta.value=''; ta.style.height='auto';
-  hideSlashTray();
-  setTimeout(()=>{ try{ send('i','\r'); }catch(e){} }, 60);
-  markActive();
-  if(!chatSurfaceActive()) return;
-  // The message the user just sent belongs on screen immediately, before the app echoes it back.
-  renderThreads(true);
+  threadSendInFlight=true;
+  const sendBtn=$('#sendthread');
+  const prevSendDisabled=sendBtn?!!sendBtn.disabled:false;
+  if(sendBtn) sendBtn.disabled=true;
+  try {
+    if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
+    if(current!==sendTarget) return;
+    // The one case we can settle without touching the terminal: no socket and no queue means no path at all.
+    // Anything else has to attempt the send, because only the buffer knows whether it can hold the bytes -
+    // and a refused buffer is a DROP, not a queue. Clearing the box before that was known is how a message
+    // could disappear with nothing on screen and nothing in the session.
+    if(!(ws && ws.readyState===1) && !inputQueue){ flash('Not sent - no connection. Your text is still here.'); return; }
+    const seen=[];
+    inputSendProbe.sink=seen;
+    let pasted=true;
+    try{ term.paste(text); }catch(e){ pasted=false; }
+    finally { inputSendProbe.sink=null; }
+    let settled=[]; try{ settled=await Promise.all(seen.map(r=>Promise.resolve(r))); }catch(e){}
+    const status = (!pasted || settled.includes('dropped') || !settled.length) ? 'dropped'
+                 : (settled.includes('sent') ? 'sent' : 'queued');
+    if(status==='dropped'){ flash('Not sent - nothing reached the session. Your text is still here.'); return; }
+    // Re-verify the leaf/stream after the paste has settled and immediately before Enter, so a leaf
+    // switch or stream reset during paste cannot route this draft to another agent.
+    if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
+    if(current!==sendTarget) return;
+    // Only now is the text committed: clear the box, then send the Enter the terminal would have sent.
+    ta.value=''; ta.style.height='auto';
+    hideSlashTray();
+    try{ send('i','\r'); }catch(e){}
+    markActive();
+    if(!chatSurfaceActive()) return;
+    // The message the user just sent belongs on screen immediately, before the app echoes it back.
+    renderThreads(true);
+  } finally {
+    threadSendInFlight=false;
+    if(sendBtn) sendBtn.disabled=prevSendDisabled;
+  }
 }
 
 function syncMobileView(){

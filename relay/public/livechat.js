@@ -117,12 +117,14 @@
       if (event.kind === 'compaction_boundary') {
         var sep = el(doc, 'div', 'th-compaction');
         sep.setAttribute('role', 'separator');
+        if (event.id) sep.dataset.id = String(event.id);
         var label = clean(event.text) || 'Conversation compacted';
         if (event.preTokens) label += ' · ' + event.preTokens + ' tokens before';
         sep.appendChild(el(doc, 'span', '', label));
         return sep;
       }
       var det = el(doc, 'details', 'th-compaction-summary');
+      if (event.id) det.dataset.id = String(event.id);
       det.dataset.openKey = 'compaction:' + String(event.id || '');
       var sum = el(doc, 'summary', '', 'Compacted earlier history');
       det.appendChild(sum);
@@ -271,17 +273,36 @@
         if (item.kind === 'date') reuse = p.day === item.day;
         else {
           reuse = p.event === item.event && p.showWho === item.showWho
-            && p.agentLabel === item.agentLabel && p.role === item.role;
+            && (item.role !== 'assistant' || p.agentLabel === item.agentLabel)
+            && p.role === item.role;
         }
       }
       var node;
+      var openDetails = null;
       if (reuse) node = p.node;
-      else if (item.kind === 'date') node = el(doc, 'div', 'th-date', item.day);
-      else node = nodeFor(item.event, {
-        doc: doc,
-        showWho: item.showWho,
-        agentLabel: item.agentLabel,
-      });
+      else {
+        if (p && p.kind === 'event' && p.node && p.node.querySelectorAll) {
+          openDetails = [];
+          var oldDetails = p.node.querySelectorAll('details[data-open-key]');
+          for (var di = 0; di < oldDetails.length; di++) {
+            openDetails.push([oldDetails[di].dataset.openKey, oldDetails[di].open]);
+          }
+        }
+        if (item.kind === 'date') node = el(doc, 'div', 'th-date', item.day);
+        else node = nodeFor(item.event, {
+          doc: doc,
+          showWho: item.showWho,
+          agentLabel: item.agentLabel,
+        });
+        if (openDetails && openDetails.length && node && node.querySelectorAll) {
+          var newDetails = node.querySelectorAll('details[data-open-key]');
+          for (var ni = 0; ni < newDetails.length; ni++) {
+            for (var oi = 0; oi < openDetails.length; oi++) {
+              if (newDetails[ni].dataset.openKey === openDetails[oi][0]) newDetails[ni].open = openDetails[oi][1];
+            }
+          }
+        }
+      }
       if (!node) return;
       next.set(item.key, {
         node: node, kind: item.kind, day: item.day,
