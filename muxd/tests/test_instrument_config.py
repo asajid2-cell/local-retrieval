@@ -6,6 +6,8 @@ env file decides, and INSTR records must land in the dedicated muxd.instr.log fi
 stdout for tests/relay harnesses.
 """
 
+import time
+
 import muxd
 
 
@@ -30,4 +32,12 @@ def test_instr_writes_stdout_and_file_only_when_enabled(monkeypatch, capsys, tmp
     muxd.instr({"path": "input", "n": 2})
     line = capsys.readouterr().out.strip()
     assert line.startswith("INSTR ")
-    assert log_path.read_text(encoding="utf-8").strip() == line
+    deadline = time.perf_counter() + 2
+    written = ""
+    while time.perf_counter() < deadline:
+        if log_path.exists():
+            written = log_path.read_text(encoding="utf-8").strip()
+            if written:
+                break
+        time.sleep(0.005)
+    assert written == line

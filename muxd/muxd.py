@@ -1358,6 +1358,22 @@ def resolve_mux_instrument(process_env, env_file_values):
 
 MUX_INSTRUMENT = resolve_mux_instrument(os.environ, ENV)
 INSTR_LOG = os.path.join(DIR, "muxd.instr.log")
+INSTR_Q = queue.Queue(maxsize=4000)
+
+def _instr_writer():
+    while True:
+        line = INSTR_Q.get()
+        if line is None:
+            return
+        try:
+            if os.path.exists(INSTR_LOG) and os.path.getsize(INSTR_LOG) > 2_000_000:
+                os.replace(INSTR_LOG, INSTR_LOG + ".1")
+            with open(INSTR_LOG, "a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+        except Exception:
+            pass
+
+threading.Thread(target=_instr_writer, name="muxd-instr-writer", daemon=True).start()
 
 def instr(record):
     if not MUX_INSTRUMENT:
@@ -1368,8 +1384,7 @@ def instr(record):
     except Exception:
         pass
     try:
-        with open(INSTR_LOG, "a", encoding="utf-8") as stream:
-            stream.write(line + "\n")
+        INSTR_Q.put_nowait(line)
     except Exception:
         pass
 
