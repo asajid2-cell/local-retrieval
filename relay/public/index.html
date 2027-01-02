@@ -433,7 +433,7 @@
      affordance that says the terminal is paused and how to go live again — the same escape the "Sel" toggle
      and the ↓ pill already perform, made discoverable. */
   #paused {
-    position:absolute; left:50%; top:12px; transform:translateX(-50%); z-index:6;
+    position:absolute; left:50%; top:calc(12px + var(--narrowgrid-h, 0px)); transform:translateX(-50%); z-index:6;
     display:inline-flex; align-items:center; gap:6px; height:30px; padding:0 var(--sp3);
     border-radius:999px; border:1px solid var(--warn); background:var(--panel-2); color:var(--warn);
     font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.5); white-space:nowrap;
@@ -1620,6 +1620,7 @@ function setMobileView(view, persist=true){
   if(persist) LS.set('mux_mobile_view', view);
   const app=$('#app'); if(!app) return;
   MOBILE_VIEWS.forEach(v=>app.classList.toggle('mobile-view-'+v, isMobile() && view===v));
+  syncNarrowGridOffset();
   document.querySelectorAll('[data-mobile-view]').forEach(b=>{
     const on=isMobile() && b.dataset.mobileView===view;
     b.classList.toggle('active', on);
@@ -3610,6 +3611,7 @@ function syncMobileView(){
   else {
     MOBILE_VIEWS.forEach(v=>app.classList.remove('mobile-view-'+v));
     document.querySelectorAll('[data-mobile-view]').forEach(b=>{ b.classList.remove('active'); b.setAttribute('aria-pressed','false'); });
+    syncNarrowGridOffset();
     app.classList.toggle('chat-view', desktopChatActive());
     if(desktopChatActive()){ threadNavSig=''; renderThreads(true); }
     setTimeout(applyViewport, 60);
@@ -4989,8 +4991,11 @@ function syncNarrowGridOffset(){
     const nr=el.getBoundingClientRect(), hr=host.getBoundingClientRect();
     h=Math.max(0, Math.ceil(nr.bottom - hr.top));
   }
-  if(h>0 && host.style) host.style.setProperty('--narrowgrid-h', h+'px');
-  else if(host.style) host.style.removeProperty('--narrowgrid-h');
+  if(!host.style) return;
+  if(h>0){
+    const next=h+'px';
+    if(host.style.getPropertyValue('--narrowgrid-h')!==next) host.style.setProperty('--narrowgrid-h', next);
+  } else if(host.style.getPropertyValue('--narrowgrid-h')) host.style.removeProperty('--narrowgrid-h');
 }
 function observeNarrowGrid(el){
   if(_narrowOffsetObserver){ _narrowOffsetObserver.disconnect(); _narrowOffsetObserver=null; }

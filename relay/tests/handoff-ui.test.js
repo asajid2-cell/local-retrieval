@@ -216,17 +216,28 @@ test('mobile 120-col tab: the wide-tab notice never overlays or dims the handoff
     assert.ok(pausedLayout.paused.top >= pausedLayout.notice.bottom - 1,
       `paused must sit below the notice: ${JSON.stringify(pausedLayout)}`);
     assert.equal(pausedLayout.pausedHitsNotice, false, 'paused must not be behind the notice overlay');
-    await page.evaluate(() => { toggleSelect(); });
 
-    // Clearing the handoff hides the pill while the wide-tab notice remains.
+    // Clearing the handoff hides the pill while the wide-tab notice remains; the still-visible paused
+    // overlay stays below the notice instead of sliding back behind it.
     host.sendOutput(SESSION, frame(2));
     await waitPillHidden(page);
-    const cleared = await page.evaluate(() => ({
-      pillHidden: document.querySelector('#handoff').hidden,
-      noticeVisible: (() => { const el = document.querySelector('#narrowgrid'); return !!(el && getComputedStyle(el).display !== 'none'); })(),
-    }));
+    const cleared = await page.evaluate(() => {
+      const el = document.querySelector('#narrowgrid');
+      const paused = document.querySelector('#paused');
+      return {
+        pillHidden: document.querySelector('#handoff').hidden,
+        noticeVisible: !!(el && getComputedStyle(el).display !== 'none'),
+        pausedVisible: !!(paused && !paused.hidden),
+        pausedTop: paused ? paused.getBoundingClientRect().top : -1,
+        noticeBottom: el ? el.getBoundingClientRect().bottom : -1,
+      };
+    });
     assert.equal(cleared.pillHidden, true);
     assert.equal(cleared.noticeVisible, true, 'clearing the handoff must not dismiss the wide-tab notice');
+    assert.equal(cleared.pausedVisible, true, 'clearing the handoff must not hide the paused overlay');
+    assert.ok(cleared.pausedTop >= cleared.noticeBottom - 1,
+      `paused must stay below the notice after the handoff clears: ${JSON.stringify(cleared)}`);
+    await page.evaluate(() => { toggleSelect(); });
 
     // Dismissing the notice returns the pill to its normal top slot — no stale offset remains.
     host.sendOutput(SESSION, frame(3, { active: true, label: '#5 probe', releaseKey: 'Ctrl-\\' }));
