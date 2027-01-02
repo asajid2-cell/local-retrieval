@@ -538,13 +538,14 @@ internal sealed class TeeEngine : IDisposable
                     (now - remoteIdle >= Win32InputTranslator.RemoteHoldMs || now - remoteSince >= MaxPendingHoldMs);
                 if (flushLocal)
                 {
-                    WritePending(translator.FlushLocalPending());
+                    WritePending(translator.FlushLocalPending(out _));
                     localSince = 0;
                 }
                 if (flushRemote)
                 {
-                    WritePending(translator.FlushRemotePending());
-                    NotifyDeferred(deferred, true);
+                    var remoteChunks = translator.FlushRemotePending(out bool remoteDropped);
+                    WritePending(remoteChunks);
+                    NotifyDeferred(deferred, !remoteDropped);
                     remoteSince = 0;
                 }
                 if (flushLocal || flushRemote) continue;
@@ -578,35 +579,47 @@ internal sealed class TeeEngine : IDisposable
                 now = Environment.TickCount64;
                 if (item.FromRemote)
                 {
+                    bool itemDropped = translator.TakeRemoteDropped();
                     if (translator.HasRemotePending)
                     {
                         if (remoteSince == 0) remoteSince = now;
                         remoteIdle = now;
-                        if (item.Rid is not null) deferred.Add(item);
+                        if (item.Rid is not null)
+                        {
+                            if (itemDropped) _input.NotifyWritten(item.Rid, false, item.ReceiptToken);
+                            else deferred.Add(item);
+                        }
                     }
                     else
                     {
                         // The ack means "these bytes reached the child", which is the only claim muxd's
                         // write_confirmed can honestly make. Answering at enqueue time would let a
-                        // remote sender believe a keystroke landed when the child was already gone.
-                        NotifyDeferred(deferred, true);
-                        _input.NotifyWritten(item.Rid, true, item.ReceiptToken);
+                        // remote sender believe a keystroke landed when the child was already gone. A
+                        // dropped/cancelled sequence is reported failure, never success.
+                        NotifyDeferred(deferred, !itemDropped);
+                        _input.NotifyWritten(item.Rid, !itemDropped, item.ReceiptToken);
                         remoteSince = 0;
                     }
                 }
-                else if (translator.HasLocalPending)
-                {
-                    if (localSince == 0) localSince = now;
-                    localIdle = now;
-                }
                 else
                 {
-                    localSince = 0;
+                    _ = translator.TakeLocalDropped();
+                    if (translator.HasLocalPending)
+                    {
+                        if (localSince == 0) localSince = now;
+                        localIdle = now;
+                    }
+                    else
+                    {
+                        localSince = 0;
+                    }
                 }
             }
 
-            WritePending(translator.FlushPending());
-            NotifyDeferred(deferred, true);
+            WritePending(translator.FlushLocalPending(out _));
+            var pendingRemote = translator.FlushRemotePending(out bool pendingDropped);
+            WritePending(pendingRemote);
+            NotifyDeferred(deferred, !pendingDropped);
         }
         catch (Exception ex)
         {

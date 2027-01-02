@@ -423,6 +423,9 @@ while True:
             link.SendInput(Encoding.UTF8.GetBytes("y\x1b[1;2"));
             Assert.IsTrue(WaitForLine("CH 79", 3000),
                 "the byte before a partial CSI did not arrive: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"t\":\"inputResult\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "a dropped partial CSI was acknowledged as delivered");
             link.SendInput(Encoding.UTF8.GetBytes("_"));
             Assert.IsTrue(WaitForLine("CH 5f", 3000),
                 "the text after a dropped partial CSI did not arrive: " + Snippet(ReadLog()));
@@ -453,6 +456,8 @@ while True:
         private readonly object _writeGate = new();
         private TcpClient? _client;
         private NetworkStream? _stream;
+        private readonly List<string> _frames = new();
+        private readonly object _framesGate = new();
 
         public int Port { get; }
         public string LastError { get; private set; } = "";
@@ -466,6 +471,60 @@ while True:
         }
 
         public bool WaitConnected(int timeoutMs) => _connected.Wait(timeoutMs);
+
+        public bool WaitForFrame(Func<string, bool> predicate, int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                lock (_framesGate)
+                    foreach (var f in _frames) if (predicate(f)) return true;
+                System.Threading.Thread.Sleep(25);
+            }
+            lock (_framesGate)
+                foreach (var f in _frames) if (predicate(f)) return true;
+            return false;
+        }
+
+        private void ParseClientFrames(List<byte> raw)
+        {
+            while (raw.Count >= 2)
+            {
+                int opcode = raw[0] & 0x0f;
+                bool masked = (raw[1] & 0x80) != 0;
+                long len = raw[1] & 0x7f;
+                int off = 2;
+                if (len == 126)
+                {
+                    if (raw.Count < 4) return;
+                    len = (raw[2] << 8) | raw[3];
+                    off = 4;
+                }
+                else if (len == 127)
+                {
+                    if (raw.Count < 10) return;
+                    len = 0;
+                    for (int k = 0; k < 8; k++) len = (len << 8) | raw[2 + k];
+                    off = 10;
+                }
+                int maskOff = off;
+                if (masked) off += 4;
+                if (len > int.MaxValue || raw.Count < off + (int)len) return;
+                var payload = new byte[(int)len];
+                for (int i = 0; i < payload.Length; i++)
+                {
+                    byte b = raw[off + i];
+                    if (masked) b ^= raw[maskOff + (i % 4)];
+                    payload[i] = b;
+                }
+                raw.RemoveRange(0, off + payload.Length);
+                if (opcode == 1)
+                {
+                    var text = Encoding.UTF8.GetString(payload);
+                    lock (_framesGate) _frames.Add(text);
+                }
+            }
+        }
 
         private void AcceptLoop()
         {
@@ -494,9 +553,16 @@ while True:
                     "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
                 stream.Write(response, 0, response.Length);
                 _connected.Set();
-                // Drain client frames so the socket never backs up; content is irrelevant to this test.
+                // Keep reading client frames so the socket backs up neither acks nor hellos, and record
+                // their text for receipt-contract assertions.
                 var buf = new byte[8192];
-                while (stream.Read(buf, 0, buf.Length) > 0) { }
+                var raw = new List<byte>();
+                int n;
+                while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    for (int i = 0; i < n; i++) raw.Add(buf[i]);
+                    ParseClientFrames(raw);
+                }
             }
             catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; _connected.Set(); }
         }

@@ -40,6 +40,8 @@ internal sealed class Win32InputTranslator
         // A high surrogate from one win32 key event waits here for the next key event's low surrogate
         // so a non-BMP character is UTF-8 encoded once instead of as two replacement characters.
         public char PendingHigh = '\0';
+        // Set when bytes were dropped/cancelled, so a remote receipt is not acknowledged as delivered.
+        public bool Dropped;
     }
 
     private readonly Channel _local = new();
@@ -65,6 +67,7 @@ internal sealed class Win32InputTranslator
         var c = fromRemote ? _remote : _local;
         var output = new List<byte[]>();
         int start = 0;
+        c.Dropped = false;
 
         // A lone ESC held from the previous chunk only continues a win32 sequence when this chunk opens
         // the CSI bracket. Anything else means it was a real Escape press: put it out on its own before
@@ -162,7 +165,9 @@ internal sealed class Win32InputTranslator
             {
                 if (b == 0x18 || b == 0x1a || b == Esc)
                 {
-                    c.Run.AddRange(c.Pending);
+                    // CAN/SUB/ESC cancel the sequence. Never forward the bare prefix: if the canceller
+                    // is not forwarded with it, a later '_' could complete a win32 sequence; drop it.
+                    if (c.Pending.Count > 0) c.Dropped = true;
                     c.Pending.Clear();
                     c.State = State.Ground;
                     if (b == Esc) i--;
@@ -170,6 +175,7 @@ internal sealed class Win32InputTranslator
                 }
                 if (c.Pending.Count >= MaxPendingBytes)
                 {
+                    c.Dropped = true;
                     c.Pending.Clear();
                     c.State = State.CsiDiscard;
                     continue;
@@ -184,6 +190,7 @@ internal sealed class Win32InputTranslator
             {
                 if (c.Pending.Count >= MaxPendingBytes)
                 {
+                    c.Dropped = true;
                     c.Pending.Clear();
                     c.State = State.CsiDiscard;
                     continue;
@@ -199,7 +206,9 @@ internal sealed class Win32InputTranslator
                 {
                     // Never let a win32-input-mode sequence reach the inner ConPTY, valid or not.
                     FlushRun(output, c);
-                    EmitTranslated(output, c, Translate(c.Pending));
+                    var translated = Translate(c.Pending);
+                    if (translated is null) c.Dropped = true;
+                    else EmitTranslated(output, c, translated);
                 }
                 else
                 {
@@ -211,9 +220,9 @@ internal sealed class Win32InputTranslator
                 continue;
             }
 
-            // Byte outside CSI grammar (e.g. >= 0x80): close the malformed sequence as-is, then
-            // reprocess this byte.
-            c.Run.AddRange(c.Pending);
+            // Byte outside CSI grammar (e.g. >= 0x80): drop the malformed prefix rather than forwarding
+            // a bare ESC[ that would keep the inner parser armed, then reprocess this byte.
+            if (c.Pending.Count > 0) c.Dropped = true;
             c.Pending.Clear();
             c.State = State.Ground;
             i--;
@@ -231,11 +240,45 @@ internal sealed class Win32InputTranslator
     public List<byte[]> FlushLocalPending() => FlushChannel(_local);
     public List<byte[]> FlushRemotePending() => FlushChannel(_remote);
 
+    // True when the last Feed/flush on the remote channel dropped or cancelled bytes, so T3 must NOT
+    // acknowledge those remote receipts as delivered. Reading clears the flag.
+    public bool TakeRemoteDropped()
+    {
+        bool d = _remote.Dropped;
+        _remote.Dropped = false;
+        return d;
+    }
+
+    public bool TakeLocalDropped()
+    {
+        bool d = _local.Dropped;
+        _local.Dropped = false;
+        return d;
+    }
+
+    public List<byte[]> FlushRemotePending(out bool dropped)
+    {
+        var output = FlushChannel(_remote);
+        dropped = _remote.Dropped;
+        _remote.Dropped = false;
+        return output;
+    }
+
+    public List<byte[]> FlushLocalPending(out bool dropped)
+    {
+        var output = FlushChannel(_local);
+        dropped = _local.Dropped;
+        _local.Dropped = false;
+        return output;
+    }
+
     public List<byte[]> FlushPending()
     {
         var output = new List<byte[]>();
         output.AddRange(FlushChannel(_local));
         output.AddRange(FlushChannel(_remote));
+        _local.Dropped = false;
+        _remote.Dropped = false;
         return output;
     }
 
@@ -251,7 +294,10 @@ internal sealed class Win32InputTranslator
         c.State = State.Ground;
 
         if (bytes.Length >= 2 && bytes[0] == Esc && bytes[1] == (byte)'[')
+        {
+            c.Dropped = true;
             return output;
+        }
         if (bytes.Length > 0)
             output.Add(bytes);
         return output;
@@ -293,7 +339,8 @@ internal sealed class Win32InputTranslator
 
     // `sequence` is `ESC [ params _`. Translate the six fields the same way T2 translates a console
     // key event, so a key encoded in win32-input-mode produces the bytes a stock terminal sends for it.
-    private static string Translate(List<byte> sequence)
+    // Returns null when the sequence is malformed and was dropped (so a receipt is not acked ok).
+    private static string? Translate(List<byte> sequence)
     {
         // CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
         var fields = new uint[6];
@@ -317,13 +364,13 @@ internal sealed class Win32InputTranslator
                 }
                 field++;
                 value = -1;
-                if (field >= 6) return string.Empty;
+                if (field >= 6) return null;
             }
             else
             {
                 // Not a numeric win32-input-mode parameter list. Drop rather than pass it on: the inner
                 // ConPTY latches as soon as it sees any sequence with this terminator.
-                return string.Empty;
+                return null;
             }
         }
         if (field < 6 && value >= 0)

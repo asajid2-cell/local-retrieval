@@ -123,6 +123,39 @@ public class Win32InputTranslatorTests
     }
 
     [TestMethod]
+    public void CancelledCsi_PrefixIsDroppedNotForwarded()
+    {
+        foreach (var cancel in new[] { "\x18", "\x1a" })
+        {
+            // After the canceller the '_' is ordinary text, never a win32 terminator, and the bare
+            // ESC[ prefix was dropped so the inner parser cannot latch on it.
+            Assert.AreEqual("_", Concat(FeedAll("\x1b[27;1;27;1;0;1" + cancel + "_")), "cancel=" + Convert.ToHexString(Encoding.UTF8.GetBytes(cancel)));
+            Assert.AreEqual("_", Concat(FeedAll("\x1b[27;1;27;1;0;1" + cancel, "_")), "split cancel=" + Convert.ToHexString(Encoding.UTF8.GetBytes(cancel)));
+        }
+        // An ESC cancellation reprocesses the ESC as a fresh introducer; the old prefix is dropped.
+        Assert.AreEqual("a", Concat(FeedAll("\x1b[65;30;\x1b[65;30;97;1;0;1_")));
+
+        var t = new Win32InputTranslator();
+        t.Feed(Encoding.UTF8.GetBytes("\x1b[27;1;27;1;0;1\x18"), fromRemote: true);
+        Assert.IsTrue(t.TakeRemoteDropped(), "a cancelled remote prefix must be reported dropped");
+    }
+
+    [TestMethod]
+    public void DroppedRemoteBytes_AreReportedForIncompleteAndOversizedCsi()
+    {
+        var t = new Win32InputTranslator();
+        t.Feed(Encoding.UTF8.GetBytes("\x1b[1;2"), fromRemote: true);
+        Assert.IsFalse(t.TakeRemoteDropped(), "nothing dropped until the timeout flush");
+        var flushed = t.FlushRemotePending(out bool dropped);
+        Assert.IsTrue(dropped, "dropping an incomplete CSI must be reported for receipt failure");
+        Assert.AreEqual("", Concat(flushed));
+
+        var o = new Win32InputTranslator();
+        o.Feed(Encoding.UTF8.GetBytes("\x1b[" + new string('1', 300)), fromRemote: true);
+        Assert.IsTrue(o.TakeRemoteDropped(), "an over-long discarded sequence must be reported dropped");
+    }
+
+    [TestMethod]
     public void SurrogatePair_DecodesToUtf8_andUnpairedSurrogatesAreDropped()
     {
         // WT sends U+1F600 as two win32 key events carrying the high then low UTF-16 surrogate.
