@@ -491,7 +491,7 @@ async def isolated_muxd(prefix, capture_stdout=False, **extra_env):
             connected.set_result((ws, hello))
         await finished.wait()
 
-    async with websockets.serve(relay, "127.0.0.1", 0) as listener:
+    async with websockets.serve(relay, "127.0.0.1", 0, max_size=4 * 1024 * 1024) as listener:
         root = Path(tempfile.mkdtemp(prefix=prefix))
         profile_root = root / "profile"
         profile_root.mkdir()
@@ -523,6 +523,8 @@ async def isolated_muxd(prefix, capture_stdout=False, **extra_env):
                    MUXD_ENV_FILE=str(env_file), MUX_HOST_TOKEN="test-token", MUXCTL_AUTOSTART="0",
                    MUX_AUTHZ_MODE="enforce", MUXD_TEST_PERSIST_FAULT_FILE=str(fault_file))
         env.update(extra_env)
+        if capture_stdout:
+            env["PYTHONUNBUFFERED"] = "1"
         proc = subprocess.Popen([sys.executable, str(MUXD_PY), "--profile", "m10-it"], cwd=str(REPO), env=env,
                                 stdout=out_stream if out_stream is not None else subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
@@ -648,9 +650,11 @@ class RelayLinkIntegration(unittest.TestCase):
         self.assertLess(max(stalled), 0.25, "session A's frames waited behind session B's stalled kill")
 
     def test_large_attach_on_one_session_does_not_delay_another_sessions_commands(self):
-        """Real link loop: session B owns ~820 KB of scrollback and its `sb` attach reply is a
-        620 KB snapshot (826 KB base64). Instrumented muxd must still start session A's frames in
-        < 5 ms p99 and answer them well inside the 250 ms mobile budget while B replays."""
+        """Real link loop: session B owns 800 KB of scrollback and its `sb` attach replies are
+        ~800 KB snapshots. Instrumented muxd must still start session A's frames in < 5 ms p99 and
+        answer them well inside the 250 ms mobile budget while B replays. B's attach requests and
+        A's probes are pipelined without waiting for replies, and the test asserts an A probe
+        actually completed while a B attach was still in flight."""
         async def scenario():
             async with isolated_muxd("muxd-m10-attach-", capture_stdout=True,
                                     MUX_INSTRUMENT="1") as mux:
@@ -666,18 +670,17 @@ class RelayLinkIntegration(unittest.TestCase):
                     }))
                     ack = json.loads(await asyncio.wait_for(owner_b.recv(), 10))
                     self.assertEqual("owner-ok", ack.get("t"), ack)
-                    chunk = b"x" * 200000
-                    left = 820000
+                    chunk = b"x" * 50000
+                    left = 800000
                     while left > 0:
                         part = chunk if left >= len(chunk) else b"x" * left
                         await owner_b.send(json.dumps({"t": "o", "d": base64.b64encode(part).decode()}))
                         left -= len(part)
-                        await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.005)
                     await asyncio.sleep(0.2)
 
                     replies = {}
                     sent = {}
-                    rtt = []
                     attach_decoded = []
 
                     async def reader():
@@ -693,35 +696,16 @@ class RelayLinkIntegration(unittest.TestCase):
 
                     read_task = asyncio.create_task(reader())
 
-                    async def probe(tag, timeout=15):
-                        sent[tag] = time.perf_counter()
-                        await ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": tag}))
-                        end = time.perf_counter() + timeout
-                        while tag not in replies:
-                            if time.perf_counter() > end:
-                                self.fail("probe timeout " + tag)
-                            await asyncio.sleep(0.001)
-                        rtt.append((replies[tag][0] - sent[tag]) * 1000.0)
-                        return rtt[-1]
-
-                    for i in range(5):
-                        await probe(f"warm-{i}")
-
-                    await ws.send(json.dumps({"t": "sb", "s": "m10-b", "rid": "attach800", "max": 820000}))
-                    await asyncio.sleep(0.01)
-                    stalled = []
-                    for i in range(25):
-                        stalled.append(await probe(f"attach-{i}"))
-                        await asyncio.sleep(0.01)
-                    end = time.perf_counter() + 20
-                    while "attach800" not in replies and time.perf_counter() < end:
-                        await asyncio.sleep(0.01)
-                    self.assertIn("attach800", replies)
-                    await asyncio.sleep(0.2)   # let unbuffered INSTR records reach the capture file
-                    waits = []
-                    if mux.instr_log is not None and Path(mux.instr_log).exists():
-                        for line in Path(mux.instr_log).read_text(
-                                encoding="utf-8", errors="replace").splitlines():
+                    def read_waits(offset):
+                        path = Path(mux.instr_log)
+                        if not path.exists():
+                            return []
+                        text = path.read_bytes()[offset:].decode("utf-8", errors="replace")
+                        lines = text.splitlines()
+                        if text and not text.endswith("\n"):
+                            lines = lines[:-1]     # ignore a line still being flushed by the child
+                        waits = []
+                        for line in lines:
                             if not line.startswith("INSTR "):
                                 continue
                             try:
@@ -730,7 +714,63 @@ class RelayLinkIntegration(unittest.TestCase):
                                 continue
                             if record.get("path") == "dispatch" and record.get("lane") == "s:m10-a":
                                 waits.append(record.get("waitMs"))
-                    return stalled, attach_decoded[-1] if attach_decoded else 0, waits
+                        return waits
+
+                    async def poll_waits(offset, want, timeout=5.0):
+                        end = time.perf_counter() + timeout
+                        while time.perf_counter() < end:
+                            waits = read_waits(offset)
+                            if len(waits) >= want:
+                                return waits
+                            await asyncio.sleep(0.01)
+                        return read_waits(offset)
+
+                    async def probe(tag, timeout=15):
+                        start = time.perf_counter()
+                        sent[tag] = start
+                        await ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": tag}))
+                        end = start + timeout
+                        while tag not in replies:
+                            if time.perf_counter() > end:
+                                self.fail("probe timeout " + tag)
+                            await asyncio.sleep(0.001)
+                        return (replies[tag][0] - start) * 1000.0
+
+                    for i in range(5):
+                        await probe(f"warm-{i}")
+                    warm_waits = await poll_waits(0, 5)
+                    self.assertEqual(5, len(warm_waits),
+                                     "warmup dispatch records must flush before the attach offset")
+                    instr_offset = Path(mux.instr_log).stat().st_size
+
+                    # Queue eight 800 KB attach requests on B's lane without waiting for their replies,
+                    # then probe A one at a time so its own lane never queues behind another A frame.
+                    sb_rids = []
+                    for i in range(8):
+                        rid = f"attach-sb-{i}"
+                        await ws.send(json.dumps({"t": "sb", "s": "m10-b", "rid": rid, "max": 800000}))
+                        sb_rids.append(rid)
+                    probe_tags = []
+                    stalled = []
+                    for i in range(25):
+                        tag = f"attach-{i}"
+                        stalled.append(await probe(tag))
+                        probe_tags.append(tag)
+                        await asyncio.sleep(0.01)
+
+                    end = time.perf_counter() + 25
+                    while time.perf_counter() < end:
+                        if all(rid in replies for rid in sb_rids):
+                            break
+                        await asyncio.sleep(0.005)
+                    self.assertTrue(all(rid in replies for rid in sb_rids), "sb attach reply missing")
+                    overlap = any(replies[tag][0] < replies[rid][0]
+                                  for tag in probe_tags for rid in sb_rids)
+                    self.assertTrue(overlap,
+                                    "at least one A probe must complete while a B 800KB attach is in flight")
+
+                    waits = await poll_waits(instr_offset, 25)
+                    return stalled, overlap, min(attach_decoded) if attach_decoded else 0, waits
                 finally:
                     if read_task is not None:
                         read_task.cancel()
@@ -739,15 +779,17 @@ class RelayLinkIntegration(unittest.TestCase):
                     except Exception:
                         pass
 
-        stalled, attach_decoded, waits = asyncio.run(scenario())
+        stalled, overlap, attach_decoded, waits = asyncio.run(scenario())
         p99_wait = p99(waits) if waits else float("inf")
         ordered_stalled = sorted(stalled)
         p95_stalled = ordered_stalled[min(len(ordered_stalled) - 1, int(len(ordered_stalled) * 0.95))]
-        print(f"\n[M10 attach 800KB] B attach decoded={attach_decoded} bytes; A probe max={max(stalled):.1f} ms "
-              f"p95={p95_stalled:.1f} ms; A INSTR dispatch wait n={len(waits)} "
-              f"p99={p99_wait:.3f} ms max={(max(waits) if waits else float('nan')):.3f} ms")
-        self.assertGreaterEqual(attach_decoded, 400000, "session B's attach reply must carry the large snapshot")
-        self.assertGreaterEqual(len(waits), 25, "instrumented muxd must emit A's dispatch wait records")
+        print(f"\n[M10 attach 800KB] B attach decoded={attach_decoded} bytes overlap={overlap}; "
+              f"A probe max={max(stalled):.1f} ms p95={p95_stalled:.1f} ms; "
+              f"A INSTR dispatch wait n={len(waits)} p99={p99_wait:.3f} ms "
+              f"max={(max(waits) if waits else float('nan')):.3f} ms")
+        self.assertTrue(overlap, "the proof must exercise concurrent attach and probe traffic")
+        self.assertGreaterEqual(attach_decoded, 700000, "session B's attach replies must carry the 800 KB snapshot")
+        self.assertEqual(len(waits), 25, "instrumented muxd must emit exactly A's 25 attach-phase dispatch records")
         self.assertLess(p99_wait, 5.0, "A dispatch wait p99 must stay under 5 ms while B echoes 800 KB")
         self.assertLess(max(stalled), 250.0, "A's round trips must stay well inside the 250 ms mobile budget")
 
