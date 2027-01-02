@@ -1205,6 +1205,7 @@ function runningSessionForChat(ch){
 // ---- Relaunch collection: KILL any of a collection's chats currently running in multiplex, then restart
 // them all fresh (re-run each chat's resume command). Right-click a collection row, or the ↻ in the header.
 async function relaunchCollection(c){
+  if(!bridgeLive()){ alert('PC connection is unavailable right now. Retry when it returns.'); return; }
   const chats=(c.chats||[]).filter(ch=>ch.muxName && (ch.id || canRelaunchMuxName(ch.muxName)));
   if(!chats.length){ alert('No resumable chats in "'+(c.name||'this collection')+'" - open them once from the desktop app to link them.'); return; }
   const blocked=chats.map(ch=>sessionBlocker(ch.muxName)).filter(Boolean);
@@ -1243,6 +1244,7 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeCollMenu(); 
 async function resume(ch, inMux, localRun){
   const name=ch.muxName; if(!name){ alert('No remote-resume info for this chat'); return; }
   if(inMux){ location.href = './?s='+encodeURIComponent(name); return; }
+  if(!bridgeLive()){ alert('PC connection is unavailable right now. Retry when it returns.'); return; }
   if(!ch.id && !canRelaunchMuxName(name)){ alert('No trusted session identity is available for this chat.'); return; }
   if(localRun){
     const running=runningSessionForChat(ch);
