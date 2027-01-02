@@ -17,6 +17,8 @@ const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
 const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
 const TEST_TIMEOUT_MS = 15000;
 const SESSION = 'sheet';
+const CLOCK_START_MS = Date.parse('2027-01-02T00:00:00.000Z');
+const CLOCK_PAUSE_MS = Date.parse('2027-01-02T00:00:05.000Z');
 const ARMED = '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h';
 const ALT = '\x1b[?1049h';
 
@@ -46,7 +48,7 @@ async function boot(t, opts = {}) {
     WebSocket.prototype.send = function (d) { try { window.__out.push(String(d)); } catch (e) {} return send.call(this, d); };
   });
   const page = await context.newPage();
-  if (opts.installClock) await page.clock.install();
+  if (opts.installClock) await page.clock.install({ time: new Date(CLOCK_START_MS) });
   t.after(async () => { try { await context.close(); } catch (e) {} try { host.close(); } catch (e) {} try { await harness.stop(); } catch (e) {} });
   await page.goto(`http://127.0.0.1:${harness.fixedPort}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(s => window._sessions && window._sessions.some(x => x.name === s), SESSION);
@@ -1049,9 +1051,10 @@ test('a keyboard rise on the terminal prompt defers the shell height write (HAR-
   assert.equal(await helperFocused(page), true, 'the terminal prompt holds focus');
   const before = await page.evaluate(() => document.getElementById('app').style.height);
   const settleMs = await page.evaluate(() => SHELL_HEIGHT_SETTLE_MS);
-  // Pause the page clock just before the keyboard rise so the settle boundary is deterministic.
+  // Pause the page clock at a deterministic timestamp before triggering the keyboard rise; the fixed
+  // install time keeps the pause target in the future without a Date.now() browser RPC race.
   // While paused, requestAnimationFrame is frozen too, so never use waitForTimeout/waitForFunction here.
-  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 100);
+  await page.clock.pauseAt(new Date(CLOCK_PAUSE_MS));
   // The keyboard rises to 385 of the 699 layout. Dispatch and read in the SAME task, the way the page's own
   // resize listener runs: iOS Safari blurs the focused helper textarea when the shell height changes
   // synchronously inside this event, so the write must be deferred out of it (measured on the 14 Pro,
