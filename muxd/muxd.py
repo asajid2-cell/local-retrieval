@@ -3022,6 +3022,9 @@ class RelayDispatcher:
         """Enqueue one frame. Synchronous, so the read loop never waits on a handler."""
         if self._closed:
             raise RuntimeError("relay dispatcher is closed")
+        # t_ws_recv: stamp on entry, before frame classification in _lanes_of, so the reported
+        # t_handler_start - t_ws_recv includes the dispatcher's own parse cost.
+        received_at = time.perf_counter()
         size = len(raw)
         names = tuple(dict.fromkeys(self._lanes_of(raw)))
         lanes = []
@@ -3037,7 +3040,7 @@ class RelayDispatcher:
                         self._lanes.pop(stale.name, None)
                 raise RelayDispatchOverflow(lane.name)
         join = _RelayJoin(len(lanes)) if len(lanes) > 1 else None
-        entry = (raw, size, time.perf_counter(), join, lanes[0])
+        entry = (raw, size, received_at, join, lanes[0])
         for lane in lanes:
             lane.queue.append(entry)
             lane.bytes += size

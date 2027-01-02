@@ -14,6 +14,7 @@ Two layers:
 """
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -152,6 +153,31 @@ class RelayDispatcherTests(unittest.TestCase):
         self.assertEqual(200, len(fixed["s:a"]))
         self.assertLess(fixed_p99, 0.005)
         self.assertGreater(serial_p99, 0.100, "the scenario must discriminate: the serial loop is expected to stall A")
+
+    def test_dispatch_wait_timestamp_is_taken_before_frame_classification(self):
+        """t_ws_recv must be stamped when submit enters, before _lanes_of parses the frame; otherwise
+        a slow classifier would silently under-report the dispatch wait the HAR-41 proof measures."""
+        async def scenario():
+            waits = []
+
+            def slow_lanes(raw):
+                time.sleep(0.025)
+                return lanes_of(raw)
+
+            async def handler(raw):
+                return None
+
+            d = muxd.RelayDispatcher(handler, slow_lanes,
+                                     on_start=lambda lane, wait: waits.append((lane, wait)))
+            d.submit(frame("i", "a"))
+            await d.close(grace=2)
+            return waits
+
+        waits = self.run_async(scenario())
+        self.assertEqual(1, len(waits))
+        self.assertEqual("s:a", waits[0][0])
+        self.assertGreaterEqual(waits[0][1], 0.015,
+                                "t_ws_recv must precede lane classification")
 
     def test_same_session_input_order_is_arrival_order_under_jitter(self):
         """(b) typed order is sacred, even when handlers take wildly different times and other
@@ -451,10 +477,11 @@ class RelayDispatcherTests(unittest.TestCase):
 
 
 @contextlib.asynccontextmanager
-async def isolated_muxd(prefix, **extra_env):
+async def isolated_muxd(prefix, capture_stdout=False, **extra_env):
     """A private-profile muxd process connected to a fake relay. Yields a namespace with the relay
     socket (`ws`), the control port, the state dir, the persistence-fault file and a
-    `dormant_mirror(name, key)` helper (a visible owner that closed: a cheap, ConPTY-free session)."""
+    `dormant_mirror(name, key)` helper (a visible owner that closed: a cheap, ConPTY-free session).
+    With capture_stdout=True, muxd's stdout (including MUX_INSTRUMENT records) goes to instr_log."""
     connected = asyncio.get_running_loop().create_future()
     finished = asyncio.Event()
 
@@ -489,13 +516,16 @@ async def isolated_muxd(prefix, **extra_env):
             "DEFAULT_CWD": root,
         }.items()), encoding="utf-8")
         fault_file = root / "persist-fault.json"
+        instr_log = root / "muxd.stdout.log"
+        out_stream = open(instr_log, "wb", buffering=0) if capture_stdout else None
         env = dict(os.environ)
         env.update(MUXD_PROFILE="m10-it", MUXD_RUNTIME_ROOT=str(profile_root / "runtime"),
                    MUXD_ENV_FILE=str(env_file), MUX_HOST_TOKEN="test-token", MUXCTL_AUTOSTART="0",
                    MUX_AUTHZ_MODE="enforce", MUXD_TEST_PERSIST_FAULT_FILE=str(fault_file))
         env.update(extra_env)
         proc = subprocess.Popen([sys.executable, str(MUXD_PY), "--profile", "m10-it"], cwd=str(REPO), env=env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdout=out_stream if out_stream is not None else subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
                                 creationflags=CREATE_NO_WINDOW)
         try:
             deadline = time.monotonic() + 20
@@ -532,6 +562,7 @@ async def isolated_muxd(prefix, **extra_env):
                 return [r["name"] for r in (await _request_json(control_port, {"t": "ls"})).get("list", [])]
 
             yield types.SimpleNamespace(ws=ws, control_port=control_port, state=state, fault_file=fault_file,
+                                        instr_log=instr_log if capture_stdout else None,
                                         dormant_mirror=dormant_mirror, listing=listing)
         finally:
             finished.set()
@@ -542,6 +573,11 @@ async def isolated_muxd(prefix, **extra_env):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=6)
+            if out_stream is not None:
+                try:
+                    out_stream.close()
+                except Exception:
+                    pass
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -610,6 +646,110 @@ class RelayLinkIntegration(unittest.TestCase):
         self.assertIsNotNone(kill_took)
         self.assertGreater(kill_took, self.STALL_MS / 1000 * 0.8, "the fault must really have stalled B's kill")
         self.assertLess(max(stalled), 0.25, "session A's frames waited behind session B's stalled kill")
+
+    def test_large_attach_on_one_session_does_not_delay_another_sessions_commands(self):
+        """Real link loop: session B owns ~820 KB of scrollback and its `sb` attach reply is a
+        620 KB snapshot (826 KB base64). Instrumented muxd must still start session A's frames in
+        < 5 ms p99 and answer them well inside the 250 ms mobile budget while B replays."""
+        async def scenario():
+            async with isolated_muxd("muxd-m10-attach-", capture_stdout=True,
+                                    MUX_INSTRUMENT="1") as mux:
+                ws = mux.ws
+                await mux.dormant_mirror("m10-a", "a")
+                owner_b = await websockets.connect(f"ws://127.0.0.1:{mux.control_port}",
+                                                   ping_interval=None)
+                read_task = None
+                try:
+                    await owner_b.send(json.dumps({
+                        "t": "owner", "s": "m10-b", "cmd": "codex resume m10-b", "ownerKey": "b" * 32,
+                        "cols": 120, "rows": 40, "stream": True, "watchAck": True,
+                    }))
+                    ack = json.loads(await asyncio.wait_for(owner_b.recv(), 10))
+                    self.assertEqual("owner-ok", ack.get("t"), ack)
+                    chunk = b"x" * 200000
+                    left = 820000
+                    while left > 0:
+                        part = chunk if left >= len(chunk) else b"x" * left
+                        await owner_b.send(json.dumps({"t": "o", "d": base64.b64encode(part).decode()}))
+                        left -= len(part)
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.2)
+
+                    replies = {}
+                    sent = {}
+                    rtt = []
+                    attach_decoded = []
+
+                    async def reader():
+                        try:
+                            async for raw in ws:
+                                m = json.loads(raw)
+                                key = m.get("channelId") or m.get("rid") or m.get("t")
+                                replies[key] = (time.perf_counter(), m)
+                                if m.get("t") == "sb":
+                                    attach_decoded.append(len(base64.b64decode(m.get("d", ""))))
+                        except Exception:
+                            pass
+
+                    read_task = asyncio.create_task(reader())
+
+                    async def probe(tag, timeout=15):
+                        sent[tag] = time.perf_counter()
+                        await ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": tag}))
+                        end = time.perf_counter() + timeout
+                        while tag not in replies:
+                            if time.perf_counter() > end:
+                                self.fail("probe timeout " + tag)
+                            await asyncio.sleep(0.001)
+                        rtt.append((replies[tag][0] - sent[tag]) * 1000.0)
+                        return rtt[-1]
+
+                    for i in range(5):
+                        await probe(f"warm-{i}")
+
+                    await ws.send(json.dumps({"t": "sb", "s": "m10-b", "rid": "attach800", "max": 820000}))
+                    await asyncio.sleep(0.01)
+                    stalled = []
+                    for i in range(25):
+                        stalled.append(await probe(f"attach-{i}"))
+                        await asyncio.sleep(0.01)
+                    end = time.perf_counter() + 20
+                    while "attach800" not in replies and time.perf_counter() < end:
+                        await asyncio.sleep(0.01)
+                    self.assertIn("attach800", replies)
+                    await asyncio.sleep(0.2)   # let unbuffered INSTR records reach the capture file
+                    waits = []
+                    if mux.instr_log is not None and Path(mux.instr_log).exists():
+                        for line in Path(mux.instr_log).read_text(
+                                encoding="utf-8", errors="replace").splitlines():
+                            if not line.startswith("INSTR "):
+                                continue
+                            try:
+                                record = json.loads(line[6:])
+                            except Exception:
+                                continue
+                            if record.get("path") == "dispatch" and record.get("lane") == "s:m10-a":
+                                waits.append(record.get("waitMs"))
+                    return stalled, attach_decoded[-1] if attach_decoded else 0, waits
+                finally:
+                    if read_task is not None:
+                        read_task.cancel()
+                    try:
+                        await owner_b.close()
+                    except Exception:
+                        pass
+
+        stalled, attach_decoded, waits = asyncio.run(scenario())
+        p99_wait = p99(waits) if waits else float("inf")
+        ordered_stalled = sorted(stalled)
+        p95_stalled = ordered_stalled[min(len(ordered_stalled) - 1, int(len(ordered_stalled) * 0.95))]
+        print(f"\n[M10 attach 800KB] B attach decoded={attach_decoded} bytes; A probe max={max(stalled):.1f} ms "
+              f"p95={p95_stalled:.1f} ms; A INSTR dispatch wait n={len(waits)} "
+              f"p99={p99_wait:.3f} ms max={(max(waits) if waits else float('nan')):.3f} ms")
+        self.assertGreaterEqual(attach_decoded, 400000, "session B's attach reply must carry the large snapshot")
+        self.assertGreaterEqual(len(waits), 25, "instrumented muxd must emit A's dispatch wait records")
+        self.assertLess(p99_wait, 5.0, "A dispatch wait p99 must stay under 5 ms while B echoes 800 KB")
+        self.assertLess(max(stalled), 250.0, "A's round trips must stay well inside the 250 ms mobile budget")
 
     def test_rename_save_cannot_clobber_a_concurrent_kill_or_create(self):
         """PR #9 review (secondary): rename_session saves a candidate dict while a kill of another
