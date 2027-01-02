@@ -437,6 +437,8 @@ test('picker extraction works for non-first selection and alternate-screen menus
   const perm = T.inspectScreen(permRows, 'normal');
   assert.ok(perm.chrome.picker);
   assert.deepEqual(Array.from(perm.chrome.picker.options, o => o.text), ['1. Yes', '2. No']);
+  assert.ok(perm.chrome.picker.context.some(s => /Allow Bash\(ls -la\)\?/.test(s)),
+    'picker carries its prompt/context identity so identical Yes/No prompts stay distinguishable');
   assert.ok(!perm.messages.some(m => m.role === 'user'), 'unanswered picker options must not render as a sent user bubble');
 
   const altComp = T.inspectScreen([

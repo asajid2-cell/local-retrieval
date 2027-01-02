@@ -716,7 +716,17 @@
         validTailPicker = !hasFollowTurn && hasCursor;
       }
       if (validTailPicker) {
-        chrome.picker = { options: pk.options, selected: pk.selected };
+        var pickerContext = [];
+        for (var pc = pk.startIdx - 1; pc >= 0 && pickerContext.length < 8; pc--) {
+          var pcRow = pickerCandidate[pc];
+          var pcRaw = String((pcRow && pcRow.text) || '');
+          var pcTrim = pcRaw.trim();
+          if (!pcTrim) continue;
+          if (isFooter(pcRaw) || classify(pcRaw).kind === 'rule'
+            || parseLeafBar(pcRaw, rowNum(pcRow, pc), cols, pcRow && pcRow.inv)) continue;
+          pickerContext.unshift(pcTrim);
+        }
+        chrome.picker = { options: pk.options, selected: pk.selected, context: pickerContext };
         // Exclude a trailing inline picker from message segmentation so "❯ 1. Yes" never renders
         // as a fake sent user bubble before the user taps an option.
         if (!sw && (tailOffset + pk.startIdx) < bodyEnd) {
