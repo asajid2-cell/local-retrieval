@@ -5052,11 +5052,22 @@ function sendViewer(name, st, client, data, replayBurst = false) {
 // buffered before the reply (muxd's ring holds them), so that part of the buffer is dropped rather than
 // replayed. Bytes that arrived after the reply are held out of the model, so the caller flushes them
 // verbatim immediately after this paint.
+// Kitty keyboard state is nonvisual: the serialized screen carries cells, not terminal modes. The model
+// tracked the pane's kitty stack from the raw stream (seed + live feed), so paint it onto the viewer
+// right after the CLEAR; without it a fresh attach would leave the client at flags 0 and send a lone
+// 0x1b for Escape on a pane that expects CSI 27 u (HAR-54).
+function sendKittyState(name, st, client) {
+  if (typeof screenModel.kittySequence !== 'function') return true;
+  const kitty = screenModel.kittySequence(name);
+  if (!kitty) return true;
+  return sendViewer(name, st, client, kitty, true);
+}
 function paintSnapshot(name, st, client, snap) {
   // sbWait selects a first paint; stateL/repairPending select a repair of a viewer on the banner.
   if (!client || client.removed || client.ws.readyState !== 1) return false;
   if (!client.sbWait && !client.stateL && !client.repairPending) return false;
   if (!sendViewer(name, st, client, CLEAR_SCREEN, true)) return false;
+  if (!sendKittyState(name, st, client)) return false;
   if (!sendViewer(name, st, client, Buffer.from(snap, 'utf8'), true)) return false;
   client.sbWait = false; client.wentLive = true; client.stateL = false; client.repairPending = false;
   if (client.sbTimer) { clearTimeout(client.sbTimer); client.sbTimer = null; }
@@ -5077,7 +5088,8 @@ function paintStateL(name, st, client) {
   client.sbWait = false; client.wentLive = true; client.stateL = true; client.repairPending = false;
   st.sbWaiters.delete(client.id);
   const ok = sendViewer(name, st, client, CLEAR_SCREEN, true)
-    && sendViewer(name, st, client, STATE_BANNER, true);
+    && sendViewer(name, st, client, STATE_BANNER, true)
+    && sendKittyState(name, st, client);
   sendHostInputRedraw(name);
   client.q = []; client.qBytes = 0; client.qMark = 0;
   return ok;
@@ -5098,6 +5110,7 @@ function paintBlankScreen(name, st, client) {
   // and is delivered verbatim, in order - it is not a replay, so nothing can begin mid-escape-sequence in
   // it (muxd starts each frame at a boundary).
   if (!sendViewer(name, st, client, CLEAR_SCREEN, true)) return false;
+  if (!sendKittyState(name, st, client)) return false;
   const queued = (client.q || []).slice();
   for (const e of queued) {
     if (e.text && e.text.length && !sendViewer(name, st, client, e.text, true)) return false;

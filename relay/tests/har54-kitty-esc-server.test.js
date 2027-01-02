@@ -1,0 +1,108 @@
+// HAR-54: the relay's screen model carries the pane's Kitty keyboard stack across a serialized snapshot.
+// A serialized screen has cells, not terminal modes, so without this a fresh viewer attaching to an
+// already-enabled Gateway pane would start at flags 0 and send a lone 0x1b for Escape.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const screenModel = require('../screen-model');
+const source = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+
+function extractFnSource(name) {
+  const start = source.indexOf('function ' + name + '(');
+  assert.notEqual(start, -1, 'missing function ' + name);
+  let depth = 0, end = -1;
+  for (let i = source.indexOf('{', start); i < source.length; i++) {
+    if (source[i] === '{') depth++;
+    else if (source[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+  }
+  assert.notEqual(end, -1, 'unbalanced braces for ' + name);
+  return source.slice(start, end);
+}
+function makeGuard() {
+  const ctx = {};
+  vm.runInNewContext(extractFnSource('createMouseGuard') + '\nthis.g = createMouseGuard();', ctx);
+  return ctx.g;
+}
+
+test('relay tracker: push/pop/set stack and exact prefix reconstruction', () => {
+  const k = screenModel.createKittyTracker();
+  assert.equal(k.sequence(), '', 'no kitty sequence ever seen -> no prefix');
+  k.ingest('x\x1b[>1u');
+  assert.deepEqual(k.state(), { stack: [0], flags: 1, dirty: true });
+  assert.equal(k.sequence(), '\x1b[=0u\x1b[>1u',
+    'base flags are SET without an extra push; one push rebuilds depth 1');
+  k.ingest('\x1b[<u\x1b[>1u');             // Gateway reassert pair stays depth 1
+  assert.deepEqual(k.state().stack, [0]);
+  assert.equal(k.state().flags, 1);
+  k.ingest('\x1b[<u');
+  assert.deepEqual(k.state(), { stack: [], flags: 0, dirty: true });
+  assert.equal(k.sequence(), '\x1b[<999u', 'state was popped to zero -> clear a stale client stack');
+  // Nonzero base saved flags: =1u then >4u reconstructs as =1u >4u, not two pushes.
+  const base = screenModel.createKittyTracker();
+  base.ingest('\x1b[=1u\x1b[>4u');
+  assert.deepEqual(base.state(), { stack: [1], flags: 4, dirty: true });
+  assert.equal(base.sequence(), '\x1b[=1u\x1b[>4u');
+  base.ingest('\x1b[<u');
+  assert.deepEqual(base.state(), { stack: [], flags: 1, dirty: true });
+  assert.equal(base.sequence(), '\x1b[=1u');
+  // Nested pushes.
+  const nested = screenModel.createKittyTracker();
+  nested.ingest('\x1b[>2u\x1b[>17u');
+  assert.deepEqual(nested.state(), { stack: [0, 2], flags: 17, dirty: true });
+  assert.equal(nested.sequence(), '\x1b[=0u\x1b[>2u\x1b[>17u');
+  // Split chunk, and the carried tail is not re-applied.
+  const split = screenModel.createKittyTracker();
+  split.ingest('abc\x1b[>');
+  assert.deepEqual(split.state(), { stack: [], flags: 0, dirty: false });
+  split.ingest('1u');
+  assert.deepEqual(split.state(), { stack: [0], flags: 1, dirty: true });
+  split.ingest('ordinary trailing bytes');
+  split.ingest('\x1b[<u');
+  assert.equal(split.state().flags, 0, 'carried tail double-pushed the stack');
+});
+
+test('relay tracker prefix reconstructs the same client state and pop sequence', () => {
+  const tracker = screenModel.createKittyTracker();
+  const guard = makeGuard();
+  const steps = ['\x1b[>1u', '\x1b[>4u', '\x1b[<u', '\x1b[<u', '\x1b[=1u', '\x1b[>2u'];
+  for (const step of steps) {
+    tracker.ingest(step);
+    guard.ingestOutput(step, 1000);
+    assert.equal(guard.kittyKeyboard(), tracker.state().flags, `flags diverged after ${JSON.stringify(step)}`);
+  }
+  // The tracker's prefix must paint an exactly equivalent stack onto a fresh client: same flags now and
+  // after every pop, no extra bottom entry.
+  const prefix = tracker.sequence();
+  const fresh = makeGuard();
+  fresh.ingestOutput(prefix, 0);
+  assert.equal(fresh.kittyKeyboard(), tracker.state().flags);
+  for (let i = 0; i < 4; i++) {
+    tracker.ingest('\x1b[<u');
+    fresh.ingestOutput('\x1b[<u', 1000 + i);
+    assert.equal(fresh.kittyKeyboard(), tracker.state().flags, `pop ${i + 1} diverged after prefix ${JSON.stringify(prefix)}`);
+  }
+});
+
+test('screenModel.kittySequence is updated by feed and seed and cleared on dispose', () => {
+  const name = 'har54-kitty-model';
+  try {
+    screenModel.feed(name, 80, 24, Buffer.from('x\x1b[>1uy', 'utf8'));
+    assert.equal(screenModel.kittySequence(name), '\x1b[=0u\x1b[>1u');
+    screenModel.dispose(name);
+    assert.equal(screenModel.kittySequence(name), '\x1b[<999u',
+      'a disposed model that had kitty state must clear a stale viewer stack, not send nothing');
+    // A name that never touched kitty sends no kitty prefix at all (existing snapshots stay byte-identical).
+    assert.equal(screenModel.kittySequence('har54-never-kitty'), '');
+    if (screenModel.available()) {
+      const status = screenModel.seed(name, 80, 24, Buffer.from('\x1b[>1uHELLO\r\n', 'utf8'), () => {});
+      assert.notEqual(status, 'failed');
+      assert.equal(screenModel.kittySequence(name), '\x1b[=0u\x1b[>1u',
+        'the seed bytes (an earlier scrollback reply with the kitty push) must be tracked');
+    }
+  } finally {
+    screenModel.dispose(name);
+  }
+});

@@ -264,8 +264,8 @@ class MuxdStateTests(unittest.TestCase):
         # Gateway enable: CSI > 1 u pushes the previous flags (0) and sets 1 (disambiguate escapes).
         state.ingest(b"x\x1b[>1u")
         self.assertEqual((state.kitty_flags, state.kitty_stack), (1, [0]))
-        self.assertEqual(state.prefix(), b"\x1b[>0u\x1b[>1u",
-                         "the prefix must rebuild the exact push depth, not just the final flags")
+        self.assertEqual(state.prefix(), b"\x1b[=0u\x1b[>1u",
+                         "the prefix must set the base flags without an extra push, then rebuild exact depth")
         # Reassert pair CSI <u + CSI >1u stays depth 1 (pop then push), not depth 2.
         state.ingest(b"\x1b[<u\x1b[>1u")
         self.assertEqual((state.kitty_flags, state.kitty_stack), (1, [0]))
@@ -277,7 +277,7 @@ class MuxdStateTests(unittest.TestCase):
         # Nested pushes and "pop n" restore the right depth/flags.
         state.ingest(b"\x1b[>2u\x1b[>17u")
         self.assertEqual((state.kitty_flags, state.kitty_stack), (17, [0, 2]))
-        self.assertEqual(state.prefix(), b"\x1b[>0u\x1b[>2u\x1b[>17u")
+        self.assertEqual(state.prefix(), b"\x1b[=0u\x1b[>2u\x1b[>17u")
         state.ingest(b"\x1b[<2u")
         self.assertEqual((state.kitty_flags, state.kitty_stack), (0, []))
         # Split sequence across chunks, and a sequence already consumed in the carried tail is NOT
@@ -299,6 +299,15 @@ class MuxdStateTests(unittest.TestCase):
         self.assertEqual(setter.kitty_flags, 3)
         self.assertEqual(setter.kitty_stack, [], "CSI = set must not push the stack")
         self.assertEqual(setter.prefix(), b"\x1b[=3u")
+        # A nonzero base saved flags: set 1 then push 4 must rebuild as set 1 (+ push 4), not two pushes
+        # (two pushes would put an artificial 0 under the 1 and change the stack depth).
+        base = muxd.TerminalReplayState()
+        base.ingest(b"\x1b[=1u\x1b[>4u")
+        self.assertEqual((base.kitty_flags, base.kitty_stack), (4, [1]))
+        self.assertEqual(base.prefix(), b"\x1b[=1u\x1b[>4u")
+        base.ingest(b"\x1b[<u")
+        self.assertEqual((base.kitty_flags, base.kitty_stack), (1, []))
+        self.assertEqual(base.prefix(), b"\x1b[=1u")
 
     def test_strip_replay_kitty_removes_only_kitty_state_sequences(self):
         mixed = (b"a\x1b[>1ub\x1b[<uc\x1b[=4;2ud"
@@ -331,7 +340,7 @@ class MuxdStateTests(unittest.TestCase):
             replay = session.scrollback()
         finally:
             loop.close()
-        prefix = b"\x1b[>0u\x1b[>1u"
+        prefix = b"\x1b[=0u\x1b[>1u"
         self.assertTrue(replay.startswith(prefix), "prefix must carry the live kitty stack")
         self.assertEqual(replay[len(prefix):], b"FRAME",
                          "the historical push/pop must not replay into the body after the prefix")

@@ -3406,10 +3406,13 @@ class TerminalReplayState:
             out.append(b"\x1b[?25" + (b"h" if cursor_visible else b"l"))
         for mode in private_modes:
             out.append(f"\x1b[?{mode}h".encode("ascii"))
-        # Rebuild the exact Kitty stack in the viewer: push each saved flags entry bottom->top, then
-        # the current flags (so depth and every pop target match what a fresh viewer must believe).
+        # Rebuild the exact Kitty stack in the viewer. The saved stack's bottom entry is the flags
+        # value that was current before the first push: set it with CSI = without pushing (a push would
+        # add an artificial zero entry below it), then push every following saved entry, then the
+        # current flags. Depth and every pop target then match exactly.
         if kitty_stack:
-            for saved in kitty_stack:
+            out.append(f"\x1b[={kitty_stack[0]}u".encode("ascii"))
+            for saved in kitty_stack[1:]:
                 out.append(f"\x1b[>{saved}u".encode("ascii"))
             out.append(f"\x1b[>{kitty_flags}u".encode("ascii"))
         elif kitty_flags:

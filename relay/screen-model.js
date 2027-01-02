@@ -57,8 +57,91 @@ const MODEL_SCROLLBACK = Math.max(SNAPSHOT_SCROLLBACK, Number(process.env.MUX_MO
 // warm attach costs MORE than the replay it exists to beat.
 const SNAPSHOT_MAX_BYTES = Math.max(16 * 1024, Number(process.env.MUX_SNAPSHOT_MAX_BYTES) || 128 * 1024);
 
-const MODELS = new Map();     // name -> { term, ser, cols, rows, bytes, idleAt, cold, gen }
+const MODELS = new Map();     // name -> { term, ser, cols, rows, bytes, idleAt, cold, gen, kitty }
+const KITTY_SEEN = new Set(); // names that ever saw a kitty state sequence (reset stale viewers across a boundary)
 let _modelGen = 0;
+
+// KITTY KEYBOARD STATE (HAR-54). A serialized screen carries cells, not terminal modes; a browser that
+// attaches to a pane whose Kitty keyboard protocol is already active (the Gateway pushes it at startup)
+// would otherwise start with flags 0 and send a lone 0x1b for Escape. The model sees every byte the
+// relay receives (seed + live feed), so it tracks the same push/pop/set stack the client/muxd do and
+// exposes a prefix that paints the authoritative state onto the viewer alongside the snapshot.
+// Push/pop is not idempotent: only sequences completed in the NEW bytes are applied (carried tail never
+// double-pushes).
+const KITTY_TAIL_MAX = 64;
+function kittyText(data) {
+  if (typeof data === 'string') return data;
+  if (!data || !data.length) return '';
+  try {
+    return Buffer.isBuffer(data) ? data.toString('latin1') : Buffer.from(data).toString('latin1');
+  } catch { return ''; }
+}
+function createKittyTracker() {
+  let tail = '';
+  const stack = [];       // saved flag sets, bottom -> top
+  let flags = 0;
+  let dirty = false;      // saw any kitty state sequence (so a cleared state still needs a client reset)
+  function ingest(data) {
+    const text = kittyText(data);
+    if (!text) return;
+    const kfrom = tail.length;
+    const scan = tail + text;
+    const n = scan.length;
+    for (let i = 0; i + 2 < n; i++) {
+      if ((scan.charCodeAt(i) & 0xff) !== 0x1b) continue;
+      if ((scan.charCodeAt(i + 1) & 0xff) !== 0x5b) continue;
+      const kind = scan.charCodeAt(i + 2) & 0xff;
+      if (kind !== 0x3e && kind !== 0x3c && kind !== 0x3d) continue;   // > < =
+      let j = i + 3, p1 = -1, p2 = -1, cur = 0, hasDigit = false, sep = false, ok = false;
+      for (; j < n; j++) {
+        const c = scan.charCodeAt(j) & 0xff;
+        if (c >= 0x30 && c <= 0x39) { cur = cur * 10 + (c - 0x30); hasDigit = true; continue; }
+        if (c === 0x3b && !sep) { p1 = hasDigit ? cur : -1; sep = true; cur = 0; hasDigit = false; continue; }
+        if (c === 0x75) {                                     // 'u'
+          ok = true;
+          if (!sep) p1 = hasDigit ? cur : -1;
+          else p2 = hasDigit ? cur : -1;
+        }
+        break;
+      }
+      if (!ok) continue;                                      // truncated: tail completes it next chunk
+      if (j < kfrom) { i = j; continue; }                     // already consumed on a previous chunk
+      dirty = true;
+      if (kind === 0x3e) {                                    // CSI > flags u — push
+        stack.push(flags);
+        flags = p1 < 0 ? 0 : p1;
+      } else if (kind === 0x3c) {                             // CSI < n u — pop n; past bottom = 0
+        let pops = p1 < 0 ? 1 : p1;
+        while (pops-- > 0) {
+          if (stack.length) flags = stack.pop();
+          else { flags = 0; break; }
+        }
+      } else {                                                // CSI = flags ; mode u — 1 set / 2 OR / 3 clear
+        const f = p1 < 0 ? 0 : p1;
+        const m = p2 < 0 ? 1 : p2;
+        if (m === 2) flags |= f;
+        else if (m === 3) flags &= ~f;
+        else flags = f;
+      }
+      i = j;
+    }
+    tail = scan.slice(Math.max(0, n - KITTY_TAIL_MAX));
+  }
+  // The prefix a fresh client must consume to hold exactly this stack/flags: set the base saved flags
+  // without pushing (=), then push each later saved entry and the current flags (pushes only).
+  function sequence() {
+    if (stack.length) {
+      let out = '\x1b[=' + stack[0] + 'u';
+      for (let i = 1; i < stack.length; i++) out += '\x1b[>' + stack[i] + 'u';
+      out += '\x1b[>' + flags + 'u';
+      return out;
+    }
+    if (flags) return '\x1b[=' + flags + 'u';
+    if (dirty) return '\x1b[<999u';   // state was enabled then popped: clear any stale viewer stack
+    return '';
+  }
+  return { ingest, sequence, state: () => ({ stack: stack.slice(), flags, dirty }) };
+}
 
 function dispose(name) {
   const model = MODELS.get(name);
@@ -92,7 +175,7 @@ function modelFor(name, cols, rows) {
     // COLD: the model holds only the bytes seen since it was created (or rebuilt), which begin in the
     // middle of the session's stream. Its screen is therefore a suffix, not a state, and it must not be
     // served until seed() has fed it muxd's ring from the beginning. Only seed() clears this.
-    model = { term, ser, cols, rows, bytes: 0, idleAt: 0, cold: true, settled: false, gen: ++_modelGen };
+    model = { term, ser, cols, rows, bytes: 0, idleAt: 0, cold: true, settled: false, gen: ++_modelGen, kitty: createKittyTracker() };
     MODELS.set(name, model);
   }
   return model;
@@ -106,6 +189,8 @@ function feed(name, cols, rows, buf, done) {
   const model = modelFor(name, cols, rows);
   if (!model) return false;
   try {
+    model.kitty.ingest(buf);
+    if (model.kitty.state().dirty) KITTY_SEEN.add(name);
     if (typeof done === 'function') model.term.write(buf, done);
     else model.term.write(buf);
     model.bytes += buf.length;
@@ -143,6 +228,8 @@ function seed(name, cols, rows, bytes, done) {
   }
   const gen = model.gen;
   try {
+    model.kitty.ingest(bytes);
+    if (model.kitty.state().dirty) KITTY_SEEN.add(name);
     model.term.write(bytes, () => {
       // While a seed is held the ring is the only write queued behind this callback, but writes from
       // before the reply may still be parsing, so the drain marker still proves the parser has caught
@@ -259,4 +346,13 @@ function stats() {
   return { sessions: MODELS.size, available: available(), error: loadError ? String(loadError.message || loadError) : '' };
 }
 
-module.exports = { available, feed, seed, drain, snapshot, snapshotWithReason, rows, dispose, stats };
+// The Kitty keyboard prefix a viewer painted from this model's snapshot must consume ('' when the
+// pane never touched Kitty, or when no model exists for the name).
+function kittySequence(name) {
+  const model = MODELS.get(name);
+  const seq = model ? model.kitty.sequence() : '';
+  if (seq) return seq;
+  return KITTY_SEEN.has(name) ? '\x1b[<999u' : '';
+}
+
+module.exports = { available, feed, seed, drain, snapshot, snapshotWithReason, rows, dispose, stats, kittySequence, createKittyTracker };
