@@ -63,6 +63,12 @@ internal sealed class ConsoleHarness : IDisposable
         psi.ArgumentList.Add(direct ? "direct" : "muxtee");
         psi.ArgumentList.Add("--");
         foreach (var a in argv) psi.ArgumentList.Add(a);
+        // A test runner launched from inside a teed tab (a Gateway leaf) inherits MUXTEE_ACTIVE=1, which
+        // would make every harness launch passthrough instead of exercising the tee path. Start each
+        // harness from a clean launch-mode environment; an explicit extraEnv entry can still set them.
+        psi.Environment.Remove("MUXTEE_ACTIVE");
+        psi.Environment.Remove("MUXTEE_DISABLE");
+        psi.Environment.Remove("MUXTEE_NOLINK");
         if (extraEnv != null)
             foreach (var kv in extraEnv) psi.Environment[kv.Key] = kv.Value;
 
@@ -157,6 +163,7 @@ stop = threading.Event()
 
 def pump():
     answered = not answer
+    answered_da1 = not answer
     while not stop.is_set():
         try:
             d = p.read(4096)
@@ -168,6 +175,9 @@ def pump():
         sys.stdout.flush()
         if not answered and '\x1b[6n' in d:
             try: p.write('\x1b[1;1R'); answered = True
+            except Exception: pass
+        if not answered_da1 and '\x1b[c' in d:
+            try: p.write('\x1b[?62;22c'); answered_da1 = True
             except Exception: pass
 
 threading.Thread(target=pump, daemon=True).start()

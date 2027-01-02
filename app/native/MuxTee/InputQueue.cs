@@ -54,6 +54,12 @@ internal sealed class InputQueue
     // Blocks until one item is available or the queue is completed and drained.
     public bool TryTake(out InputItem item) => _queue.TryTake(out item, Timeout.Infinite);
 
+    // Waits up to timeoutMs for the next item. False means either the wait timed out (queue still open)
+    // or the queue is completed and drained; IsCompleted tells the two apart.
+    public bool TryTake(out InputItem item, int timeoutMs) => _queue.TryTake(out item, timeoutMs);
+
+    public bool IsCompleted => _queue.IsCompleted;
+
     internal void NotifyWritten(string? rid, bool ok)
     {
         if (rid is null) return;

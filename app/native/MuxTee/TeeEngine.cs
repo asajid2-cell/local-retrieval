@@ -508,31 +508,74 @@ internal sealed class TeeEngine : IDisposable
 
     // ---- T3 -------------------------------------------------------------------------------------
 
+    // How long a trailing ESC/CSI prefix may wait for the rest of a possible win32-input-mode sequence
+    // before it is flushed as ordinary input. Short enough that a lone Escape still feels immediate.
+    private const int PendingFlushMs = 15;
+
     private void InputWriterLoop()
     {
+        var translator = new Win32InputTranslator();
+        // Rids whose bytes include a prefix still held by the translator; their "reached the child" ack is
+        // owed once that prefix is actually written, not when it was first seen.
+        var deferred = new List<string?>();
         try
         {
-            while (_input.TryTake(out var item))
+            while (true)
             {
-                bool ok = false;
+                int timeout = translator.HasPending ? PendingFlushMs : Timeout.Infinite;
+                if (!_input.TryTake(out var item, timeout))
+                {
+                    if (_input.IsCompleted) break;
+                    if (translator.HasPending)
+                    {
+                        foreach (var chunk in translator.FlushPending())
+                            if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
+                        NotifyDeferred(deferred, true);
+                    }
+                    continue;
+                }
+
                 try
                 {
-                    WriteAll(_innerWrite, item.Data);
-                    ok = true;
+                    foreach (var chunk in translator.Feed(item.Data))
+                        if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
                 }
-                finally
+                catch
                 {
-                    // The ack means "these bytes reached the child", which is the only claim muxd's
-                    // write_confirmed can honestly make. Answering at enqueue time would let a remote
-                    // sender believe a keystroke landed when the child had already gone away.
-                    _input.NotifyWritten(item.Rid, ok);
+                    NotifyDeferred(deferred, false);
+                    _input.NotifyWritten(item.Rid, false);
+                    throw;
+                }
+
+                if (translator.HasPending)
+                {
+                    if (item.Rid is not null) deferred.Add(item.Rid);
+                }
+                else
+                {
+                    NotifyDeferred(deferred, true);
+                    _input.NotifyWritten(item.Rid, true);
                 }
             }
+
+            if (translator.HasPending)
+            {
+                foreach (var chunk in translator.FlushPending())
+                    if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
+            }
+            NotifyDeferred(deferred, true);
         }
         catch (Exception ex)
         {
+            NotifyDeferred(deferred, false);
             _log("T3 input writer ended: " + ex.Message);
         }
+    }
+
+    private void NotifyDeferred(List<string?> rids, bool ok)
+    {
+        foreach (var rid in rids) _input.NotifyWritten(rid, ok);
+        rids.Clear();
     }
 
     // ---- waiter ---------------------------------------------------------------------------------

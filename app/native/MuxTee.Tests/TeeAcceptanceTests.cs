@@ -1,6 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using MuxTee;
 
 namespace MuxTee.Tests;
@@ -344,6 +349,167 @@ public class TeeAcceptanceTests
         // Recall re-echoes the command and reprints its output - two more sightings.
         Assert.IsTrue(h.WaitForOutput(o => CountOf(o, marker) >= before + 2, 8000),
             "up-arrow did not recall the command; saw: " + Snippet(h.Output));
+    }
+
+    // HAR-63 regression: a real Windows Terminal in win32-input-mode sends `CSI Vk;Sc;Uc;Kd;Cs;Rc _`
+    // for every physical key. Forwarding that sequence verbatim into the inner ConPTY made OpenConsole
+    // latch its win32-input-mode heuristic and then hold every trailing lone/incomplete ESC forever, so
+    // the relay's Esc and a shell's Esc stopped reaching the child. Send the real win32 encoding of 'a'
+    // into the tab, then a lone ESC, and require both to reach the child promptly.
+    [TestMethod]
+    public void Win32InputModeKey_DoesNotHoldALaterLoneEscape()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var log = Path.Combine(Path.GetTempPath(), "muxtee-esclog-" + id + ".txt");
+        var script = Path.Combine(Path.GetTempPath(), "muxtee-escchild-" + id + ".py");
+        File.WriteAllText(script, @"
+import ctypes, sys, time, msvcrt
+k = ctypes.windll.kernel32
+h = k.GetStdHandle(-10)
+mode = ctypes.c_uint()
+k.GetConsoleMode(h, ctypes.byref(mode))
+new = (mode.value | 0x0008) & ~(0x0001 | 0x0002 | 0x0004)
+k.SetConsoleMode(h, new)
+log = sys.argv[1]
+with open(log, 'a') as f:
+    f.write('READY\n')
+t0 = time.time()
+while True:
+    ch = msvcrt.getwch()
+    with open(log, 'a') as f:
+        f.write('CH %02x %.2f\n' % (ord(ch), time.time() - t0))
+");
+        string ReadLog() { try { return File.ReadAllText(log); } catch { return ""; } }
+        bool WaitForLine(string prefix, int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (ReadLog().Contains(prefix, StringComparison.Ordinal)) return true;
+                System.Threading.Thread.Sleep(25);
+            }
+            return ReadLog().Contains(prefix, StringComparison.Ordinal);
+        }
+        try
+        {
+            using var link = new MockMuxdLink();
+            using var h = ConsoleHarness.Start(MuxteeExe,
+                new[] { "--", "python", "-u", script, log }, rows: 24, cols: 80,
+                extraEnv: new Dictionary<string, string> { ["MUXTEE_LOCAL_PORT"] = link.Port.ToString() });
+            Assert.IsTrue(WaitForLine("READY", 10000), "input child never became ready: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitConnected(5000), "muxtee did not connect its owner link: " + link.LastError);
+
+            // The same sequence WT sends for the physical 'a' key.
+            h.Write("\x1b[65;30;97;1;0;1_");
+            Assert.IsTrue(WaitForLine("CH 61", 5000),
+                "win32-encoded key did not decode to 'a' at the child: " + Snippet(ReadLog()));
+
+            // The site's Esc arrives over the owner link (the relay path), not the outer pty. Before the
+            // fix the local win32 sequence had already latched the inner ConPTY and this lone ESC was
+            // cached forever.
+            link.SendInput(new byte[] { 0x1b });
+            Assert.IsTrue(WaitForLine("CH 1b", 3000),
+                "lone ESC over the link was held after a win32-input-mode key: " + Snippet(ReadLog()));
+
+            link.SendInput(Encoding.UTF8.GetBytes("x"));
+            Assert.IsTrue(WaitForLine("CH 78", 3000),
+                "the next link byte did not arrive cleanly after ESC: " + Snippet(ReadLog()));
+        }
+        finally
+        {
+            try { File.Delete(log); } catch { }
+            try { File.Delete(script); } catch { }
+        }
+    }
+
+    // Minimal loopback websocket endpoint speaking muxd's owner-link dialect: accepts muxtee's link,
+    // completes the RFC6455 handshake, and can push `{"t":"i","d":<base64>}` input frames. Enough to
+    // exercise the relay-input path (muxd -> owner link -> T3) without standing up muxd.
+    private sealed class MockMuxdLink : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly ManualResetEventSlim _connected = new(false);
+        private readonly object _writeGate = new();
+        private TcpClient? _client;
+        private NetworkStream? _stream;
+
+        public int Port { get; }
+        public string LastError { get; private set; } = "";
+
+        public MockMuxdLink()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            new Thread(AcceptLoop) { IsBackground = true }.Start();
+        }
+
+        public bool WaitConnected(int timeoutMs) => _connected.Wait(timeoutMs);
+
+        private void AcceptLoop()
+        {
+            try
+            {
+                using var client = _listener.AcceptTcpClient();
+                _client = client;
+                var stream = client.GetStream();
+                _stream = stream;
+                var header = new StringBuilder();
+                while (!header.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    int b = stream.ReadByte();
+                    if (b < 0) { LastError = "eof-in-headers"; return; }
+                    header.Append((char)b);
+                }
+                string? key = null;
+                foreach (var line in header.ToString().Split("\r\n"))
+                    if (line.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
+                        key = line["Sec-WebSocket-Key:".Length..].Trim();
+                if (key is null) { LastError = "no-key: " + header; return; }
+                var accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(
+                    key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                var response = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+                stream.Write(response, 0, response.Length);
+                _connected.Set();
+                // Drain client frames so the socket never backs up; content is irrelevant to this test.
+                var buf = new byte[8192];
+                while (stream.Read(buf, 0, buf.Length) > 0) { }
+            }
+            catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; _connected.Set(); }
+        }
+
+        public void SendInput(byte[] data)
+        {
+            var payload = Encoding.UTF8.GetBytes(
+                "{\"t\":\"i\",\"rid\":\"" + Guid.NewGuid().ToString("N") + "\",\"d\":\"" +
+                Convert.ToBase64String(data) + "\"}");
+            var frame = new byte[4 + payload.Length];
+            frame[0] = 0x81;   // FIN + text
+            int p = 1;
+            if (payload.Length < 126) frame[p++] = (byte)payload.Length;
+            else
+            {
+                frame[p++] = 126;
+                frame[p++] = (byte)(payload.Length >> 8);
+                frame[p++] = (byte)(payload.Length & 0xff);
+            }
+            Array.Copy(payload, 0, frame, p, payload.Length);
+            var stream = _stream ?? throw new InvalidOperationException("link not connected");
+            lock (_writeGate)
+            {
+                stream.Write(frame, 0, p + payload.Length);
+                stream.Flush();
+            }
+        }
+
+        public void Dispose()
+        {
+            try { _client?.Close(); } catch { }
+            try { _listener.Stop(); } catch { }
+            _connected.Dispose();
+        }
     }
 
     private static int CountOf(string haystack, string needle)
