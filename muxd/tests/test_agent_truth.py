@@ -5,6 +5,7 @@ guess. These tests drive the real thing: a real child process, really killed, an
 deliberately wedged probe. The load-bearing claims are (1) truth tracks the OS, and
 (2) truth is never allowed to make a status call slow.
 """
+import ctypes
 import importlib
 import os
 import subprocess
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from ctypes import wintypes
 
 
 muxd = importlib.import_module("muxd")
@@ -398,70 +400,47 @@ class SnapshotIsTakenOncePerTickTests(unittest.TestCase):
     """
 
     def setUp(self):
-        self._saved = (muxd.PROCESS_ROWS_TTL, dict(muxd._process_rows_cache))
+        self._saved = (
+            muxd.PROCESS_ROWS_TTL, dict(muxd._process_rows_cache),
+            muxd._process_rows_fetching, muxd._process_rows_failure_until,
+            muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S, muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S,
+            muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S, muxd._fetch_process_rows,
+        )
         muxd._process_rows_cache["at"] = 0.0
         muxd._process_rows_cache["rows"] = None
+        muxd._process_rows_fetching = False
+        muxd._process_rows_failure_until = 0.0
+        muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S = 0.0
+        muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S = 0.0
+        muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = 0.0
 
         def restore():
-            muxd.PROCESS_ROWS_TTL = self._saved[0]
-            muxd._process_rows_cache.update(self._saved[1])
+            (muxd.PROCESS_ROWS_TTL, saved_cache, muxd._process_rows_fetching,
+             muxd._process_rows_failure_until, muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S,
+             muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S, muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S,
+             muxd._fetch_process_rows) = self._saved
+            muxd._process_rows_cache.update(saved_cache)
         self.addCleanup(restore)
 
-    def _counting_kernel32(self):
-        """Counts CreateToolhelp32Snapshot calls, so 'how many snapshots' is directly observable."""
-        fake = type("CountingKernel32", (), {})()
-        fake.snapshots = 0
-        fake.closed = []
-        fake._rows = [101, 102, 103]
-
-        def _emit(entry_ptr, i):
-            if i >= len(fake._rows):
-                return 0
-            entry = entry_ptr._obj
-            entry.th32ProcessID = fake._rows[i]
-            entry.th32ParentProcessID = 1
-            entry.szExeFile = "fake.exe"
-            return 1
-
-        def create_snapshot(flags, pid):
-            fake.snapshots += 1
-            return 0x9000 + fake.snapshots
-
-        def close_handle(h):
-            fake.closed.append(h)
-            return 1
-
-        def process32_first(h, entry_ptr):
-            fake._i = 0
-            muxd.ctypes.set_last_error(0)
-            return _emit(entry_ptr, 0)
-
-        def process32_next(h, entry_ptr):
-            fake._i += 1
-            muxd.ctypes.set_last_error(0)
-            return _emit(entry_ptr, fake._i)
-
-        fake.CreateToolhelp32Snapshot = create_snapshot
-        fake.CloseHandle = close_handle
-        fake.Process32FirstW = process32_first
-        fake.Process32NextW = process32_next
-        return fake
-
-    def _install(self, fake):
-        real = muxd.ctypes.WinDLL
-        muxd.ctypes.WinDLL = lambda *a, **k: fake
-        self.addCleanup(lambda: setattr(muxd.ctypes, "WinDLL", real))
+    def _count_fetches(self, rows=None, error=None):
+        calls = []
+        rows = rows if rows is not None else [(101, 1, "fake.exe"), (102, 1, "fake.exe")]
+        def fetch():
+            calls.append(1)
+            if error is not None:
+                raise error
+            return rows
+        muxd._fetch_process_rows = fetch
+        return calls
 
     def test_many_calls_inside_one_tick_take_exactly_one_snapshot(self):
         """N per-session calls in one `sess_list()` must cost 1 snapshot, not N."""
-        fake = self._counting_kernel32()
-        self._install(fake)
+        calls = self._count_fetches()
         for _ in range(20):
             rows = muxd._process_rows()
-            self.assertEqual([r[0] for r in rows], [101, 102, 103])
-        self.assertEqual(fake.snapshots, 1,
-                         f"20 calls took {fake.snapshots} snapshots; the per-session cost is back")
-        self.assertEqual(fake.closed, [0x9001], "the single snapshot handle must still be released")
+            self.assertEqual([r[0] for r in rows], [101, 102])
+        self.assertEqual(len(calls), 1,
+                         f"20 calls took {len(calls)} snapshots; the per-session cost is back")
 
     def test_the_cache_expires_so_the_process_table_is_never_frozen(self):
         """A TTL that never expires would report a stale process table forever.
@@ -469,14 +448,13 @@ class SnapshotIsTakenOncePerTickTests(unittest.TestCase):
         The rows must be re-read once the window passes -- a session that died is only noticed by
         taking a new snapshot.
         """
-        fake = self._counting_kernel32()
-        self._install(fake)
+        calls = self._count_fetches()
         muxd.PROCESS_ROWS_TTL = 0.05
         muxd._process_rows()
-        self.assertEqual(fake.snapshots, 1)
+        self.assertEqual(len(calls), 1)
         time.sleep(0.08)                       # past the window
         muxd._process_rows()
-        self.assertEqual(fake.snapshots, 2, "the cache never expired; the process table would freeze")
+        self.assertEqual(len(calls), 2, "the cache never expired; the process table would freeze")
 
     def test_ttl_zero_restores_one_snapshot_per_call(self):
         """The kill switch must reproduce the pre-change behaviour exactly.
@@ -484,31 +462,26 @@ class SnapshotIsTakenOncePerTickTests(unittest.TestCase):
         If this passes with a cache still in place, the knob does not do what it says and an
         operator diagnosing a suspect cache has no way to turn it off.
         """
-        fake = self._counting_kernel32()
-        self._install(fake)
+        calls = self._count_fetches()
         muxd.PROCESS_ROWS_TTL = 0.0
         for _ in range(5):
             muxd._process_rows()
-        self.assertEqual(fake.snapshots, 5, "PROCESS_ROWS_TTL=0 must take a snapshot every call")
+        self.assertEqual(len(calls), 5, "PROCESS_ROWS_TTL=0 must take a snapshot every call")
 
-    def test_a_raised_snapshot_error_still_propagates_and_caches_nothing(self):
-        """A genuine fault must stay visible AND leave the cache empty.
-
-        Caching [] here would be worse than not caching at all: the caller would see a valid-looking
-        process table with no descendants and report every live agent as gone.
-        """
-        muxd._process_rows_cache["at"] = 0.0
-        muxd._process_rows_cache["rows"] = None
-        boom = self._counting_kernel32()
-        def first_raises(h, entry_ptr):
-            muxd.ctypes.set_last_error(1455)   # a real fault, not the transient OOM code
-            return 0
-        boom.Process32FirstW = first_raises
-        self._install(boom)
-        with self.assertRaises(OSError):
-            muxd._process_rows()
+    def test_a_failed_helper_degrades_to_none_and_caches_nothing(self):
+        """A failed helper must never look like a valid empty process table."""
+        calls = self._count_fetches(error=muxd._ProcessSnapshotError("boom"))
+        self.assertIsNone(muxd._process_rows())
+        self.assertEqual(len(calls), 1)
         self.assertIsNone(muxd._process_rows_cache["rows"],
-                          "a raised error left rows cached; the fault would be masked")
+                          "a failed helper left rows cached; the fault would be masked")
+
+    def test_bad_helper_rows_are_rejected(self):
+        for bad in ([], {}, None, [[True, 1, "x"]], [[1, -1, "x"]], [[1, 2, 3]], [[1, 2]]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(muxd._ProcessSnapshotError):
+                    muxd._validate_process_rows(bad)
+        self.assertEqual(muxd._validate_process_rows([[1, 0, "x.exe"]]), [(1, 0, "x.exe")])
 
 
 class MutationIsAnnouncedImmediatelyTests(unittest.TestCase):
@@ -573,89 +546,314 @@ class MutationIsAnnouncedImmediatelyTests(unittest.TestCase):
                            "announce a session list")
 
 
-class SnapshotHandleDisciplineTests(unittest.TestCase):
-    """The snapshot handle must be released on EVERY exit path, including the errors.
+def _win_process_is_dead(pid):
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+    get_exit = kernel32.GetExitCodeProcess
+    get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    get_exit.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    handle = open_process(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return True
+    try:
+        code = wintypes.DWORD()
+        if not get_exit(handle, ctypes.byref(code)):
+            return False
+        return int(code.value) != 259  # STILL_ACTIVE
+    finally:
+        close_handle(handle)
 
-    The failure this guards is not "an exception was raised" -- it is that a snapshot handle
-    is a KERNEL HANDLE, and leaving one behind once per probe accumulated 682 handles / 76
-    threads and parked muxd's event loop for 30-126s. A raised WinError is a bad day; a
-    leaked handle is the black terminal.
-    """
 
-    def _fake_kernel32(self, handle, first_error=0, next_error=0, rows=(101, 102)):
-        """A kernel32 stand-in: real Process32First/Next semantics, injectable error codes."""
-        fake = type("FakeKernel32", (), {})()
-        fake.closed = []
-        fake._rows = list(rows)
-        fake._i = 0
+def _win_handle_count():
+    if os.name != "nt":
+        return 0
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    get_count = kernel32.GetProcessHandleCount
+    get_count.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    get_count.restype = wintypes.BOOL
+    count = wintypes.DWORD()
+    if not get_count(kernel32.GetCurrentProcess(), ctypes.byref(count)):
+        return -1
+    return int(count.value)
 
-        def _emit(entry_ptr):
-            if fake._i >= len(fake._rows):
-                return 0
-            entry = entry_ptr._obj
-            entry.th32ProcessID = fake._rows[fake._i]
-            entry.th32ParentProcessID = 1
-            entry.szExeFile = "fake.exe"
-            fake._i += 1
-            return 1
 
-        def create_snapshot(flags, pid):
-            return handle
+class SnapshotHelperLifecycleTests(unittest.TestCase):
+    """HAR-79: the snapshot lives in a killable helper, not a Toolhelp handle inside muxd."""
 
-        def close_handle(h):
-            fake.closed.append(h)
-            return 1
+    def setUp(self):
+        self._saved = (
+            muxd.PROCESS_ROWS_TTL, dict(muxd._process_rows_cache),
+            muxd._process_rows_fetching, muxd._process_rows_failure_until,
+            muxd.PROCESS_SNAPSHOT_HELPER_PATH, muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT,
+            muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S, muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S,
+            muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S, muxd.PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES,
+            muxd._fetch_process_rows,
+        )
+        muxd._process_rows_cache["at"] = 0.0
+        muxd._process_rows_cache["rows"] = None
+        muxd._process_rows_fetching = False
+        muxd._process_rows_failure_until = 0.0
+        muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S = 0.0
+        muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S = 0.0
+        muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = 0.0
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
 
-        def process32_first(h, entry_ptr):
-            muxd.ctypes.set_last_error(first_error)
-            return 0 if first_error else _emit(entry_ptr)
+        def restore():
+            (muxd.PROCESS_ROWS_TTL, saved_cache, muxd._process_rows_fetching,
+             muxd._process_rows_failure_until, muxd.PROCESS_SNAPSHOT_HELPER_PATH,
+             muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT, muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S,
+             muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S, muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S,
+             muxd.PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES, muxd._fetch_process_rows) = self._saved
+            muxd._process_rows_cache.update(saved_cache)
+        self.addCleanup(restore)
 
-        def process32_next(h, entry_ptr):
-            muxd.ctypes.set_last_error(next_error)
-            return 0 if next_error else _emit(entry_ptr)
+    def _write_helper(self, name, body):
+        path = os.path.join(self.tmpdir.name, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        return path
 
-        fake.CreateToolhelp32Snapshot = create_snapshot
-        fake.CloseHandle = close_handle
-        fake.Process32FirstW = process32_first
-        fake.Process32NextW = process32_next
-        return fake
+    def _reset_rows_state(self):
+        with muxd._process_rows_cond:
+            muxd._process_rows_cache["at"] = 0.0
+            muxd._process_rows_cache["rows"] = None
+            muxd._process_rows_fetching = False
+            muxd._process_rows_failure_until = 0.0
 
-    def _rows_with(self, fake):
-        real = muxd.ctypes.WinDLL
-        muxd.ctypes.WinDLL = lambda *a, **k: fake
-        self.addCleanup(lambda: setattr(muxd.ctypes, "WinDLL", real))
-        return muxd._process_rows()
+    def _count_fetches(self, rows=None, error=None):
+        calls = []
+        rows = rows if rows is not None else [(101, 1, "fake.exe")]
+        def fetch():
+            calls.append(1)
+            if error is not None:
+                raise error
+            return rows
+        muxd._fetch_process_rows = fetch
+        return calls
 
-    def test_out_of_memory_first_entry_degrades_and_still_closes_the_handle(self):
-        """ERROR_NOT_ENOUGH_MEMORY on the first call is transient capacity pressure.
+    def test_corrupt_or_empty_helper_output_degrades_to_none_without_caching(self):
+        cases = [
+            ("empty-output", b""),
+            ("malformed-json", b"{not json"),
+            ("non-list-json", b'{"x":1}'),
+            ("bool-pid", b'[[true,1,"x"]]'),
+            ("empty-list", b"[]"),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                self._reset_rows_state()
+                script = (
+                    "import sys\n"
+                    f"sys.stdout.buffer.write({payload!r})\n"
+                )
+                muxd.PROCESS_SNAPSHOT_HELPER_PATH = self._write_helper(label + ".py", script)
+                self.assertIsNone(muxd._process_rows(), label)
+                self.assertIsNone(muxd._process_rows_cache["rows"],
+                                  f"{label} left rows cached")
+        # Oversized output is rejected against the byte cap before JSON parsing.
+        self._reset_rows_state()
+        muxd.PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES = 32
+        big = b'[[1,2,"' + b"A" * 100 + b'"]]'
+        script = "import sys\n" f"sys.stdout.buffer.write({big!r})\n"
+        muxd.PROCESS_SNAPSHOT_HELPER_PATH = self._write_helper("oversized.py", script)
+        self.assertIsNone(muxd._process_rows())
+        self.assertIsNone(muxd._process_rows_cache["rows"])
 
-        It must return "no rows" -- NOT raise -- and the handle must still be closed. Before
-        the guard, this path raised out of `_process_rows` on the probe thread and skipped
-        CloseHandle, stranding a kernel handle for the life of the process.
-        """
-        fake = self._fake_kernel32(0x1234, first_error=muxd.ERROR_NOT_ENOUGH_MEMORY)
-        self.assertEqual(self._rows_with(fake), [])
-        self.assertEqual(fake.closed, [0x1234], "the snapshot handle was not released")
+    def test_helper_hang_is_killed_without_thread_or_handle_growth(self):
+        pidfile = os.path.join(self.tmpdir.name, "hang.pid")
+        body = (
+            "import os, sys, time\n"
+            f"open({pidfile!r}, 'w').write(str(os.getpid()))\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(30)\n"
+        )
+        muxd.PROCESS_SNAPSHOT_HELPER_PATH = self._write_helper("hang_helper.py", body)
+        muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT = 0.3
+        threads_before = threading.active_count()
+        handles_before = _win_handle_count()
+        for iteration in range(5):
+            self._reset_rows_state()
+            started = time.monotonic()
+            rows = muxd._process_rows()
+            elapsed = time.monotonic() - started
+            self.assertIsNone(rows, f"iteration {iteration}: hanging helper returned rows")
+            self.assertLess(elapsed, muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT + 0.9,
+                            f"iteration {iteration}: hang exceeded bounded kill window")
+            self.assertTrue(os.path.exists(pidfile), "helper did not start/write its pid")
+            with open(pidfile, "r", encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            deadline = time.monotonic() + 1.0
+            while not _win_process_is_dead(pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(_win_process_is_dead(pid), f"helper pid {pid} survived kill")
+        time.sleep(0.05)
+        self.assertEqual(threading.active_count(), threads_before,
+                         "serializing/waiting on the helper leaked muxd threads")
+        if os.name == "nt" and handles_before >= 0:
+            handles_after = _win_handle_count()
+            self.assertLessEqual(handles_after - handles_before, 1,
+                                 f"helper timeout leaked muxd handles: {handles_before}->{handles_after}")
 
-    def test_out_of_memory_midwalk_keeps_partial_rows_and_closes_the_handle(self):
-        fake = self._fake_kernel32(0x2345, next_error=muxd.ERROR_NOT_ENOUGH_MEMORY,
-                                   rows=(201, 202, 203))
-        rows = self._rows_with(fake)
-        self.assertEqual([r[0] for r in rows], [201], "partial rows were discarded")
-        self.assertEqual(fake.closed, [0x2345], "the snapshot handle was not released")
+    def test_unkillable_helper_is_bounded_and_arms_wedge_backoff(self):
+        class FakePopen:
+            instances = []
+            def __init__(self, cmd, **kwargs):
+                self.cmd = cmd
+                self.kwargs = kwargs
+                self.pid = 424242
+                self.kills = 0
+                self.waits = []
+                FakePopen.instances.append(self)
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                raise subprocess.TimeoutExpired(self.cmd, timeout)
+            def kill(self):
+                self.kills += 1
+        real_popen = subprocess.Popen
+        subprocess.Popen = FakePopen
+        self.addCleanup(lambda: setattr(subprocess, "Popen", real_popen))
+        muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = 5.0
+        self._reset_rows_state()
+        started = time.monotonic()
+        self.assertIsNone(muxd._process_rows())
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, "unkillable helper path blocked muxd")
+        self.assertEqual(len(FakePopen.instances), 1)
+        self.assertEqual(FakePopen.instances[0].kills, 1)
+        self.assertGreaterEqual(len(FakePopen.instances[0].waits), 2)
+        self.assertGreater(muxd._process_rows_failure_until, time.monotonic())
+        self.assertIsNone(muxd._process_rows())
+        self.assertEqual(len(FakePopen.instances), 1,
+                         "wedge backoff did not stop repeated helper spawns")
 
-    def test_empty_snapshot_is_a_valid_answer_not_an_error(self):
-        fake = self._fake_kernel32(0x3456, first_error=18)  # ERROR_NO_MORE_FILES
-        self.assertEqual(self._rows_with(fake), [])
-        self.assertEqual(fake.closed, [0x3456])
+    def test_timeout_backoff_blocks_spawn_storm_then_expiry_resumes(self):
+        calls = self._count_fetches(error=muxd._ProcessSnapshotTimeout("slow"))
+        muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S = 5.0
+        self._reset_rows_state()
+        self.assertIsNone(muxd._process_rows())
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(muxd._process_rows_failure_until, time.monotonic())
+        self.assertIsNone(muxd._process_rows())
+        self.assertEqual(len(calls), 1, "backoff did not suppress a second helper spawn")
+        with muxd._process_rows_cond:
+            muxd._process_rows_failure_until = 0.0
+        muxd._fetch_process_rows = lambda: calls.append(1) or [(7, 1, "fake.exe")]
+        self.assertEqual(muxd._process_rows(), [(7, 1, "fake.exe")])
+        self.assertEqual(len(calls), 2)
 
-    def test_a_genuine_error_still_raises_but_never_leaks_the_handle(self):
-        """A real fault must stay visible -- and must not become a leak on its way out."""
-        fake = self._fake_kernel32(0x4567, first_error=1455)
+    def test_single_flight_coalesces_callers_and_honors_bounded_wait(self):
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        rows = [(100, 1, "fake.exe"), (101, 100, "cmd.exe")]
+        def fetch():
+            calls.append(1)
+            started.set()
+            release.wait(5)
+            return rows
+        muxd._fetch_process_rows = fetch
+        muxd.PROCESS_ROWS_TTL = 1.0
+        self._reset_rows_state()
+        owner_result = {}
+        def owner():
+            owner_result["rows"] = muxd._process_rows()
+        t_owner = threading.Thread(target=owner)
+        t_owner.start()
+        self.assertTrue(started.wait(2), "owner fetch did not start")
+        self.assertIsNone(muxd._process_rows(wait_timeout=0.0),
+                          "non-waiting caller should return None while a fetch is in flight")
+        self.assertEqual(len(calls), 1)
+        waiter_result = {}
+        def waiter():
+            waiter_result["rows"] = muxd._process_rows(wait_timeout=1.0)
+        t_waiter = threading.Thread(target=waiter)
+        t_waiter.start()
+        time.sleep(0.05)
+        release.set()
+        t_owner.join(3)
+        t_waiter.join(3)
+        self.assertFalse(t_owner.is_alive())
+        self.assertFalse(t_waiter.is_alive())
+        self.assertEqual(owner_result.get("rows"), rows)
+        self.assertEqual(waiter_result.get("rows"), rows,
+                         "bounded waiter did not share the in-flight result")
+        self.assertEqual(len(calls), 1, "single-flight allowed more than one helper spawn")
+
+    def test_direct_child_pids_waits_for_in_flight_fetch_instead_of_spurious_oserror(self):
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        rows = [(200, 1, "fake.exe"), (201, 200, "cmd.exe"), (202, 200, "other.exe")]
+        def fetch():
+            calls.append(1)
+            started.set()
+            release.wait(5)
+            return rows
+        muxd._fetch_process_rows = fetch
+        muxd.PROCESS_ROWS_TTL = 1.0
+        self._reset_rows_state()
+        t_owner = threading.Thread(target=lambda: muxd._process_rows())
+        t_owner.start()
+        self.assertTrue(started.wait(2))
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.assertEqual(muxd._direct_child_pids(200, "cmd.exe"), {201})
+        t_owner.join(3)
+        self.assertEqual(len(calls), 1)
+
+    def test_process_tree_helpers_ignore_stale_snapshot_cache(self):
+        old_rows = [(201, 200, "conhost.exe")]
+        new_rows = [(204, 200, "conhost.exe")]
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return new_rows
+
+        muxd._fetch_process_rows = fetch
+        muxd.PROCESS_ROWS_TTL = 30.0
+        self._reset_rows_state()
+        muxd._process_rows_store(old_rows)
+        self.assertEqual(muxd._conpty_host_pids(200), {204})
+        self.assertEqual(muxd._direct_child_pids(200, "conhost.exe"), {204})
+        self.assertEqual(len(calls), 2, "process-tree helpers reused the stale cached snapshot")
+
+    def test_conpty_host_pids_uses_one_filtered_snapshot_and_raises_on_failure(self):
+        rows = [
+            (201, 200, "conhost.exe"),
+            (202, 200, "notepad.exe"),
+            (203, 199, "OpenConsole.exe"),
+            (204, 200, "conhost.exe"),
+            (205, 200, "winpty-agent.exe"),
+        ]
+        muxd._fetch_process_rows = lambda: rows
+        muxd.PROCESS_ROWS_TTL = 1.0
+        self._reset_rows_state()
+        self.assertEqual(muxd._conpty_host_pids(200), {201, 204, 205})
+        self._reset_rows_state()
+        muxd._fetch_process_rows = lambda: (_ for _ in ()).throw(
+            muxd._ProcessSnapshotError("snapshot down"))
         with self.assertRaises(OSError):
-            self._rows_with(fake)
-        self.assertEqual(fake.closed, [0x4567],
-                         "an error path leaked the snapshot handle")
+            muxd._conpty_host_pids(200)
+
+    def test_helper_timeout_clamp_bounds(self):
+        self.assertEqual(muxd._clamp_process_snapshot_timeout("99"), 2.0)
+        self.assertEqual(muxd._clamp_process_snapshot_timeout("0"), 0.2)
+        self.assertEqual(muxd._clamp_process_snapshot_timeout("-5"), 0.2)
+        self.assertEqual(muxd._clamp_process_snapshot_timeout("1.5"), 1.5)
+        self.assertLess(muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT, muxd.AGENT_TRUTH_PROBE_TIMEOUT)
 
 
 class AbandonedProbePressureTests(unittest.TestCase):

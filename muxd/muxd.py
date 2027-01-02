@@ -507,20 +507,6 @@ def _terminate_adopted_process_tree(pid, expected_start_token):
             except Exception:
                 pass
 
-class _PROCESSENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
-
 _CONPTY_SPAWN_LOCK = threading.Lock()
 _CONPTY_HOST_EXECUTABLES = (
     "conhost.exe",
@@ -611,54 +597,39 @@ def _reaper_backoff(prev_sig, sig, prev_delay):
 def _direct_child_pids(parent_pid, executable_name=""):
     if os.name != "nt":
         return set()
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_snapshot = kernel32.CreateToolhelp32Snapshot
-    create_snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    create_snapshot.restype = wintypes.HANDLE
-    close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [wintypes.HANDLE]
-    close_handle.restype = wintypes.BOOL
-    snapshot = create_snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
-    invalid_handle = ctypes.c_void_p(-1).value
-    if snapshot == invalid_handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    entry = _PROCESSENTRY32W()
-    entry.dwSize = ctypes.sizeof(entry)
-    wanted = str(executable_name or "").lower()
-    found = set()
+    # Process-tree operations must not act on a cached snapshot: a host/child recorded there may
+    # have already exited (dead PIDs, missed new children). Agent-truth reads keep the short TTL.
+    rows = _process_rows(wait_timeout=0.25, max_age=0.0)
+    if rows is None:
+        raise OSError("process snapshot unavailable")
     try:
-        first = kernel32.Process32FirstW
-        first.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-        first.restype = wintypes.BOOL
-        next_entry = kernel32.Process32NextW
-        next_entry.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-        next_entry.restype = wintypes.BOOL
-        ctypes.set_last_error(0)
-        if not first(snapshot, ctypes.byref(entry)):
-            error = ctypes.get_last_error()
-            if error == 18:  # ERROR_NO_MORE_FILES
-                return set()
-            raise ctypes.WinError(error)
-        while True:
-            if int(entry.th32ParentProcessID) == int(parent_pid):
-                name = str(entry.szExeFile or "").lower()
-                if not wanted or name == wanted:
-                    found.add(int(entry.th32ProcessID))
-            ctypes.set_last_error(0)
-            if not next_entry(snapshot, ctypes.byref(entry)):
-                error = ctypes.get_last_error()
-                if error not in (0, 18):  # ERROR_NO_MORE_FILES
-                    raise ctypes.WinError(error)
-                break
-        return found
-    finally:
-        close_handle(snapshot)
+        parent = int(parent_pid)
+    except (TypeError, ValueError):
+        return set()
+    wanted = str(executable_name or "").lower()
+    return {
+        int(pid)
+        for pid, parent_id, exe in rows
+        if int(parent_id) == parent and (not wanted or str(exe).lower() == wanted)
+    }
+
 
 def _conpty_host_pids(parent_pid):
-    found = set()
-    for executable_name in _CONPTY_HOST_EXECUTABLES:
-        found.update(_direct_child_pids(parent_pid, executable_name))
-    return found
+    if os.name != "nt":
+        return set()
+    rows = _process_rows(wait_timeout=0.25, max_age=0.0)
+    if rows is None:
+        raise OSError("process snapshot unavailable")
+    try:
+        parent = int(parent_pid)
+    except (TypeError, ValueError):
+        return set()
+    wanted = {str(name).lower() for name in _CONPTY_HOST_EXECUTABLES}
+    return {
+        int(pid)
+        for pid, parent_id, exe in rows
+        if int(parent_id) == parent and str(exe).lower() in wanted
+    }
 
 def _conpty_host_process_records(parent_pid):
     records = {}
@@ -2203,92 +2174,133 @@ AGENT_TRUTH_UNKNOWN = {"procAlive": False, "cpuActiveRecent": False, "exe": "",
                        "agentPid": 0, "checkedUtc": ""}
 
 
-def _process_rows():
-    """(pid, parentPid, exe) for every process, from one Toolhelp32 snapshot.
+# The process snapshot is taken in a short-lived helper process using
+# NtQuerySystemInformation(SystemProcessInformation) - no Toolhelp snapshot handle or
+# Process32NextW iterator exists inside muxd. A kernel-stalled helper is terminated by pid and
+# its handles die with it; muxd never abandons a probe thread holding a kernel handle (HAR-79).
+# Single-flight + a short TTL keep bursts of per-session reads sharing one helper spawn.
+class _ProcessSnapshotError(RuntimeError):
+    pass
 
-    Same machinery `_direct_child_pids` uses, walked once instead of once per parent:
-    a descendant probe that re-snapshots per level costs O(depth) snapshots for nothing.
 
-    MEMOIZED FOR ONE TICK, because the snapshot is now the dominant cost of a status read and it
-    was being paid PER SESSION rather than per read. Measured on this box: one snapshot over ~570
-    processes costs 17.2 ms p50 / 23 ms max, and `sess_list()` -> `session_payload()` ->
-    `session_agent_truth()` reached this function once for every session on the box. With N live
-    sessions a single `ls` therefore cost N x 17 ms, and `create`/`kill`/`ls` measured 1.2-1.7 s p50
-    with a 43-48 s tail while muxd was otherwise healthy. The same call with ZERO sessions returns
-    in 4.6 ms, which is what identified the per-session term.
+class _ProcessSnapshotTimeout(RuntimeError):
+    pass
 
-    It matters beyond the read being slow: the relay confirms a create by polling `ls` every 100 ms
-    (relay/server.js waitForHostState), so a per-session cost inside `ls` is a per-session cost
-    inside create.
 
-    A whole-process-table snapshot is a single instant and every session in one `sess_list()` wants
-    the same instant, so the per-session calls were re-deriving one answer N times. The rows are
-    immutable tuples and no caller mutates the list, so sharing one list across a tick is safe.
-    """
-    if os.name != "nt":
-        return []
-    cached = _process_rows_cached()
-    if cached is not None:
-        return cached
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_snapshot = kernel32.CreateToolhelp32Snapshot
-    create_snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    create_snapshot.restype = wintypes.HANDLE
-    close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [wintypes.HANDLE]
-    close_handle.restype = wintypes.BOOL
-    snapshot = create_snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
-    if snapshot == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    # A Toolhelp snapshot handle is a KERNEL HANDLE. If this function leaves without closing it,
-    # the handle is not merely leaked -- the process's handle-table cleanup later has to unwind it,
-    # and under memory pressure that unwind is what parks the event loop. Observed on this box:
-    # 140x "[WinError 1455] The paging file is too small for this operation to complete" raised out
-    # of Process32FirstW, 682 open handles and 76 threads after 20h, and event-loop stalls of 30-126s
-    # (maxLoopLagMs=126562) that broke the relay host link and left web terminals black.
-    # 1455 is TRANSIENT (the paging file recovers), so it must never be fatal to the caller AND must
-    # never escape before the handle is released: return "no rows" and let agent-truth degrade to
-    # heuristic for one TTL instead of stranding a handle for the life of the process.
-    entry = _PROCESSENTRY32W()
-    entry.dwSize = ctypes.sizeof(entry)
-    rows = []
+class _ProcessSnapshotWedged(RuntimeError):
+    pass
+
+
+PROCESS_SNAPSHOT_HELPER_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "process_snapshot.py"
+)
+
+
+def _clamp_process_snapshot_timeout(value, default=1.5):
     try:
-        first = kernel32.Process32FirstW
-        first.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-        first.restype = wintypes.BOOL
-        next_entry = kernel32.Process32NextW
-        next_entry.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-        next_entry.restype = wintypes.BOOL
-        ctypes.set_last_error(0)
-        if not first(snapshot, ctypes.byref(entry)):
-            error = ctypes.get_last_error()
-            if error in (0, 18):  # 0/ERROR_NO_MORE_FILES: an empty snapshot is a valid answer
-                return []
-            if error == ERROR_NOT_ENOUGH_MEMORY:
-                log("process snapshot unavailable (out of memory); agent-truth degrades to heuristic")
-                return []
-            raise ctypes.WinError(error)
-        while True:
-            rows.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), str(entry.szExeFile or "")))
-            ctypes.set_last_error(0)
-            if not next_entry(snapshot, ctypes.byref(entry)):
-                error = ctypes.get_last_error()
-                if error in (0, 18):
-                    break
-                if error == ERROR_NOT_ENOUGH_MEMORY:
-                    # Partial rows are still useful and the handle is closed by the finally below;
-                    # a partial answer beats both a leak and a raised exception on the probe thread.
-                    log("process snapshot truncated (out of memory); using the rows collected so far")
-                    break
-                raise ctypes.WinError(error)
-        _process_rows_store(rows)
-        return rows
+        seconds = float(value)
+    except (TypeError, ValueError):
+        seconds = default
+    return min(2.0, max(0.2, seconds))
+
+
+PROCESS_SNAPSHOT_HELPER_TIMEOUT = _clamp_process_snapshot_timeout(
+    ENV.get("PROCESS_SNAPSHOT_HELPER_TIMEOUT", "1.5")
+)
+PROCESS_SNAPSHOT_KILL_WAIT = 0.2
+PROCESS_SNAPSHOT_ERROR_BACKOFF_S = max(
+    0.0, float(ENV.get("PROCESS_SNAPSHOT_ERROR_BACKOFF_S", "2"))
+)
+PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S = max(
+    0.0, float(ENV.get("PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S", "5"))
+)
+PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = max(
+    0.0, float(ENV.get("PROCESS_SNAPSHOT_WEDGE_BACKOFF_S", "15"))
+)
+PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES = 16 << 20
+
+
+def _validate_process_rows(rows):
+    """Validate the helper JSON rows before they can look like a valid empty/malformed process table."""
+    if not isinstance(rows, list) or not rows:
+        raise _ProcessSnapshotError("helper returned an empty or non-list process snapshot")
+    clean = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            raise _ProcessSnapshotError("helper row is not a 3-tuple")
+        pid, parent, exe = row
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+            raise _ProcessSnapshotError("helper row has invalid pid")
+        if isinstance(parent, bool) or not isinstance(parent, int) or parent < 0:
+            raise _ProcessSnapshotError("helper row has invalid parent pid")
+        if not isinstance(exe, str):
+            raise _ProcessSnapshotError("helper row has non-string exe")
+        clean.append((pid, parent, exe))
+    return clean
+
+
+def _fetch_process_rows():
+    """Run the killable snapshot helper and return validated rows or raise a snapshot error."""
+    tmp_out = None
+    try:
+        # File-backed stdout instead of PIPE: Popen.communicate on Windows spawns two internal
+        # reader threads per call. A wedged helper with an open pipe would leak those threads in
+        # muxd - the exact leak this change exists to remove. TemporaryFile uses delete-on-close
+        # on Windows so there are no orphan files either.
+        tmp_out = tempfile.TemporaryFile()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", PROCESS_SNAPSHOT_HELPER_PATH],
+            stdin=subprocess.DEVNULL,
+            stdout=tmp_out,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+        try:
+            try:
+                returncode = proc.wait(timeout=PROCESS_SNAPSHOT_HELPER_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=PROCESS_SNAPSHOT_KILL_WAIT)
+                except subprocess.TimeoutExpired:
+                    raise _ProcessSnapshotWedged(
+                        f"process snapshot helper pid {proc.pid} did not exit after kill"
+                    )
+                raise _ProcessSnapshotTimeout(
+                    f"process snapshot helper timed out after {PROCESS_SNAPSHOT_HELPER_TIMEOUT:.1f}s"
+                )
+            if returncode != 0:
+                raise _ProcessSnapshotError(f"process snapshot helper exited {returncode}")
+            tmp_out.seek(0)
+            data = tmp_out.read(PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES + 1)
+            if len(data) > PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES:
+                raise _ProcessSnapshotError("process snapshot helper output exceeds cap")
+            if not data:
+                raise _ProcessSnapshotError("process snapshot helper returned no output")
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except Exception as error:
+                raise _ProcessSnapshotError(f"process snapshot helper output invalid JSON: {error}")
+            return _validate_process_rows(parsed)
+        finally:
+            # Drop the Popen reference after wait/kill so its Windows process handle is released
+            # promptly; a bounded wait above has already reaped the child.
+            del proc
+    except (_ProcessSnapshotError, _ProcessSnapshotTimeout, _ProcessSnapshotWedged):
+        raise
+    except Exception as error:
+        raise _ProcessSnapshotError(f"process snapshot helper failed: {error}")
     finally:
-        # Release the snapshot handle on EVERY exit path, including the raises above and the
-        # ERROR_NOT_ENOUGH_MEMORY returns. close_handle is deliberately not guarded by its own
-        # try/except: CloseHandle on a valid handle does not raise, and swallowing a real failure
-        # here is exactly the leak this function exists to prevent.
-        close_handle(snapshot)
+        if tmp_out is not None:
+            try:
+                tmp_out.close()
+            except Exception:
+                pass
 
 
 # One snapshot per tick, shared by every session read inside it. The window is deliberately shorter
@@ -2296,7 +2308,86 @@ def _process_rows():
 # calls inside one read all reuse a single snapshot.
 PROCESS_ROWS_TTL = max(0.0, float(ENV.get("PROCESS_ROWS_TTL", "0.5")))
 _process_rows_cache = {"at": 0.0, "rows": None}
+_process_rows_cache_seq = 0
 _process_rows_lock = threading.Lock()
+_process_rows_cond = threading.Condition(_process_rows_lock)
+_process_rows_fetching = False
+_process_rows_failure_until = 0.0
+
+
+def _process_rows(wait_timeout=0.0, max_age=None):
+    """(pid, parentPid, exe) for every process, or None when no safe snapshot is available.
+
+    The helper must never raise into callers: agent-truth already treats None as "degrade to
+    heuristic", and callers that need rows (direct_child_pids) raise OSError because an empty
+    process table must never masquerade as "no processes". Failure/timeout/timeout-after-kill
+    arms a short backoff so a wedged helper cannot become a spawn storm.
+
+    max_age None uses the agent-truth burst TTL; max_age=0.0 asks for a snapshot taken after this
+    call began, so process-tree operations never act on a snapshot containing exited children.
+    """
+    global _process_rows_fetching, _process_rows_failure_until
+    if os.name != "nt":
+        return []
+    try:
+        wait_budget = max(0.0, float(wait_timeout or 0.0))
+    except (TypeError, ValueError):
+        wait_budget = 0.0
+    started = time.monotonic()
+    started_seq = _process_rows_cache_seq
+    deadline = started + wait_budget
+    with _process_rows_cond:
+        while True:
+            now = time.monotonic()
+            cached = _process_rows_cache["rows"]
+            cached_at = float(_process_rows_cache["at"] or 0.0)
+            if max_age is None:
+                ttl = PROCESS_ROWS_TTL
+                fresh = ttl > 0 and (now - cached_at) < ttl
+            else:
+                try:
+                    ttl = max(0.0, float(max_age))
+                except (TypeError, ValueError):
+                    ttl = 0.0
+                fresh = (now - cached_at) < ttl if ttl > 0 else \
+                    _process_rows_cache_seq > started_seq
+            if cached is not None and fresh:
+                return cached
+            if now < _process_rows_failure_until:
+                return None
+            if not _process_rows_fetching:
+                _process_rows_fetching = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            _process_rows_cond.wait(remaining)
+    failure_until = 0.0
+    try:
+        rows = _fetch_process_rows()
+        _process_rows_store(rows)
+        return rows
+    except _ProcessSnapshotWedged as error:
+        failure_until = time.monotonic() + PROCESS_SNAPSHOT_WEDGE_BACKOFF_S
+        log(f"process snapshot helper wedged ({error}); backing off "
+            f"{PROCESS_SNAPSHOT_WEDGE_BACKOFF_S:.1f}s")
+        return None
+    except _ProcessSnapshotTimeout as error:
+        failure_until = time.monotonic() + PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S
+        log(f"process snapshot helper timeout ({error}); backing off "
+            f"{PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S:.1f}s")
+        return None
+    except Exception as error:
+        failure_until = time.monotonic() + PROCESS_SNAPSHOT_ERROR_BACKOFF_S
+        log(f"process snapshot helper failed ({error}); backing off "
+            f"{PROCESS_SNAPSHOT_ERROR_BACKOFF_S:.1f}s")
+        return None
+    finally:
+        with _process_rows_cond:
+            _process_rows_fetching = False
+            if failure_until > 0:
+                _process_rows_failure_until = max(_process_rows_failure_until, failure_until)
+            _process_rows_cond.notify_all()
 
 
 def _process_rows_cached():
@@ -2313,7 +2404,9 @@ def _process_rows_cached():
 
 
 def _process_rows_store(rows):
+    global _process_rows_cache_seq
     with _process_rows_lock:
+        _process_rows_cache_seq += 1
         _process_rows_cache["at"] = time.monotonic()
         _process_rows_cache["rows"] = rows
 
