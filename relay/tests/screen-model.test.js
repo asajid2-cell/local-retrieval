@@ -229,7 +229,11 @@ test('a snapshot attach carries Kitty keyboard state that lived only in the seed
 
   const first = new WebSocket(`ws://127.0.0.1:${h.port}/ws?session=sm-kitty&cols=${COLS}&rows=${ROWS}`);
   const firstWire = [];
-  first.on('message', raw => firstWire.push(Buffer.from(raw.toString(), 'utf8')));
+  const firstText = [];
+  first.on('message', (raw, isBinary) => {
+    if (isBinary) firstWire.push(Buffer.from(raw));
+    else firstText.push(raw.toString());
+  });
   await once(first, 'open');
   const sbOne = await host.waitFor(m => m.t === 'sb' && m.s === 'sm-kitty', 'scrollback request');
   const firstPainted = waitForWsText(first, /KITTY_SCREEN_LINE/, 'first viewer painted');
@@ -237,8 +241,12 @@ test('a snapshot attach carries Kitty keyboard state that lived only in the seed
   assert.match(await firstPainted, /KITTY_SCREEN_LINE/);
   await new Promise(r => setTimeout(r, 80));
 
+  // Like the browser, terminal output must come in BINARY frames; a text frame (e.g. the kitty prefix sent
+  // as a JS string) is routed to the control handler and dropped, never reaching the terminal parser.
+  assert.doesNotMatch(firstText.join(''), /\[999u|\[=0u|\[>1u/,
+    'kitty state was sent as a TEXT frame; the browser would drop it as control');
   const firstAll = Buffer.concat(firstWire).toString('latin1');
-  assert.match(firstAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/, 'first snapshot must paint the reset + kitty stack');
+  assert.match(firstAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/, 'first snapshot must paint BINARY reset + kitty stack');
   assert.ok(firstAll.indexOf('\x1b[<999u\x1b[=0u\x1b[>1u') < firstAll.indexOf('KITTY_SCREEN_LINE'),
     'kitty prefix precedes the serialized screen');
 
@@ -246,10 +254,16 @@ test('a snapshot attach carries Kitty keyboard state that lived only in the seed
   host.sendOutput('sm-kitty', 'LIVE_LINE_NO_KITTY\r\n');
   const second = new WebSocket(`ws://127.0.0.1:${h.port}/ws?session=sm-kitty&cols=${COLS}&rows=${ROWS}`);
   const secondWire = [];
-  second.on('message', raw => secondWire.push(Buffer.from(raw.toString(), 'utf8')));
+  const secondText = [];
+  second.on('message', (raw, isBinary) => {
+    if (isBinary) secondWire.push(Buffer.from(raw));
+    else secondText.push(raw.toString());
+  });
   await once(second, 'open');
   const secondPainted = waitForWsText(second, /KITTY_SCREEN_LINE/, 'second viewer painted from warm snapshot');
   assert.match(await secondPainted, /KITTY_SCREEN_LINE/);
+  assert.doesNotMatch(secondText.join(''), /\[999u|\[=0u|\[>1u/,
+    'warm kitty state was sent as a TEXT frame; the browser would drop it as control');
   const secondAll = Buffer.concat(secondWire).toString('latin1');
   assert.match(secondAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/,
     'warm snapshot must still carry the reset + kitty state from the model, not from live output');

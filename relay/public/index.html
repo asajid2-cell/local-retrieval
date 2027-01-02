@@ -2976,12 +2976,13 @@ function initMobileViews(){
       });
       // ESCAPE GOES TO THE APP (HAR-54). The composer is a prompt surface like the sheet's prompt bar: a
       // hardware Escape while typing is the session's key (cancel a menu, leave insert mode), never a
-      // swallowed keypress. Enter sends; Escape passes one lone ESC byte through the same signed seam.
+      // swallowed keypress. Enter sends; Escape uses the pane's Kitty-aware mapping (CSI 27 u when the
+      // pane enabled Kitty, lone ESC otherwise) through the same signed seam.
       // Not in the parked Transcript archive (no send target there) and never for an IME or a modified Escape.
       ta.addEventListener('keydown', e=>{
         if(e.key==='Escape'){
           if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || chatMode==='transcript' || !current) return;
-          e.preventDefault(); e.stopPropagation(); clearMods(); send('i','\x1b'); markActive(); return;
+          e.preventDefault(); e.stopPropagation(); clearMods(); send('i', escKeySeq()); markActive(); return;
         }
         if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); }
       });
@@ -6411,6 +6412,7 @@ function createMouseGuard(){
         if(j < kfrom){ i = j; continue; }                   // already consumed on a previous chunk
         if(kind === 0x3e){                                  // CSI > flags u — push
           kittyStack.push(kittyFlags);
+          if(kittyStack.length > 64) kittyStack.shift();    // bound depth so <999 reset always clears it
           kittyFlags = p1 < 0 ? 0 : p1;
         } else if(kind === 0x3c){                           // CSI < n u — pop n; past the bottom = 0
           let pops = p1 < 0 ? 1 : p1;
@@ -8275,7 +8277,7 @@ function buildSheetKeys(){
   if(kmode==='custom'){
     const cbs=customButtons();
     if(!cbs.length){ const h=mk('+ create in ?', openHelp); h.style.opacity='.75'; grid.appendChild(h); return; }
-    cbs.forEach(c=> grid.appendChild(mk(c.label, ()=>sendRaw(c.seq))));
+    cbs.forEach(c=> grid.appendChild(mk(c.label, ()=>sendRaw(customSeq(c)))));
     return;
   }
   const mode=KEYMODES[kmode];
@@ -8351,9 +8353,9 @@ function wireSheet(){
     ta.addEventListener('input', ()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight, 110)+'px'; });
     ta.addEventListener('keydown', e=>{
       // ESCAPE GOES TO THE APP. While the user is typing, Escape is the app's key (cancel a menu, leave
-      // insert mode), not the sheet's close button - sending it as its own lone ESC byte is the same rule
-      // the tee enforces on a local pane.
-      if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); send('i','\x1b'); markActive(); return; }
+      // insert mode), not the sheet's close button - send the pane's Kitty-aware Escape (CSI 27 u on a
+      // Kitty pane, lone ESC otherwise), the same mapping the Esc button uses.
+      if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); clearMods(); send('i', escKeySeq()); markActive(); return; }
       if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); Promise.resolve(sheetSend(true)).catch(err=>flash('Send failed: '+(err&&err.message||err))); }
     });
   }
@@ -8365,8 +8367,9 @@ function wireSheet(){
       : 'Scrolling stays on this device unless the app has taken the mouse and this box is ticked.';
   });
   // A hardware Escape outside an editable field. On the KEYS section the sheet IS the session's keyboard,
-  // so Escape is the app's key exactly as it is while typing (HAR-54): it sends one ESC byte and the sheet
-  // stays open. On the other sections (Scroll, Pointer) it stays a plain way out of the sheet.
+  // so Escape is the app's key exactly as it is while typing (HAR-54): it sends the pane's Kitty-aware
+  // Escape (CSI 27 u on a Kitty pane, lone ESC on a shell) and the sheet stays open. On the other sections
+  // (Scroll, Pointer) it stays a plain way out of the sheet.
   // A MODAL owns Escape: an open copy view / dialog / inert #app (the overlays set inert without closing the
   // sheet) keep their own Escape - never send ESC into a background PTY and never stop their close.
   document.addEventListener('keydown', e=>{
@@ -8375,7 +8378,7 @@ function wireSheet(){
     var appEl=$('#app'), copyEl=$('#copyview');
     if((appEl && appEl.inert) || (copyEl && !copyEl.hidden) || document.querySelector('dialog[open]')) return;
     if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;   // an IME / modified Escape is not the app's Esc
-    if(sheetSection==='keys'){ e.preventDefault(); e.stopPropagation(); clearMods(); send('i','\x1b'); markActive(); return; }
+    if(sheetSection==='keys'){ e.preventDefault(); e.stopPropagation(); clearMods(); send('i', escKeySeq()); markActive(); return; }
     e.preventDefault(); e.stopPropagation(); sheetClose();
   }, true);
   buildSheetKeys();
@@ -8425,6 +8428,13 @@ function kdivEl(){ const d=document.createElement('span'); d.className='kdiv'; r
 // ---- custom buttons: your own key-combo buttons, shown in the ★ keybar mode ----
 function customButtons(){ const a=LS.get('mux_custom',[]); return Array.isArray(a)?a:[]; }
 function saveCustom(a){ LS.set('mux_custom', a); }
+// Custom Esc buttons are semantic: resolve the pane's current Kitty-aware Esc at tap time instead of
+// storing a pane-specific CSI-u sequence (a button created on Gateway must still work on a shell, and
+// vice versa). Old entries that had baked '\x1b[27u' are treated as semantic Esc too.
+function customSeq(c){
+  if(c && (c.esc || c.seq === '\x1b[27u')) return escKeySeq();
+  return (c && c.seq) || '';
+}
 function comboSeq(c){   // build the byte sequence for a {ctrl,alt,shift,named,key,ch} combo (reuses keybar logic)
   const save={ctrl:mods.ctrl,alt:mods.alt,shift:mods.shift};
   mods.ctrl=!!c.ctrl; mods.alt=!!c.alt; mods.shift=!!c.shift;
@@ -8508,7 +8518,8 @@ function openHelp(){
   const upd=()=>{ const seq=comboSeq(readCreator()); $('#cbprev').textContent = seq ? ('sends  '+seqDesc(seq)) : 'pick a key or type a char'; $('#cbchar').style.display = $('#cbkey').value==='ch'?'':'none'; };
   ['cbctrl','cballt','cbshift','cbkey','cbchar'].forEach(id=>$('#'+id).addEventListener('input',upd));
   $('#cbadd').onclick=()=>{ const c=readCreator(); const seq=comboSeq(c); if(!seq){ flash('Pick a key first'); return; }
-    const label=($('#cblabelin').value||'').trim()||defaultLabel(c); const a=customButtons(); a.push({label, seq, desc:seqDesc(seq)}); saveCustom(a); renderList(); buildKeybar(); $('#cblabelin').value=''; flash('Added “'+label+'”'); };
+    const isEsc=!!(c.named && c.key==='esc'); const storedSeq=isEsc ? '\x1b' : seq;
+    const label=($('#cblabelin').value||'').trim()||defaultLabel(c); const a=customButtons(); a.push(Object.assign({label, seq:storedSeq, desc:seqDesc(storedSeq)}, isEsc?{esc:true}:{})); saveCustom(a); renderList(); buildKeybar(); $('#cblabelin').value=''; flash('Added “'+label+'”'); };
   upd();
   openDialog('#helpdlg');
 }
@@ -8561,7 +8572,7 @@ function buildKeybar(){
   if(kmode==='custom'){
     const cbs=customButtons();
     if(!cbs.length){ const h=mk('+ create in ?','',openHelp); h.style.opacity='.75'; keys.appendChild(h); }
-    cbs.forEach(c=> keys.appendChild(mk(c.label, null, ()=>sendRaw(c.seq))));
+    cbs.forEach(c=> keys.appendChild(mk(c.label, null, ()=>sendRaw(customSeq(c)))));
   } else {
     const mode=KEYMODES[kmode];
     mode.items.forEach(item=>{

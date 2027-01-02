@@ -308,6 +308,11 @@ class MuxdStateTests(unittest.TestCase):
         base.ingest(b"\x1b[<u")
         self.assertEqual((base.kitty_flags, base.kitty_stack), (1, []))
         self.assertEqual(base.prefix(), b"\x1b[<999u\x1b[=1u")
+        # Stack depth is capped (64) so a long-lived push spray cannot defeat the viewer's <999 pop reset.
+        capped = muxd.TerminalReplayState()
+        capped.ingest(b"\x1b[>1u" * 1000)
+        self.assertEqual((capped.kitty_flags, len(capped.kitty_stack)), (1, 64))
+        self.assertTrue(capped.prefix().startswith(b"\x1b[<999u\x1b[=1u"))
 
     def test_strip_replay_kitty_removes_only_kitty_state_sequences(self):
         mixed = (b"a\x1b[>1ub\x1b[<uc\x1b[=4;2ud"

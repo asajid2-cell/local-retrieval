@@ -242,4 +242,47 @@ test('source gate: every site Esc button resolves the Kitty-aware sequence, not 
     'both picker-strip Esc buttons (picker + interrupt) must use escKeySeq');
   assert.match(source, /function escKeySeq\(\)\{[^}]*mouseGuard\.escSequence\(\)/,
     'escKeySeq must read the guard, not a constant');
+  // Hardware Escape handlers (composer, sheet prompt, sheet Keys) must use the same mapping, never a
+  // hard-coded lone ESC byte that a Kitty pane treats as an incomplete prefix.
+  assert.doesNotMatch(source, /send\('i','\\x1b'\)/,
+    'a hardware Escape handler still hard-codes send(i, 0x1b) instead of escKeySeq()');
+  assert.equal((source.match(/send\('i', escKeySeq\(\)\)/g) || []).length, 3,
+    'composer + sheet prompt + sheet Keys hardware Escape must all use escKeySeq()');
+  // Custom Esc buttons are persisted semantically (plain 0x1b + esc:true), resolved at tap time.
+  assert.match(source, /const isEsc=!!\(c\.named && c\.key==='esc'\); const storedSeq=isEsc \? '\\x1b' : seq;/,
+    'custom Esc button creator must persist the semantic Esc, not a pane-specific CSI-u sequence');
+  assert.equal((source.match(/sendRaw\(customSeq\(c\)\)/g) || []).length, 2,
+    'both custom-button grids (sheet Keys + keybar) must resolve customSeq at tap time');
+});
+
+test('Kitty stack depth is capped so the <999u reset always clears it', () => {
+  const guard = makeGuard();
+  guard.ingestOutput('\x1b[>1u'.repeat(1000), 1000);
+  assert.equal(guard.escSequence(), KITTY_ESC);
+  guard.ingestOutput('\x1b[<999u', 1001);
+  guard.ingestOutput('\x1b[<u', 1002);
+  assert.equal(guard.kittyKeyboard(), 0,
+    'stack grew past the cap: <999u reset left a saved entry that a later pop restored');
+});
+
+test('custom Esc buttons resolve at tap time: Kitty on Gateway, lone ESC on a shell; legacy CSI-u migrates', () => {
+  const guard = makeGuard();
+  const ctx = { mouseGuard: guard };
+  vm.runInNewContext([
+    extractFnSource('escKeySeq'),
+    extractFnSource('customSeq'),
+    'this.customSeq = customSeq;',
+  ].join('\n'), ctx);
+  const semantic = { label: 'Esc', seq: '\x1b', desc: 'ESC', esc: true };
+  const legacy = { label: 'Esc', seq: KITTY_ESC, desc: 'ESC[27u' };
+  const other = { label: '⇧Tab', seq: '\x1b[Z', desc: '⇧Tab' };
+  // Shell: semantic and legacy custom Esc both send lone 0x1b; other combo unchanged.
+  assert.equal(ctx.customSeq(semantic), PLAIN_ESC);
+  assert.equal(ctx.customSeq(legacy), PLAIN_ESC, 'legacy baked CSI-u must not leak onto a shell');
+  assert.equal(ctx.customSeq(other), '\x1b[Z');
+  // Kitty pane: both resolve to CSI 27 u.
+  guard.ingestOutput('\x1b[>1u', 1000);
+  assert.equal(ctx.customSeq(semantic), KITTY_ESC);
+  assert.equal(ctx.customSeq(legacy), KITTY_ESC);
+  assert.equal(ctx.customSeq(other), '\x1b[Z');
 });

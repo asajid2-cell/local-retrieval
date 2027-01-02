@@ -3349,6 +3349,8 @@ class TerminalReplayState:
         if kind == b">":
             flags = parts[0] if parts and parts[0] is not None else 0
             self.kitty_stack.append(self.kitty_flags)
+            if len(self.kitty_stack) > 64:
+                self.kitty_stack.pop(0)
             self.kitty_flags = flags
         elif kind == b"<":
             n = parts[0] if parts and parts[0] is not None else 1

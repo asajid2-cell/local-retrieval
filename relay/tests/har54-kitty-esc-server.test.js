@@ -86,6 +86,36 @@ test('relay tracker prefix reconstructs the same client state and pop sequence',
   }
 });
 
+test('relay tracker caps the saved stack so <999u reset always clears the rebuilt state', () => {
+  const k = screenModel.createKittyTracker();
+  k.ingest('\x1b[>1u'.repeat(1000));
+  const st = k.state();
+  assert.equal(st.stack.length, 64, 'stack depth must stay bounded at 64');
+  assert.equal(st.flags, 1);
+  const seq = k.sequence();
+  assert.match(seq, /^\x1b\[<999u\x1b\[=1u/);
+  const pushes = seq.split('\x1b[>').length - 1;
+  assert.ok(pushes <= 64, `prefix grew unbounded: ${pushes} pushes`);
+  // Applying it to a guard (after reset) then popping 64+1 times must reach 0, never resurrect an old entry.
+  const guard = makeGuard();
+  guard.ingestOutput(seq, 2000);
+  for (let i = 0; i < 65; i++) guard.ingestOutput('\x1b[<u', 2001 + i);
+  assert.equal(guard.kittyKeyboard(), 0);
+});
+
+test('screenModel.forget drops KITTY_SEEN so a deleted/reused session name starts clean', () => {
+  const name = 'har54-kitty-forget';
+  try {
+    screenModel.feed(name, 80, 24, Buffer.from('\x1b[>1uHELLO\r\n', 'utf8'));
+    assert.equal(screenModel.kittySequence(name), '\x1b[<999u\x1b[=0u\x1b[>1u');
+    screenModel.forget(name);
+    assert.equal(screenModel.kittySequence(name), '',
+      'forget must clear the seen-name reset too; dispose alone keeps it for boundary repairs');
+  } finally {
+    screenModel.forget(name);
+  }
+});
+
 test('a repair prefix replaces an existing viewer stack before restoring; pops then match', () => {
   const guard = makeGuard();
   const tracker = screenModel.createKittyTracker();

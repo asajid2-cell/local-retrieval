@@ -1707,7 +1707,7 @@ app.patch('/api/sessions/:name', withMutationIntent('session.rename', req => ({
     } catch (error) {
       return failPersistence(res, error);
     }
-    const st = sessions.get(name); if (st) { for (const c of st.clients.values()) { try { c.ws.close(4001, 'renamed'); } catch {} } bumpBoundaryEpoch(name); clearSeedTimer(st); st.seedHold = null; screenModel.dispose(name); sessions.delete(name); }  // viewers reconnect under the new name
+    const st = sessions.get(name); if (st) { for (const c of st.clients.values()) { try { c.ws.close(4001, 'renamed'); } catch {} } bumpBoundaryEpoch(name); clearSeedTimer(st); st.seedHold = null; screenModel.forget(name); sessions.delete(name); }  // viewers reconnect under the new name
     return res.json({ ok: true, name: to, hosted: true });
   }
   if (tmuxHas(name)) return failLegacy(res, name);
@@ -4937,7 +4937,7 @@ function deleteEmptySessionState(name, st) {
     bumpBoundaryEpoch(name);   // a seed still holding this state must not paint a dead session's screen
     clearSeedTimer(st);
     clearScrollbackRequest(st);
-    screenModel.dispose(name);   // the session is gone; its screen model has no stream to stay in step with
+    screenModel.forget(name);   // the session is gone; its screen model and kitty-name memory can go too
     sessions.delete(name);
   }
 }
@@ -5013,7 +5013,7 @@ function deleteSessionViewerState(name, reason) {
   bumpBoundaryEpoch(name);
   clearSeedTimer(st);
   st.seedHold = null;
-  screenModel.dispose(name);
+  screenModel.forget(name);
   sessions.delete(name);
 }
 function viewerBytes(data) {
@@ -5060,7 +5060,9 @@ function sendKittyState(name, st, client) {
   if (typeof screenModel.kittySequence !== 'function') return true;
   const kitty = screenModel.kittySequence(name);
   if (!kitty) return true;
-  return sendViewer(name, st, client, kitty, true);
+  // Terminal output frames are BINARY. A JS string here would be sent as a TEXT frame, which the
+  // browser routes to onControl and drops because its first byte is not 'd' (HAR-54).
+  return sendViewer(name, st, client, Buffer.from(kitty, 'utf8'), true);
 }
 function paintSnapshot(name, st, client, snap) {
   // sbWait selects a first paint; stateL/repairPending select a repair of a viewer on the banner.

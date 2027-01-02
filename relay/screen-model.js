@@ -69,6 +69,7 @@ let _modelGen = 0;
 // Push/pop is not idempotent: only sequences completed in the NEW bytes are applied (carried tail never
 // double-pushes).
 const KITTY_TAIL_MAX = 64;
+const KITTY_STACK_MAX = 64; // bound depth so the viewer's <999 reset always clears the rebuilt stack
 function kittyText(data) {
   if (typeof data === 'string') return data;
   if (!data || !data.length) return '';
@@ -109,6 +110,7 @@ function createKittyTracker() {
       dirty = true;
       if (kind === 0x3e) {                                    // CSI > flags u — push
         stack.push(flags);
+        if (stack.length > KITTY_STACK_MAX) stack.shift();
         flags = p1 < 0 ? 0 : p1;
       } else if (kind === 0x3c) {                             // CSI < n u — pop n; past bottom = 0
         let pops = p1 < 0 ? 1 : p1;
@@ -153,6 +155,13 @@ function dispose(name) {
   try { model.ser.dispose(); } catch {}
   try { model.term.dispose(); } catch {}
   MODELS.delete(name);
+}
+
+// A session that no longer exists: drop its model AND its KITTY_SEEN memory so a later session reusing
+// the name starts clean (the set is bounded to live/had-kitty session names).
+function forget(name) {
+  dispose(name);
+  KITTY_SEEN.delete(name);
 }
 
 function modelFor(name, cols, rows) {
@@ -359,4 +368,4 @@ function kittySequence(name) {
   return KITTY_SEEN.has(name) ? '\x1b[<999u' : '';
 }
 
-module.exports = { available, feed, seed, drain, snapshot, snapshotWithReason, rows, dispose, stats, kittySequence, createKittyTracker };
+module.exports = { available, feed, seed, drain, snapshot, snapshotWithReason, rows, dispose, forget, stats, kittySequence, createKittyTracker };
