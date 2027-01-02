@@ -710,7 +710,8 @@ test('Projects reports a live PC bridge even when the desktop app is closed', as
 test('Projects connection failure is explicit, offline is actionable, and Retry PC recovers in place', async t => {
   if (skipWithoutChromium(t)) return;
   await withBrowserRelay({ name: 'projects-retry', alive: true, shellOnly: true }, async ({ harness, page }) => {
-    let phase = 'malformed';
+    const phaseReads = { abort: 0, malformed: 0, offline: 0, online: 0 };
+    let phase = 'abort';
     const offline = {
       schemaVersion: 3, decks: [], collections: [], allChats: [],
       host: '', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: 0,
@@ -724,6 +725,8 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
       appLive: false, bridgeLive: true, live: true,
     };
     await page.route('**/api/projects', route => {
+      phaseReads[phase] += 1;
+      if (phase === 'abort') return route.abort('failed');   // explicit transport failure
       if (phase === 'malformed') return route.fulfill({ json: [] });   // HTTP 200 with a non-object payload
       return route.fulfill({ json: phase === 'offline' ? offline : online });
     });
@@ -731,9 +734,19 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
       return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+    }, 'Projects failed-fetch state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+    assert.equal(phaseReads.abort, 1, 'initial load performs one aborted projects read');
+
+    phase = 'malformed';
+    await page.locator('#retrypill').click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
     }, 'Projects malformed-response state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), false);
     assert.match(await page.locator('#viewList').innerText(), /Projects could not be loaded/, 'a malformed truthy response must not become page data');
+    assert.equal(phaseReads.malformed, 1, 'Retry performs one malformed-response projects read');
 
     phase = 'offline';
     await page.locator('#retrypill').click();
@@ -742,6 +755,7 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
       return /PC offline/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
     }, 'Projects offline state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+    assert.equal(phaseReads.offline, 1, 'Retry performs one offline projects read');
 
     phase = 'online';
     await page.locator('#retrypill').click();
@@ -751,6 +765,7 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
     }, 'Projects recovered state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), true);
     assert.equal(await page.locator('#retrypill').isVisible(), false);
+    assert.deepEqual(phaseReads, { abort: 1, malformed: 1, offline: 1, online: 1 }, 'each phase reads the current projection once');
   });
 });
 
