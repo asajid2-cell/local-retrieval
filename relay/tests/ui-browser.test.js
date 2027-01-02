@@ -711,7 +711,7 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
   if (skipWithoutChromium(t)) return;
   await withBrowserRelay({ name: 'projects-retry', alive: true, shellOnly: true }, async ({ harness, page }) => {
     const phaseReads = { abort: 0, malformed: 0, offline: 0, online: 0 };
-    let phase = 'abort';
+    let phase = 'malformed';
     const offline = {
       schemaVersion: 3, decks: [], collections: [], allChats: [],
       host: '', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: 0,
@@ -733,26 +733,30 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
     await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
-      return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
-    }, 'Projects failed-fetch state', TEST_TIMEOUT_MS);
-    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
-    assert.equal(phaseReads.abort, 1, 'initial load performs one aborted projects read');
-
-    phase = 'malformed';
-    await page.locator('#retrypill').click();
-    await waitFor(async () => {
-      const text = await page.locator('#synctext').innerText();
-      return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+      return phaseReads.malformed === 1 && /Could not load projects/.test(text)
+        && await page.locator('#retrypill').isVisible() && await page.locator('#retrypill').isEnabled() ? true : null;
     }, 'Projects malformed-response state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), false);
     assert.match(await page.locator('#viewList').innerText(), /Projects could not be loaded/, 'a malformed truthy response must not become page data');
-    assert.equal(phaseReads.malformed, 1, 'Retry performs one malformed-response projects read');
+    assert.equal(phaseReads.malformed, 1, 'initial load performs one malformed-response projects read');
+
+    phase = 'abort';
+    await page.locator('#retrypill').click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return phaseReads.abort === 1 && /Could not load projects/.test(text)
+        && await page.locator('#retrypill').isVisible() && await page.locator('#retrypill').isEnabled() ? true : null;
+    }, 'Projects failed-fetch state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+    assert.match(await page.locator('#viewList').innerText(), /Projects could not be loaded/);
+    assert.equal(phaseReads.abort, 1, 'Retry performs one aborted projects read');
 
     phase = 'offline';
     await page.locator('#retrypill').click();
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
-      return /PC offline/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+      return phaseReads.offline === 1 && /PC offline/.test(text)
+        && await page.locator('#retrypill').isVisible() && await page.locator('#retrypill').isEnabled() ? true : null;
     }, 'Projects offline state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), false);
     assert.equal(phaseReads.offline, 1, 'Retry performs one offline projects read');
@@ -761,7 +765,8 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
     await page.locator('#retrypill').click();
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
-      return /PC connected/.test(text) && /test-pc/.test(text) ? true : null;
+      return phaseReads.online === 1 && /PC connected/.test(text) && /test-pc/.test(text)
+        && !(await page.locator('#retrypill').isVisible()) ? true : null;
     }, 'Projects recovered state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), true);
     assert.equal(await page.locator('#retrypill').isVisible(), false);
