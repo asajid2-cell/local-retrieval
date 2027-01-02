@@ -527,6 +527,9 @@ internal sealed class TeeEngine : IDisposable
         // The translator has separate local and remote channels; each pending channel keeps its own
         // idle and absolute deadlines so one source's activity cannot extend or corrupt the other's.
         long localSince = 0, localIdle = 0, remoteSince = 0, remoteIdle = 0;
+        // High-resolution stamp of the last write that ended with ESC, across WritePending calls, so
+        // ESC + <next write> cannot coalesce in the inner ConPTY read buffer across items/channels.
+        long lastEscTimestamp = 0;
         try
         {
             while (true)
@@ -538,13 +541,13 @@ internal sealed class TeeEngine : IDisposable
                     (now - remoteIdle >= Win32InputTranslator.RemoteHoldMs || now - remoteSince >= MaxPendingHoldMs);
                 if (flushLocal)
                 {
-                    WritePending(translator.FlushLocalPending(out _));
+                    WritePending(translator.FlushLocalPending(out _), ref lastEscTimestamp);
                     localSince = 0;
                 }
                 if (flushRemote)
                 {
                     var remoteChunks = translator.FlushRemotePending(out bool remoteDropped);
-                    WritePending(remoteChunks);
+                    WritePending(remoteChunks, ref lastEscTimestamp);
                     NotifyDeferred(deferred, !remoteDropped);
                     remoteSince = 0;
                 }
@@ -567,7 +570,7 @@ internal sealed class TeeEngine : IDisposable
 
                 try
                 {
-                    WritePending(translator.Feed(item.Data, item.FromRemote));
+                    WritePending(translator.Feed(item.Data, item.FromRemote), ref lastEscTimestamp);
                 }
                 catch
                 {
@@ -635,9 +638,9 @@ internal sealed class TeeEngine : IDisposable
                 }
             }
 
-            WritePending(translator.FlushLocalPending(out _));
+            WritePending(translator.FlushLocalPending(out _), ref lastEscTimestamp);
             var pendingRemote = translator.FlushRemotePending(out bool pendingDropped);
-            WritePending(pendingRemote);
+            WritePending(pendingRemote, ref lastEscTimestamp);
             NotifyDeferred(deferred, !pendingDropped);
         }
         catch (Exception ex)
@@ -657,14 +660,21 @@ internal sealed class TeeEngine : IDisposable
         return left <= 0 ? 1 : (int)Math.Min(left, int.MaxValue);
     }
 
-    private void WritePending(List<byte[]> chunks)
+    private void WritePending(List<byte[]> chunks, ref long lastEscTimestamp)
     {
-        for (int i = 0; i < chunks.Count; i++)
+        foreach (var chunk in chunks)
         {
-            var chunk = chunks[i];
-            if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
-            if (i + 1 < chunks.Count && chunk.Length > 0 && chunk[^1] == 0x1b)
-                System.Threading.Thread.Sleep(SplitWritePaceMs);
+            if (chunk.Length == 0) continue;
+            if (lastEscTimestamp != 0)
+            {
+                double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - lastEscTimestamp)
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                int remaining = SplitWritePaceMs - (int)elapsedMs;
+                if (remaining > 0) System.Threading.Thread.Sleep(remaining);
+                lastEscTimestamp = 0;
+            }
+            WriteAll(_innerWrite, chunk);
+            if (chunk[^1] == 0x1b) lastEscTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         }
     }
 

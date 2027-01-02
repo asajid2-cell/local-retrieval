@@ -95,6 +95,7 @@ internal sealed class Win32InputTranslator
             }
             else
             {
+                c.PendingHigh = '\0';
                 output.Add(c.Pending.ToArray());
                 c.Pending.Clear();
                 c.State = State.Ground;
@@ -134,6 +135,7 @@ internal sealed class Win32InputTranslator
                     // never smuggle a win32-input-mode sequence through to the inner ConPTY and the
                     // standalone Escape stays paced separately from the following output.
                     FlushRun(output, c);
+                    c.PendingHigh = '\0';
                     output.Add(c.Pending.ToArray());
                     c.Pending.Clear();
                     if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
