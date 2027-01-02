@@ -3497,8 +3497,9 @@ async function sendThreadMessage(){
       inputSendProbe.sink=null;
     }
     let settled=[]; try{ settled=await Promise.all(seen.map(r=>Promise.resolve(r))); }catch(e){}
+    const allSent = settled.length && settled.every(s=>s==='sent');
     const status = (!pasted || settled.includes('dropped') || !settled.length) ? 'dropped'
-                 : (settled.includes('sent') ? 'sent' : 'queued');
+                 : (allSent ? 'sent' : 'queued');
     if(status==='dropped'){
       cancelLiveChatFence(sendTarget, pasteFence.rid);
       flash('Not sent - nothing reached the session. Your text is still here.'); return;
@@ -3535,14 +3536,16 @@ async function sendThreadMessage(){
       flash('Not sent — could not fence the active leaf before Enter. Your text is still here.'); return;
     }
     let enterSent=false;
-    let enterResult=null;
+    let enterCall=null;
     if(structuredLive) composerInputNoQueue=true;
-    try{ enterResult=send('i','\r'); enterSent=true; }catch(e){}
+    try{ enterCall=Promise.resolve(send('i','\r')); enterSent=true; }catch(e){}
     finally { composerInputNoQueue=false; }
     if(!enterSent){
       cancelLiveChatFence(sendTarget, enterFence.rid);
       flash('Not sent - no connection. Your text is still here.'); return;
     }
+    let enterResult=null;
+    try{ enterResult=await enterCall; }catch(e){ enterResult='dropped'; }
     if(structuredLive && enterResult!=='sent'){
       cancelLiveChatFence(sendTarget, enterFence.rid);
       flash('Not sent — Enter could not be sent on the live socket. Your text is still here.'); return;
@@ -4768,7 +4771,10 @@ const send = (t,d) => {
     // The rid travels out of band so the input bytes are never altered and the signed path is untouched.
     // An uninstrumented relay consumes and drops this frame; an uninstrumented page never sends it.
     if(_muxInstrOn && t==='i'){ try{ ws.send('x'+muxInstrPending()); }catch(e){} }
-    ws.send(t+d); r='sent';
+    const sentOut=ws.send(t+d);
+    // Real WebSocket.send is synchronous; a wrapper/mock may return a thenable, so callers that need
+    // the true disposition (the structured composer fence) await it instead of reading a pending value.
+    r=(sentOut && typeof sentOut.then==='function') ? Promise.resolve(sentOut).then(()=> 'sent') : 'sent';
   }
   else if (t==='i' && inputQueue){ r = composerInputNoQueue ? 'dropped' : inputQueue.capture(d, { kind:'input', scope:current }); }
   else r='dropped';

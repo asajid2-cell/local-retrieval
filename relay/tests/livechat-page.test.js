@@ -776,6 +776,55 @@ test('structured composer race with socket close never enters the real reconnect
   });
 });
 
+test('structured composer awaits an async send disposition before judging Enter', async t => {
+  const events = [{ id: 'async-send#0', role: 'user', kind: 'text', text: 'async base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61AsyncInputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      try {
+        ws.send = data => {
+          const raw = String(data);
+          window.__har61AsyncInputs.push(raw);
+          if (raw[0] === 'f') {
+            try {
+              const f = JSON.parse(raw.slice(1));
+              if (f && f.rid && !f.cancel) {
+                onLiveChatFenceAck('F' + JSON.stringify({
+                  t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+                }));
+              }
+            } catch (e) {}
+            return Promise.resolve();
+          }
+          if (raw[0] === 'i') return Promise.resolve();
+          return Promise.resolve();
+        };
+      } catch (e) {}
+      document.querySelector('#threadinput').value = 'async disposition';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => document.querySelector('#threadinput').value === '' &&
+      window.__har61AsyncInputs.some(d => d.includes('\r')), null, { timeout: 6000 });
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      inputs: window.__har61AsyncInputs,
+    }));
+    assert.equal(out.text, '', 'draft clears only after the awaited Enter disposition is sent');
+    assert.ok(out.inputs.some(d => d === 'iasync disposition'), 'text was sent');
+    assert.ok(out.inputs.some(d => d === 'i\r'), 'awaited Enter was delivered and fenced');
+    const fences = out.inputs.filter(d => d.startsWith('f')).map(d => JSON.parse(d.slice(1)));
+    assert.equal(fences.filter(f => f.cancel).length, 0, 'no fence was cancelled by a pending Promise comparison');
+  });
+});
+
 test('composer keeps a newer draft edited during a delayed Enter acknowledgement', async t => {
   const events = [{ id: 'edit-1#0', role: 'user', kind: 'text', text: 'edit base', ts: '2027-01-01T10:00:00Z' }];
   await withLivePage(t, {

@@ -6969,9 +6969,12 @@ async def main():
                             token = str(getattr(fence_session, "child_start_token", "") or "")
                             if pid <= 0 or not _same_process_instance(pid, token):
                                 return False, "registered tab process changed", fence
-                            resolved = await asyncio.get_running_loop().run_in_executor(
-                                None, lambda: live_chat.resolve_transcript(pid)
-                            )
+                            try:
+                                resolved = await asyncio.get_running_loop().run_in_executor(
+                                    None, lambda: live_chat.resolve_transcript(pid)
+                                )
+                            except Exception as error:
+                                return False, "resolve error: " + str(error)[:160], fence
                             if not isinstance(resolved, dict) or not resolved.get("ok"):
                                 return False, str((resolved or {}).get("code") or "unresolved transcript"), fence
                             if not live_chat.fence_matches(resolved, fence.get("key"), fence.get("leaf")):

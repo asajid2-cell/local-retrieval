@@ -1156,6 +1156,11 @@ class CheckpointRecoveryTests(unittest.TestCase):
                             "content": [{"type": "text", "text": text}],
                             "stop_reason": stop}}
 
+    def _user(self, text):
+        return {"type": "user", "uuid": "u-" + text[:8],
+                "timestamp": "2027-01-01T10:00:00Z",
+                "message": {"role": "user", "content": text}}
+
     def test_restarted_mid_run_without_checkpoint_rebuilds_full_prefix_not_suffix(self):
         live_chat.reset_caches()
         fd, path = tempfile.mkstemp(suffix=".jsonl")
@@ -1303,6 +1308,107 @@ class CheckpointRecoveryTests(unittest.TestCase):
                              "suffix is not rendered as a complete assistant event")
         finally:
             live_chat.MAX_RUN_BACK_BYTES = old_back
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+
+class CheckpointRecoveryFollowupTests(unittest.TestCase):
+    def _assistant(self, mid, text, stop=None):
+        return {"type": "assistant", "uuid": "u-" + mid + "-" + str(len(text)),
+                "timestamp": "2027-01-01T10:00:00Z",
+                "message": {"id": mid, "role": "assistant",
+                            "content": [{"type": "text", "text": text}],
+                            "stop_reason": stop}}
+
+    def _user(self, text):
+        return {"type": "user", "uuid": "u-" + text[:8],
+                "timestamp": "2027-01-01T10:00:00Z",
+                "message": {"role": "user", "content": text}}
+
+    def test_trimmed_page_does_not_commit_a_checkpoint_past_its_end(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            with open(path, "wb") as fh:
+                fh.write((json.dumps(self._user("earlier visible")) + "\n").encode())
+                chunks = []
+                for i in range(12):
+                    piece = ("t%02d-" % i) + "v" * 500
+                    chunks.append(piece)
+                    fh.write((json.dumps(self._assistant("msg_trim_C", piece)) + "\n").encode())
+            p1 = live_chat._read_after(path, "trim|k", 0, max_bytes=500, max_events=1, file_id="fT")
+            self.assertEqual([e["text"] for e in p1["events"]], ["earlier visible"])
+            self.assertLess(p1["endOffset"], os.path.getsize(path))
+            self.assertFalse(live_chat._ASSIST_RUNS.get(("trim|k", "fT")),
+                             "a checkpoint beyond the trimmed page end is not committed")
+            p2 = live_chat._read_after(path, "trim|k", p1["endOffset"], max_bytes=500, max_events=500,
+                                       file_id="fT")
+            ev2 = [e for e in p2["events"] if e.get("id") == "msg:msg_trim_C#text:0"]
+            self.assertTrue(ev2)
+            self.assertTrue(ev2[-1]["text"].startswith("t00-"), "next poll restarts the run at its full prefix")
+            with open(path, "ab") as fh:
+                final = self._assistant("msg_trim_C", "t12-end", "end_turn")
+                chunks.append("t12-end")
+                fh.write((json.dumps(final) + "\n").encode())
+            cursor = p2["endOffset"]
+            latest = ev2[-1]["text"]
+            for _ in range(10):
+                if latest == live_chat._clean_text("".join(chunks)):
+                    break
+                p3 = live_chat._read_after(path, "trim|k", cursor, max_bytes=500, max_events=500, file_id="fT")
+                ev3 = [e for e in p3["events"] if e.get("id") == "msg:msg_trim_C#text:0"]
+                if ev3:
+                    latest = ev3[-1]["text"]
+                self.assertGreaterEqual(p3["endOffset"], cursor)
+                cursor = p3["endOffset"]
+            self.assertEqual(latest, live_chat._clean_text("".join(chunks)))
+        finally:
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_continuation_then_tool_result_and_new_run_keeps_new_run_prefix(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            a_chunks = []
+            with open(path, "wb") as fh:
+                for i in range(80):
+                    piece = ("u%03d-" % i) + "w" * 800
+                    a_chunks.append(piece)
+                    fh.write((json.dumps(self._assistant("msg_ct_A", piece)) + "\n").encode())
+            p1 = live_chat._read_after(path, "ct|k", 0, max_bytes=5000, max_events=500, file_id="fC")
+            cursor1 = p1["endOffset"]
+            self.assertGreater(cursor1, 0)
+            self.assertLess(cursor1, os.path.getsize(path))
+            b_chunks = ["B-new-one", "B-new-two"]
+            with open(path, "ab") as fh:
+                for i in range(80, 90):
+                    piece = ("u%03d-" % i) + "w" * 800
+                    a_chunks.append(piece)
+                    stop = "end_turn" if i == 89 else None
+                    fh.write((json.dumps(self._assistant("msg_ct_A", piece, stop)) + "\n").encode())
+                fh.write((json.dumps({"type": "user", "uuid": "tool-result-1",
+                                      "message": {"role": "user", "content": [
+                                          {"type": "tool_result", "tool_use_id": "tid1", "content": "tool done"}]}}) + "\n").encode())
+                for piece in b_chunks:
+                    fh.write((json.dumps(self._assistant("msg_ct_B", piece)) + "\n").encode())
+            p2 = live_chat._read_after(path, "ct|k", cursor1, max_bytes=5000, max_events=500, file_id="fC")
+            a_ev = [e for e in p2["events"] if e.get("id") == "msg:msg_ct_A#text:0"]
+            b_ev = [e for e in p2["events"] if e.get("id") == "msg:msg_ct_B#text:0"]
+            self.assertEqual(a_ev[-1]["text"], live_chat._clean_text("".join(a_chunks)))
+            self.assertTrue(b_ev, "new streaming run after a tool_result is emitted as a partial revision")
+            self.assertTrue(b_ev[-1]["text"].startswith("B-new-one"))
+            with open(path, "ab") as fh:
+                fh.write((json.dumps(self._assistant("msg_ct_B", "!", "end_turn")) + "\n").encode())
+            p3 = live_chat._read_after(path, "ct|k", p2["endOffset"], max_bytes=5000, max_events=500, file_id="fC")
+            b_ev3 = [e for e in p3["events"] if e.get("id") == "msg:msg_ct_B#text:0"]
+            self.assertEqual(b_ev3[-1]["text"], "B-new-oneB-new-two!")
+            self.assertEqual(p3["endOffset"], os.path.getsize(path))
+        finally:
             live_chat.reset_caches()
             try: os.remove(path)
             except OSError: pass

@@ -1380,6 +1380,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
     gap_tuples = []
     torn_tail = False
     hard_cap = max_bytes * 4
+    pending_checkpoint = None
     while pos < size and (pos - after) < hard_cap:
         want = min(65536, size - pos)
         line_read = 0
@@ -1456,9 +1457,10 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
             )
             progressive.extend((ev, start_off, consumed_end) for ev in events)
             raw_entries = raw_entries[j:]
-            if not complete and not raw_entries:
+            if (not complete and not raw_entries
+                    and not any(g[1] >= consumed_end for g in gap_tuples)):
                 builder["next_offset"] = consumed_end
-                _store_run_checkpoint(run_key, consumed_end, builder)
+                pending_checkpoint = (consumed_end, builder)
     deferred_start = None
     if raw_entries:
         deferred_start = _should_defer_trailing_run(raw_entries)
@@ -1486,7 +1488,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                         _assistant_builder_events(builder, tool_names), deferred_start, pos
                     )
                     progressive.extend((ev, deferred_start, pos) for ev in events)
-                    _store_run_checkpoint(run_key, pos, builder)
+                    pending_checkpoint = (pos, builder)
                     raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
                     deferred_start = None
                 else:
@@ -1522,8 +1524,11 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
         end_offset = min(end_offset, deferred_start)
     more_entries = len(trimmed) < len(entries)
     has_newer = more_entries or ((deferred_start is None) and (end_offset < size) and not torn_tail)
+    final_end = min(end_offset, size)
+    if pending_checkpoint is not None and final_end >= pending_checkpoint[0]:
+        _store_run_checkpoint(run_key, pending_checkpoint[0], pending_checkpoint[1])
     return {"events": [e for e, _s, _e in trimmed], "startOffset": after,
-            "endOffset": min(end_offset, size), "hasNewer": has_newer, "reset": False}
+            "endOffset": final_end, "hasNewer": has_newer, "reset": False}
 
 def _line_start_at_or_before(path, pos):
     """Bounded start of the line containing byte `pos`, or None when the line exceeds the scan cap."""
@@ -1720,6 +1725,7 @@ _ASSIST_RUNS = {}  # (streamKey, fileId) -> {nextOffset: immutable builder check
 _ASSIST_RUN_BYTES = {}  # (streamKey, fileId) -> {nextOffset: retained bytes}
 _ASSIST_RUN_TOTAL_BYTES = 0
 MAX_RUN_CHECKPOINTS = 32
+MAX_RUN_KEYS = 256
 MAX_RUN_CHECKPOINT_BYTES = 4 * 1024 * 1024   # retained bytes for one (stream,file) key
 MAX_RUN_RETAINED_BYTES = 16 * 1024 * 1024    # retained bytes across all keys
 
@@ -1764,6 +1770,13 @@ def _store_run_checkpoint(key, offset, builder):
     size = _checkpoint_size(snap)
     if size <= 0 or size > MAX_RUN_CHECKPOINT_BYTES:
         return None
+    if key not in _ASSIST_RUNS and len(_ASSIST_RUNS) >= MAX_RUN_KEYS:
+        while _ASSIST_RUNS and len(_ASSIST_RUNS) >= MAX_RUN_KEYS:
+            old_key = next(iter(_ASSIST_RUNS))
+            for old_off in list(_ASSIST_RUNS.get(old_key, {}).keys()):
+                _drop_run_checkpoint(old_key, old_off)
+            if old_key in _ASSIST_RUNS:
+                _drop_run_checkpoint(old_key, next(iter(_ASSIST_RUNS[old_key])))
     snaps = _ASSIST_RUNS.setdefault(key, {})
     sizes = _ASSIST_RUN_BYTES.setdefault(key, {})
     if offset in snaps:
