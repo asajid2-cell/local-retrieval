@@ -58,11 +58,6 @@ HOST_IDENTITY = (os.environ.get("COMPUTERNAME", "pc") if PROFILE.name == "produc
                  else PROFILE.host_identity)
 
 _DURABLE_TEMP_SEQUENCE = 0
-# Disabled by default: no clock reads or log output occur on the input hot path.
-MUX_INSTRUMENT = os.environ.get("MUX_INSTRUMENT", "").strip().lower() in ("1", "true", "yes")
-def instr(record):
-    if MUX_INSTRUMENT:
-        print("INSTR " + json.dumps(record, separators=(",", ":")), flush=True)
 
 
 class OwnerManifestDebouncer:
@@ -1350,6 +1345,56 @@ else:
     RELAYS = list(PROFILE.relay_urls)
     DEFAULT_CWD = PROFILE.default_cwd
     LOCAL_PORT = PROFILE.control_port   # muxctl local-attach loopback port
+# Instrumentation is opt-in. The process environment wins (an explicit empty/0 disables one run),
+# otherwise the profile env file (production muxd.env) supplies MUX_INSTRUMENT. The records go to
+# stdout (tests/relay harnesses) and to a dedicated file because production pythonw's stdout is not
+# captured under the hidden scheduled task.
+def resolve_mux_instrument(process_env, env_file_values):
+    if "MUX_INSTRUMENT" in process_env:
+        raw = process_env.get("MUX_INSTRUMENT", "")
+    else:
+        raw = env_file_values.get("MUX_INSTRUMENT", "")
+    return str(raw or "").strip().lower() in ("1", "true", "yes")
+
+MUX_INSTRUMENT = resolve_mux_instrument(os.environ, ENV)
+INSTR_LOG = os.path.join(DIR, "muxd.instr.log")
+INSTR_Q = queue.Queue(maxsize=4000)
+
+def _instr_writer():
+    while True:
+        item = INSTR_Q.get()
+        try:
+            if item is None:
+                return
+            log_path, line = item
+            try:
+                if os.path.exists(log_path) and os.path.getsize(log_path) > 2_000_000:
+                    os.replace(log_path, log_path + ".1")
+            except OSError:
+                pass
+            try:
+                with open(log_path, "a", encoding="utf-8") as stream:
+                    stream.write(line + "\n")
+            except OSError:
+                pass
+        finally:
+            INSTR_Q.task_done()
+
+threading.Thread(target=_instr_writer, name="muxd-instr-writer", daemon=True).start()
+
+def instr(record):
+    if not MUX_INSTRUMENT:
+        return
+    line = "INSTR " + json.dumps(record, separators=(",", ":"))
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    try:
+        INSTR_Q.put_nowait((INSTR_LOG, line))
+    except Exception:
+        pass
+
 LAN_RETURN_INTERVAL = max(10, int(ENV.get("LAN_RETURN_INTERVAL", "30")))
 RING_CAP = 800_000           # per-session scrollback bytes kept
 SB_SEND = 260_000            # bytes replayed to a newly-attached viewer
