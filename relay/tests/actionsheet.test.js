@@ -17,6 +17,8 @@ const { RelayHarness, freePort, launchBrowser, waitFor } = require('./harness');
 const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
 const TEST_TIMEOUT_MS = 15000;
 const SESSION = 'sheet';
+const CLOCK_START_MS = Date.parse('2027-01-02T00:00:00.000Z');
+const CLOCK_PAUSE_MS = Date.parse('2027-01-02T00:00:05.000Z');
 const ARMED = '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h';
 const ALT = '\x1b[?1049h';
 
@@ -46,6 +48,7 @@ async function boot(t, opts = {}) {
     WebSocket.prototype.send = function (d) { try { window.__out.push(String(d)); } catch (e) {} return send.call(this, d); };
   });
   const page = await context.newPage();
+  if (opts.installClock) await page.clock.install({ time: new Date(CLOCK_START_MS) });
   t.after(async () => { try { await context.close(); } catch (e) {} try { host.close(); } catch (e) {} try { await harness.stop(); } catch (e) {} });
   await page.goto(`http://127.0.0.1:${harness.fixedPort}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(s => window._sessions && window._sessions.some(x => x.name === s), SESSION);
@@ -1037,7 +1040,7 @@ test('a pending terminal height write flushes synchronously when the Type prompt
 });
 
 test('a keyboard rise on the terminal prompt defers the shell height write (HAR-53 r6)', async t => {
-  const ctx = await boot(t); if (!ctx) return;
+  const ctx = await boot(t, { installClock: true }); if (!ctx) return;
   const { page } = ctx;
   await setKbSpy(page);
   // Resting sample at the 14 Pro layout height: the shell is 699px, kb-open off.
@@ -1047,6 +1050,11 @@ test('a keyboard rise on the terminal prompt defers the shell height write (HAR-
   await page.evaluate(() => document.querySelector('#term .xterm-helper-textarea').focus());
   assert.equal(await helperFocused(page), true, 'the terminal prompt holds focus');
   const before = await page.evaluate(() => document.getElementById('app').style.height);
+  const settleMs = await page.evaluate(() => SHELL_HEIGHT_SETTLE_MS);
+  // Pause the page clock at a deterministic timestamp before triggering the keyboard rise; the fixed
+  // install time keeps the pause target in the future without a Date.now() browser RPC race.
+  // While paused, requestAnimationFrame is frozen too, so never use waitForTimeout/waitForFunction here.
+  await page.clock.pauseAt(new Date(CLOCK_PAUSE_MS));
   // The keyboard rises to 385 of the 699 layout. Dispatch and read in the SAME task, the way the page's own
   // resize listener runs: iOS Safari blurs the focused helper textarea when the shell height changes
   // synchronously inside this event, so the write must be deferred out of it (measured on the 14 Pro,
@@ -1062,35 +1070,67 @@ test('a keyboard rise on the terminal prompt defers the shell height write (HAR-
       appH: document.getElementById('app').style.height,
       kbOpen: document.documentElement.classList.contains('kb-open'),
       focused: document.activeElement && document.activeElement.classList.contains('xterm-helper-textarea'),
+      timer: !!_shellDeferTimer,
+      pending: _shellDeferHeight,
     };
   });
   assert.equal(immediate.kbOpen, true, 'kb-open still engages synchronously in the resize event');
   assert.equal(immediate.appH, before, 'the shell height write is deferred out of the resize event');
   assert.equal(immediate.focused, true, 'focus stays on the terminal prompt');
-  await page.waitForTimeout(60);
-  assert.equal(await page.evaluate(() => document.getElementById('app').style.height), before,
-    'the write waits past the keyboard settle (the blur lands a frame after the resize)');
-  await page.waitForTimeout(320);
-  const settled = await page.evaluate(() => ({
+  assert.equal(immediate.timer, true, 'a deferred shell-height timer is armed');
+  assert.equal(immediate.pending, '385px', 'the deferred write holds the keyboard-shrunk height');
+  await page.clock.runFor(settleMs - 1);
+  let settled = await page.evaluate(() => ({
     appH: document.getElementById('app').style.height,
     kbOpen: document.documentElement.classList.contains('kb-open'),
+    timer: !!_shellDeferTimer,
+    pending: _shellDeferHeight,
   }));
-  assert.equal(settled.appH, '385px', 'the shell is then sized to the visible height');
+  assert.equal(settled.appH, before, 'the write waits until the keyboard settle boundary');
+  assert.equal(settled.timer, true, 'the deferred timer is still pending one ms before the boundary');
+  assert.equal(settled.pending, '385px', 'the deferred height is still pending one ms before the boundary');
+  await page.clock.runFor(1);
+  settled = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    timer: !!_shellDeferTimer,
+    pending: _shellDeferHeight,
+  }));
+  assert.equal(settled.appH, '385px', 'the shell is sized to the visible height at the settle boundary');
   assert.equal(settled.kbOpen, true, 'kb-open stays on');
+  assert.equal(settled.timer, false, 'the settle timer has cleared');
+  assert.equal(settled.pending, '', 'the pending height has cleared');
   assert.equal(await helperFocused(page), true, 'the prompt keeps focus through the deferred write');
   // Dismissal while the prompt is still focused: kb-open turns off at once and the restore write applies
   // after the same settle.
   await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
-  await page.waitForTimeout(60);
-  const dismissing = await page.evaluate(() => ({
+  let dismissing = await page.evaluate(() => ({
     appH: document.getElementById('app').style.height,
     kbOpen: document.documentElement.classList.contains('kb-open'),
+    timer: !!_shellDeferTimer,
+    pending: _shellDeferHeight,
   }));
   assert.equal(dismissing.kbOpen, false, 'a real dismissal turns kb-open off immediately');
   assert.equal(dismissing.appH, '385px', 'the restore write is deferred too');
-  await page.waitForTimeout(260);
-  assert.equal(await page.evaluate(() => document.getElementById('app').style.height), '699px',
-    'the shell is restored to the visible height after the settle');
+  assert.equal(dismissing.timer, true, 'a deferred restore timer is armed');
+  assert.equal(dismissing.pending, '699px', 'the deferred restore holds the restored height');
+  await page.clock.runFor(settleMs - 1);
+  dismissing = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    timer: !!_shellDeferTimer,
+    pending: _shellDeferHeight,
+  }));
+  assert.equal(dismissing.appH, '385px', 'the restore write waits until the keyboard settle boundary');
+  assert.equal(dismissing.timer, true, 'the restore timer is still pending one ms before the boundary');
+  await page.clock.runFor(1);
+  settled = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    timer: !!_shellDeferTimer,
+    pending: _shellDeferHeight,
+  }));
+  assert.equal(settled.appH, '699px', 'the shell is restored to the visible height at the settle boundary');
+  assert.equal(settled.timer, false, 'the restore timer has cleared');
+  assert.equal(settled.pending, '', 'the pending restore height has cleared');
 });
 
 test('a dismissal before the settle cancels the pending terminal shell height write', async t => {
