@@ -1,8 +1,8 @@
 # Mux app - state machines and where lag comes from
 
 Compiled 2026-12-04 against `head/grid-ownership-proof` @ `3a3bdaa` (the deployed `leaf-switch-5`);
-updated 2027-01-02 (HAR-27) against main `8d8f458` (PR #46 merge; HAR-40 runtime deployed at `75dd33e`,
-`muxd.py` sha `2C37CCE8...`; status below is current).
+updated 2027-01-02 (HAR-27) against main `8810eec` (PR #46 + PR #39/HAR-30 merge; HAR-40 runtime deployed at
+`75dd33e`, `muxd.py` sha `2C37CCE8...`; status below is current).
 Inputs: `state-machines-page.md` (12 page machines + 2 sub-machines) and `state-machines-server.md`
 (19 server machines). Evidence tags: **[M]** measured live, **[T]** traced in code with anchors, **[U]** unverified.
 
