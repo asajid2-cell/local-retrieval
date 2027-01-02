@@ -153,6 +153,9 @@ public class Win32InputTranslatorTests
         var o = new Win32InputTranslator();
         o.Feed(Encoding.UTF8.GetBytes("\x1b[" + new string('1', 300)), fromRemote: true);
         Assert.IsTrue(o.TakeRemoteDropped(), "an over-long discarded sequence must be reported dropped");
+        // A continuation chunk consumed while already in discard is dropped too.
+        o.Feed(Encoding.UTF8.GetBytes("_"), fromRemote: true);
+        Assert.IsTrue(o.TakeRemoteDropped(), "a discarded continuation chunk must be reported dropped");
     }
 
     [TestMethod]

@@ -438,6 +438,27 @@ while True:
                 System.Threading.Thread.Sleep(25);
             }
             Assert.IsTrue(secondEsc, "a later lone ESC was held after a prefixed partial CSI: " + Snippet(ReadLog()));
+
+            // Per-receipt truthfulness: a cancelled pending frame AND the cancelling frame both fail;
+            // an overflow frame and its discarded continuation chunk both fail even when the continuation
+            // arrives in its own frame.
+            var ridA = link.SendInput(Encoding.UTF8.GetBytes("\x1b[65;30;"));
+            var ridB = link.SendInput(new byte[] { 0x18, 0x1b });   // CAN cancels A, then a new pending ESC
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridA + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the cancelled pending receipt was not failed: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridB + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the cancelling receipt was not failed: " + Snippet(ReadLog()));
+            System.Threading.Thread.Sleep(40);   // let B's pending ESC flush cleanly
+            var ridC = link.SendInput(Encoding.UTF8.GetBytes("\x1b[" + new string('1', 300)));
+            var ridD = link.SendInput(Encoding.UTF8.GetBytes("_"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridC + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the overflow receipt was not failed: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridD + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the discarded continuation receipt was not failed: " + Snippet(ReadLog()));
         }
         finally
         {
@@ -567,10 +588,11 @@ while True:
             catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; _connected.Set(); }
         }
 
-        public void SendInput(byte[] data)
+        public string SendInput(byte[] data)
         {
+            var rid = Guid.NewGuid().ToString("N");
             var payload = Encoding.UTF8.GetBytes(
-                "{\"t\":\"i\",\"rid\":\"" + Guid.NewGuid().ToString("N") + "\",\"d\":\"" +
+                "{\"t\":\"i\",\"rid\":\"" + rid + "\",\"d\":\"" +
                 Convert.ToBase64String(data) + "\"}");
             var frame = new byte[4 + payload.Length];
             frame[0] = 0x81;   // FIN + text
@@ -589,6 +611,7 @@ while True:
                 stream.Write(frame, 0, p + payload.Length);
                 stream.Flush();
             }
+            return rid;
         }
 
         public void Dispose()

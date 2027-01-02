@@ -580,6 +580,9 @@ internal sealed class TeeEngine : IDisposable
                 if (item.FromRemote)
                 {
                     bool itemDropped = translator.TakeRemoteDropped();
+                    // If this frame dropped/cancelled bytes (including a previous pending sequence), every
+                    // deferred receipt that contributed to the dropped bytes is owed failure now.
+                    if (itemDropped) NotifyDeferred(deferred, false);
                     if (translator.HasRemotePending)
                     {
                         if (remoteSince == 0) remoteSince = now;

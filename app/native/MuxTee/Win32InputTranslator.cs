@@ -140,6 +140,8 @@ internal sealed class Win32InputTranslator
             {
                 // Over-long sequence was dropped; consume its body so nothing can reach the inner
                 // ConPTY. A final byte, CAN/SUB, or ESC ends it; ESC is reprocessed as a fresh start.
+                // Every chunk consumed here is discarded, so its receipt must never be acked ok.
+                c.Dropped = true;
                 if (b == Esc)
                 {
                     c.State = State.Ground;
@@ -287,6 +289,7 @@ internal sealed class Win32InputTranslator
         var output = new List<byte[]>();
         FlushRun(output, c);
         c.PendingHigh = '\0';
+        if (c.State == State.CsiDiscard) c.Dropped = true;
         if (c.State == State.Ground) return output;
 
         var bytes = c.Pending.ToArray();
