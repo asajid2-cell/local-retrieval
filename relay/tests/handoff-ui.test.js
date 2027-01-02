@@ -265,11 +265,15 @@ test('Keys release never queues across a disconnect and a cleared handoff stays 
       return !!(b && !b.hidden);
     });
 
-    // Drop the viewer socket: the stale notice clears immediately, and a tap while disconnected must
-    // NOT enter inputQueue (otherwise a later reconnect would flush Ctrl-\ into a session that is no
-    // longer handed off).
+    // Drop the viewer socket and tap the release in the SAME tick, before the close event has cleared
+    // handoffState: ws.close() sets readyState=CLOSING synchronously, so this exercises the actual
+    // dispatch boundary. The release must not enter inputQueue (otherwise a later reconnect would flush
+    // Ctrl-\ into a session that is no longer handed off).
     const mark = host.messages.length;
-    await page.evaluate(() => { ws.close(); });
+    await page.evaluate(() => {
+      ws.close();
+      document.querySelector('#sheetrelease').click();
+    });
     await page.waitForFunction(() => document.querySelector('#sheetrelease').hidden === true);
     await page.evaluate(() => { document.querySelector('#sheetrelease').click(); });
     await sleep(150);

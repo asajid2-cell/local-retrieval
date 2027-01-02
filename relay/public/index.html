@@ -4166,6 +4166,18 @@ const send = (t,d) => {
   if (t==='i' && typeof predictAdd==='function' && predictEligible(d) && !predictIsAlt() && !selectMode) predictAdd(d);
   return r;
 };
+// Live-socket-only control byte (HAR-64 release). Deliberately has NO inputQueue fallback: a release must
+// never outlive the handoff that authorized it by replaying 0x1c into a session after a reconnect. Returns
+// false when no socket is open at dispatch, so the caller can drop the stale notice.
+function sendLiveInput(seq){
+  if(!(ws && ws.readyState===1)) return false;
+  try{
+    if(_muxInstrOn){ try{ ws.send('x'+muxInstrPending()); }catch(e){} }
+    ws.send('i'+seq);
+    if (inputSendProbe.sink) inputSendProbe.sink.push('sent');
+    return true;
+  }catch(e){ return false; }
+}
 
 // ---- shared-window sizing (client side) ----
 // The server holds every attached client at ONE size (the narrowest active viewport by default, or a pin).
@@ -8346,13 +8358,15 @@ function wireSheet(){
       ev.preventDefault();
       if(!handoffState || handoffReleasing) return;
       // Single-flight + NON-BUFFERABLE: a release must never outlive the handoff that authorized it.
-      // With no live socket the tap does nothing (and drops the stale notice) instead of queueing 0x1c
-      // in inputQueue for a future reconnect; with a socket, disable the button BEFORE sending so a
-      // rapid second tap cannot deliver a second Ctrl-\ into the restored session.
-      if(!(ws && ws.readyState===1)){ setHandoff(null); return; }
+      // Disable the button BEFORE dispatch (a rapid second tap cannot deliver a second Ctrl-\ into the
+      // restored session), and send through the live-only path so a socket that closed at the dispatch
+      // boundary drops the stale notice instead of landing 0x1c in inputQueue for a future reconnect.
       handoffReleasing = true;
       const rel = $('#sheetrelease'); if(rel) rel.disabled = true;
-      sendRaw('\x1c'); markActive(); return;
+      clearMods();
+      if(!sendLiveInput('\x1c')){ setHandoff(null); return; }
+      sheetSection ? markActive() : keepTypingFocus();
+      return;
     }
     if(b.id==='sheetsend'){ ev.preventDefault(); Promise.resolve(sheetSend(false)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
     if(b.id==='sheetsendenter'){ ev.preventDefault(); Promise.resolve(sheetSend(true)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
