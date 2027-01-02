@@ -1,7 +1,8 @@
 # Mux app - state machines and where lag comes from
 
 Compiled 2026-12-04 against `head/grid-ownership-proof` @ `3a3bdaa` (the deployed `leaf-switch-5`);
-updated 2027-01-02 (HAR-27) against main `75dd33e` (HAR-40 PR #42 merge; status below is current).
+updated 2027-01-02 (HAR-27) against main `8d8f458` (PR #46 merge; HAR-40 runtime deployed at `75dd33e`,
+`muxd.py` sha `2C37CCE8...`; status below is current).
 Inputs: `state-machines-page.md` (12 page machines + 2 sub-machines) and `state-machines-server.md`
 (19 server machines). Evidence tags: **[M]** measured live, **[T]** traced in code with anchors, **[U]** unverified.
 
@@ -35,13 +36,14 @@ fan-out loop. The largest and least visible term is #4: keystrokes serialised be
 
 **Per-hop instrument status (2027-01-02):** **HAR-40** PR #42 (head `8e35da1`, earlier `9a4eccc`; merged
 `75dd33e`) adds per-process monotonic hop deltas, input rid correlation and muxd INSTR env/file capture;
-page+relay halves were proven live on `c064e71` (2026-12-11), while the muxd host join is merged but its
-deploy/restart and Leaf70's live baseline are still pending. **HAR-41** merged `c609fc8` and deployed in
-the muxd runtime at that merge (`muxd.py` sha `EE263F0E...` matched `c609fc8`); HAR-40 PR #42 later
-modified `muxd.py` on main `75dd33e`, so its muxd deploy/restart is still pending. Live instrumented proof is
-pending HAR-40. **HAR-42** code-runtime is complete: muxd `OwnerManifestDebouncer` (PR #12/`381060d`) and
-relay async durable path (`c064e71`, `DS:95-135`) are deployed; live proof (relay event-loop p99 + muxd
-dispatch wait during a projects write/manifest save) is pending HAR-40.
+page+relay halves were proven live on `c064e71` (2026-12-11), and the muxd runtime at `75dd33e` (`muxd.py`
+sha `2C37CCE8...`, pid 37752 healthy; `MUX_INSTRUMENT=1`) is deployed with `muxd.instr.log` capture.
+Leaf70's live baseline is pending. **HAR-41** merged `c609fc8` and was first deployed in the muxd runtime at
+that merge (`muxd.py` sha `EE263F0E...`); the later HAR-40 `75dd33e` runtime deploy (`muxd.py` sha
+`2C37CCE8...`) supersedes it. Live instrumented proof is pending HAR-40. **HAR-42** code-runtime is complete:
+muxd `OwnerManifestDebouncer` (PR #12/`381060d`) and relay async durable path (`c064e71`, `DS:95-135`) are
+deployed; live proof (relay event-loop p99 + muxd dispatch wait during a projects write/manifest save) is
+pending HAR-40.
 
 ### 1b. Attaching the phone (open / return / reconnect)
 | # | hop | bound | evidence |
@@ -107,8 +109,9 @@ weirdly" feel even after the resize bug itself is fixed.
 
 ## 3. Existing measurements (2026-12-03 client/attach pass; NOT the per-hop lag baseline)
 
-**Per-hop lag baseline: NOT YET MEASURED.** It is pending Leaf70's capture after HAR-40 PR #42 (`75dd33e`,
-head `8e35da1`; earlier `9a4eccc`) is deployed with `MUX_INSTRUMENT` and the muxd daemon is restarted.
+**Per-hop lag baseline: NOT YET MEASURED.** HAR-40 PR #42 (`75dd33e`, head `8e35da1`; earlier `9a4eccc`) is
+deployed in the muxd runtime (`muxd.py` sha `2C37CCE8...`, pid 37752 healthy; `MUX_INSTRUMENT=1`,
+`muxd.instr.log` capture present); Leaf70's live baseline capture is still pending.
 Do not cite the numbers below - or any partial probe - as that baseline. A partial relay-hop-only probe
 on main `c064e71` (2026-12-11, page `?instr=1`) gave one attach relay-to-first-output 12.5 / 39.2 ms and
 input `relayReceiveToDispatchMs` p50 0.30 / p95 0.44 / p99 0.46 / max 0.67 ms over n=37; it covers only the
@@ -138,15 +141,16 @@ after the HAR-40 deploy.
    (https://github.com/asajid2-cell/local-retrieval/pull/42, branch `worktree-har-40-muxd-instr`; current head
    `8e35da1e401bc1bb53695c2ee20fb85d19bfecec`, earlier `9a4eccc061bdc225b114d1d79b19a1ddf1034b03`; merged main
    `75dd33e` on 2027-01-02). Page+relay halves proven live on `c064e71` (2026-12-11); muxd host rid join +
-   `MUX_INSTRUMENT` env-file/file-log capture are merged; muxd deploy/restart and Leaf70's baseline capture
-   are still pending. **Baseline is NOT yet measured.**
+   `MUX_INSTRUMENT` env-file/file-log capture are merged and deployed at `75dd33e` (`muxd.py` sha `2C37CCE8...`,
+   pid 37752 healthy; `MUX_INSTRUMENT=1`). Leaf70's baseline capture is still pending. **Baseline is NOT yet
+   measured.**
 2. **HAR-41 — decouple the muxd serial dispatch loop (M10).** Give muxd a non-blocking / per-session input
    lane so a slow handler cannot hold another session's input (input off the serial `async for`, per-session
    writer/priority queue). Prove: p99 `t_handler_start - t_ws_recv` (local monotonic) on session A while B
    does an 800 KB attach or stalled tee/kill; target **< 5 ms p99** on A and mobile p95 keystroke RTT < 250 ms.
    **Status:** PR #36 merged `c609fc8` and deployed in the muxd runtime at that merge (`muxd.py` sha
-   `EE263F0E...` matched `c609fc8`); HAR-40 PR #42 later modified `muxd.py` on main `75dd33e`, so its
-   deploy/restart is still pending; live instrumented proof pending HAR-40.
+   `EE263F0E...` matched `c609fc8`); the later HAR-40 runtime deploy at `75dd33e` (`muxd.py` sha `2C37CCE8...`,
+   pid 37752 healthy) supersedes it; live instrumented proof pending HAR-40 baseline.
 3. **HAR-42 — remove sync fsyncs from hot loops (M11/M16 owner loop + M19 relay projects fsync).** Owner
    `size`/`sizeAck`/`child`/`activity`: schedule/debounce manifest saves off the read loop, coalescing bursts
    and flushing in `finally`; relay projects store: async durable write with `.bak` recovery parity, per-file
@@ -154,8 +158,9 @@ after the HAR-40 deploy.
    sync path); measure relay event-loop delay p99 and muxd dispatch wait during a projects write/manifest save
    (HAR-40 instrument). **Status:** code-runtime complete (both halves merged and deployed: muxd
    `OwnerManifestDebouncer` PR #12/`381060d`; relay `c064e71` `durableJsonWriteAsync` + per-file chains +
-   dedupe). Live proof pending HAR-40. Residual M19 sync `writeJsonState` sites (attention, commands,
-   transcripts, uploads meta, pins, rename intents) remain on the relay loop.
+   dedupe; HAR-40 runtime at `75dd33e`, `muxd.py` sha `2C37CCE8...`). Live proof pending HAR-40 baseline.
+   Residual M19 sync `writeJsonState` sites (attention, commands, transcripts, uploads meta, pins, rename intents)
+   remain on the relay loop.
 4. **Decouple grid settlement and liveness from the 5 s `sessions` cadence (M12/M1).** Give the grid tick its
    own 250 ms timer and add a relay-side `gridReq` timeout; add pong-based host liveness and a `bufferedAmount`
    check toward muxd. Prove: time take->commit end to end p50/p95 (< 1 s target); wedge muxd and show a banner
@@ -178,7 +183,8 @@ after the HAR-40 deploy.
 ## 5. Unknowns that must be measured before ranking is final
 
 - muxd dispatch-queue wait distribution under real multi-session load: **not measured**; HAR-40 PR #42
-  (`75dd33e`) makes it capturable after muxd deploy/restart; Leaf70's live baseline is pending.
+  (`75dd33e`) is deployed in the muxd runtime (`muxd.py` sha `2C37CCE8...`, pid 37752 healthy); Leaf70's
+  live baseline is pending.
 - `state_lock` hold time and manifest size on the live box (intents count, disk latency): **not measured**;
   HAR-42's `OwnerManifestDebouncer` removes the owner-loop save from the hot path in code/runtime, and live
   proof is pending HAR-40.
@@ -189,5 +195,5 @@ after the HAR-40 deploy.
 - Relay M19 remaining sync stores' live p99 event-loop block and the residual `writeJsonState` cost after the
   projects store moved to async (pending HAR-40 proof).
 
-The HAR-40 instrument is merged on main (PR #42) and pending muxd deploy/restart plus Leaf70's baseline; until
-then every per-hop number and the ranking above remain provisional.
+The HAR-40 instrument is merged on main (PR #42) and deployed in the muxd runtime at `75dd33e`; Leaf70's
+baseline is pending; until then every per-hop number and the ranking above remain provisional.
