@@ -336,6 +336,36 @@ test('retention caps retained events and chars; oldest trim happens at bottom an
   assert.equal(c.chars, 1);
 });
 
+test('load-earlier at the retention cap keeps the fetched older page visible until trimming at bottom', async () => {
+  const { controller, fetchKit, setBottom } = makeController();
+  controller.activate('A');
+  const e = controller.entry('A');
+  controller.appendEvents(e, Array.from({ length: 1000 }, (_, i) => ({ id: 'e' + i, role: 'user', text: 'x' })), { atBottom: true });
+  e.status = 'ready'; e.streamKey = 'root|leaf1'; e.fileId = 'gen-1';
+  e.startOffset = 5000; e.startAnchor = 'sa-top'; e.endOffset = 6000; e.hasOlder = true;
+  assert.equal(e.events.length, 1000);
+  fetchKit.calls.length = 0;
+  setBottom(false);
+  controller.loadEarlier('A');
+  assert.equal(fetchKit.calls.length, 1);
+  fetchKit.calls[0].resolve(base({
+    events: Array.from({ length: 5 }, (_, i) => ({ id: 'old' + i, role: 'assistant', text: 'older' })),
+    startOffset: 4900, startAnchor: 'sa-old', hasOlder: true, endOffset: 6000,
+  }));
+  await e.olderPromise;
+  assert.deepEqual(Array.from(e.events.slice(0, 5), x => x.id), ['old0', 'old1', 'old2', 'old3', 'old4'],
+    'fetched older page stays at the front instead of being discarded by a front trim');
+  assert.equal(e.events.length, 1005);
+  assert.equal(e.startOffset, 4900);
+  assert.equal(e.trimPending, true);
+  assert.equal(controller.trimAtBottom('A'), 0, 'trim stays deferred while scrolled up');
+  setBottom(true);
+  assert.equal(controller.trimAtBottom('A'), 5);
+  assert.equal(e.events.length, 1000);
+  assert.equal(e.events[0].id, 'e0');
+  assert.equal(e.trimPending, false);
+});
+
 test('same-session reconnect reconciles immediately from saved cursor and bypasses load backoff', async () => {
   const { controller, fetchKit, events } = makeController();
   controller.load('A');

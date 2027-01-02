@@ -480,12 +480,14 @@
     }
     if (additions.length) entry.events = additions.concat(entry.events);
     entry.chars = countEventChars(entry.events);
-    var dropped = trimEvents(entry, {
-      maxEvents: opts.maxEvents || ATTACH_MAX_EVENTS,
-      maxChars: opts.maxChars || ATTACH_MAX_CHARS,
-      hasOlder: !!opts.hasOlder,
-    });
-    return { added: additions.length, dropped: dropped };
+    var maxEvents = opts.maxEvents || ATTACH_MAX_EVENTS;
+    var maxChars = opts.maxChars || ATTACH_MAX_CHARS;
+    var over = entry.events.length > maxEvents || entry.chars > maxChars;
+    // Never front-trim an older page just fetched: the events are at the front (oldest), so trimming
+    // here would silently discard the page while loadEarlier advances its cursor past them. Defer the
+    // trim until the reader is back at the bottom, matching the scrolled-up append rule.
+    entry.trimPending = over;
+    return { added: additions.length, dropped: 0 };
   }
 
   // Apply a fresh tail snapshot (initial load, reset or leaf replacement). Callers fenced by the
