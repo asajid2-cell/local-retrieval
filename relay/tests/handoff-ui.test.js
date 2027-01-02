@@ -201,15 +201,31 @@ test('mobile Keys: release control is dedicated to handoff and sends exactly 0x1
     assert.ok(shown.left >= -0.5 && shown.right <= 360.5, `release control fits 360px: ${JSON.stringify(shown)}`);
     assert.equal(shown.hit, true, 'release control is hittable');
 
-    // Dedicated release tap: exactly one input frame carrying only 0x1c.
+    // Dedicated release tap is SINGLE-FLIGHT: a rapid double tap before the host clears the handoff
+    // must send exactly one input frame carrying only 0x1c, and the control disables itself meanwhile.
     let mark = host.messages.length;
-    await page.locator('#sheetrelease').tap();
+    await page.evaluate(() => {
+      const b = document.querySelector('#sheetrelease');
+      b.click(); b.click();
+    });
+    await page.waitForFunction(() => document.querySelector('#sheetrelease').disabled === true);
     const released = await waitFor(() => {
       const got = inputSince(host, mark);
       return got.length ? got : null;
     }, 'release input');
-    assert.deepEqual(released, ['\x1c'], `release must send exactly Ctrl-\\ (0x1c), got ${JSON.stringify(released)}`);
-    assert.equal(released.join('').includes('\x1b'), false, 'release must not send Esc or a CSI-u Escape');
+    await sleep(250);
+    const afterDouble = inputSince(host, mark);
+    assert.deepEqual(afterDouble, ['\x1c'], `double tap must send exactly one Ctrl-\\ (0x1c), got ${JSON.stringify(afterDouble)}`);
+    assert.equal(afterDouble.join('').includes('\x1b'), false, 'release must not send Esc or a CSI-u Escape');
+
+    // A heartbeat re-sending the SAME active notice must not re-arm the release while it is in flight.
+    host.sendOutput(SESSION, makeSequence({
+      v: 1, gen: 2, cols: 80, rows: 30, els: [],
+      handoff: { active: true, label: '#5 probe', releaseKey: 'Ctrl-\\' },
+    }).toString('latin1'));
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => document.querySelector('#sheetrelease').disabled), true,
+      'a heartbeat must not re-arm the single-flight release');
 
     // The Esc core key stays separate: it must never send 0x1c.
     mark = host.messages.length;
@@ -220,11 +236,65 @@ test('mobile Keys: release control is dedicated to handoff and sends exactly 0x1
     }, 'Esc input');
     assert.equal(escaped.join('').includes('\x1c'), false, 'Esc must remain its own control, not the release byte');
 
-    // Clearing the handoff hides the release control again.
-    host.sendOutput(SESSION, makeSequence({ v: 1, gen: 2, cols: 80, rows: 30, els: [] }).toString('latin1'));
+    // Clearing the handoff hides the release control again and re-arms it for the next leaf.
+    host.sendOutput(SESSION, makeSequence({ v: 1, gen: 3, cols: 80, rows: 30, els: [] }).toString('latin1'));
     await page.waitForFunction(() => {
       const b = document.querySelector('#sheetrelease');
-      return !!(b && b.hidden);
+      return !!(b && b.hidden && !b.disabled);
+    });
+  });
+});
+
+test('Keys release never queues across a disconnect and a cleared handoff stays cleared on reconnect', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withPage(t, {
+    viewport: { width: 360, height: 740 }, screen: { width: 360, height: 740 },
+    isMobile: true, hasTouch: true, deviceScaleFactor: 2,
+  }, async ({ host, page }) => {
+    await page.evaluate(() => sheetShow('keys'));
+    await page.waitForFunction(() => document.getElementById('app').classList.contains('sheet-open'));
+
+    const handoffFrame = gen => makeSequence({
+      v: 1, gen, cols: 80, rows: 30, els: [],
+      handoff: { active: true, label: '#5 probe', releaseKey: 'Ctrl-\\' },
+    }).toString('latin1');
+
+    host.sendOutput(SESSION, handoffFrame(1));
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#sheetrelease');
+      return !!(b && !b.hidden);
+    });
+
+    // Drop the viewer socket: the stale notice clears immediately, and a tap while disconnected must
+    // NOT enter inputQueue (otherwise a later reconnect would flush Ctrl-\ into a session that is no
+    // longer handed off).
+    const mark = host.messages.length;
+    await page.evaluate(() => { ws.close(); });
+    await page.waitForFunction(() => document.querySelector('#sheetrelease').hidden === true);
+    await page.evaluate(() => { document.querySelector('#sheetrelease').click(); });
+    await sleep(150);
+    assert.deepEqual(inputSince(host, mark), [], 'a release tapped while disconnected must not be queued');
+
+    // The handoff clears while this viewer is away, then the page attaches again.
+    host.sendOutput(SESSION, makeSequence({ v: 1, gen: 2, cols: 80, rows: 30, els: [] }).toString('latin1'));
+    await sleep(150);
+    await page.evaluate(n => connect(n), SESSION);
+    await page.waitForFunction(() => ws && ws.readyState === 1);
+    await sleep(300);
+    const afterReconnect = await page.evaluate(() => {
+      const pill = document.querySelector('#handoff');
+      const b = document.querySelector('#sheetrelease');
+      return { pillHidden: !!pill.hidden, buttonHidden: !!b.hidden, buttonDisabled: !!b.disabled };
+    });
+    assert.equal(afterReconnect.pillHidden, true, 'a cleared handoff must not resurrect the pill on reconnect');
+    assert.equal(afterReconnect.buttonHidden, true, 'a cleared handoff must not resurrect the release button');
+    assert.deepEqual(inputSince(host, mark), [], 'reconnect must not flush any queued release byte');
+
+    // A fresh leaf handoff after the reconnect arms the control again.
+    host.sendOutput(SESSION, handoffFrame(3));
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#sheetrelease');
+      return !!(b && !b.hidden && !b.disabled);
     });
   });
 });

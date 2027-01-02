@@ -348,6 +348,7 @@
   .shscroll .key { height:46px; font-size:15px; }
   .shhint { margin:0; color:var(--muted); font-size:12px; line-height:1.35; }
   .shexpand { width:100%; height:48px; border-radius:var(--r-m); border:1px solid var(--rose); background:var(--rose-dim); color:var(--rose); font:600 14px/1 inherit; cursor:pointer; }
+  #sheetrelease:disabled { opacity:.55; cursor:default; }
   /* KEYBOARD-UP: a phone typing on the soft keyboard has no room for the sheet's header and key rows. Only
      the composer row stays, so the terminal gets the rest of the sheet's height back (columns unchanged). */
   html.kb-open #actionsheet #sheetgrab, html.kb-open #actionsheet .sheet-head,
@@ -4621,6 +4622,7 @@ function alignTerminalSurface(){
 // relay forwards the map as an E frame; the viewer reads ONLY that one field and shows the release pill.
 // No overlay widgets or hit boxes are rebuilt (P1-2 removed them; see element-map-viewer.test.js).
 let handoffState = null;
+let handoffReleasing = false;
 function handoffText(h){
   const who = h.label ? ('Leaf ' + h.label) : 'Leaf';
   return who + ' owns terminal \u2014 ' + (h.releaseKey || 'Ctrl-\\') + ' to return';
@@ -4628,16 +4630,23 @@ function handoffText(h){
 function setHandoff(h){
   const valid = !!(h && h.active === true && typeof h.releaseKey === 'string' && h.releaseKey
     && (h.label === undefined || typeof h.label === 'string'));
-  handoffState = valid ? { label: h.label || '', releaseKey: h.releaseKey } : null;
+  const next = valid ? { label: h.label || '', releaseKey: h.releaseKey } : null;
+  // A release is single-flight: once submitted, the control stays disabled until the host clears the
+  // handoff (or the attach restarts). A heartbeat re-sending the same active notice must NOT re-arm it,
+  // or a second tap would send another Ctrl-\ into the session the first one already restored.
+  if(!next || !handoffState) handoffReleasing = false;
+  handoffState = next;
   const pill = $('#handoff');
   if(pill){
-    pill.textContent = handoffState ? handoffText(handoffState) : '';
+    const text = handoffState ? handoffText(handoffState) : '';
+    if(pill.textContent !== text) pill.textContent = text;   // no noisy live-region churn on heartbeats
     pill.hidden = !handoffState;
   }
   const host = $('#term'); if(host) host.classList.toggle('handoff-on', !!handoffState);
   // The Keys-sheet release button exists only while a leaf actually owns the terminal: Ctrl-\ is FS/SIGQUIT
   // in a normal shell, so a control that sends it must not be reachable when there is nothing to leave.
-  const rel = $('#sheetrelease'); if(rel) rel.hidden = !handoffState;
+  const rel = $('#sheetrelease');
+  if(rel){ rel.hidden = !handoffState; rel.disabled = handoffReleasing; }
 }
 function onControl(s){
   // 'E' is the element-map channel (OSC 21338). The overlay it used to feed is gone (P1-2), so the frame
@@ -8335,7 +8344,14 @@ function wireSheet(){
       // HAR-64: dedicated leaf release, its own tap and its own byte (0x1c), never the Esc path
       // (HAR-54's Kitty-aware CSI 27 u). Only live while the element map reports an active handoff.
       ev.preventDefault();
-      if(!handoffState) return;
+      if(!handoffState || handoffReleasing) return;
+      // Single-flight + NON-BUFFERABLE: a release must never outlive the handoff that authorized it.
+      // With no live socket the tap does nothing (and drops the stale notice) instead of queueing 0x1c
+      // in inputQueue for a future reconnect; with a socket, disable the button BEFORE sending so a
+      // rapid second tap cannot deliver a second Ctrl-\ into the restored session.
+      if(!(ws && ws.readyState===1)){ setHandoff(null); return; }
+      handoffReleasing = true;
+      const rel = $('#sheetrelease'); if(rel) rel.disabled = true;
       sendRaw('\x1c'); markActive(); return;
     }
     if(b.id==='sheetsend'){ ev.preventDefault(); Promise.resolve(sheetSend(false)).catch(e=>flash('Send failed: '+(e&&e.message||e))); return; }
