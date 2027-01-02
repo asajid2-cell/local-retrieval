@@ -257,6 +257,101 @@ class MuxdStateTests(unittest.TestCase):
         plain = b"no probes here\x1b[?1000h"
         self.assertIs(muxd.strip_replay_dsr(plain), plain)
 
+    def test_terminal_replay_state_tracks_kitty_keyboard_stack_and_prefix(self):
+        state = muxd.TerminalReplayState()
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (0, []))
+        self.assertEqual(state.prefix(), b"")
+        # Gateway enable: CSI > 1 u pushes the previous flags (0) and sets 1 (disambiguate escapes).
+        state.ingest(b"x\x1b[>1u")
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (1, [0]))
+        self.assertEqual(state.prefix(), b"\x1b[<999u\x1b[=0u\x1b[>1u",
+                         "the prefix must reset first, then set base flags and rebuild exact depth")
+        # Reassert pair CSI <u + CSI >1u stays depth 1 (pop then push), not depth 2.
+        state.ingest(b"\x1b[<u\x1b[>1u")
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (1, [0]))
+        # Default pop (no param) pops 1; popping past the bottom resets flags to 0.
+        state.ingest(b"\x1b[<u")
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (0, []))
+        state.ingest(b"\x1b[>1u\x1b[<99u")
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (0, []))
+        # Nested pushes and "pop n" restore the right depth/flags.
+        state.ingest(b"\x1b[>2u\x1b[>17u")
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (17, [0, 2]))
+        self.assertEqual(state.prefix(), b"\x1b[<999u\x1b[=0u\x1b[>2u\x1b[>17u")
+        state.ingest(b"\x1b[<2u")
+        self.assertEqual((state.kitty_flags, state.kitty_stack), (0, []))
+        # Split sequence across chunks, and a sequence already consumed in the carried tail is NOT
+        # re-applied (push is not idempotent).
+        split = muxd.TerminalReplayState()
+        split.ingest(b"\x1b[>")
+        self.assertEqual(split.kitty_flags, 0)
+        split.ingest(b"1u")
+        self.assertEqual((split.kitty_flags, split.kitty_stack), (1, [0]))
+        split.ingest(b"plain trailing bytes")
+        self.assertEqual(split.kitty_stack, [0], "a tail-rescanned push grew the stack twice")
+        # CSI = flags ; mode u: 1 set (default), 2 OR/add, 3 clear/remove.
+        setter = muxd.TerminalReplayState()
+        setter.ingest(b"\x1b[=6u")
+        self.assertEqual(setter.kitty_flags, 6)
+        setter.ingest(b"\x1b[=1;2u")
+        self.assertEqual(setter.kitty_flags, 7)
+        setter.ingest(b"\x1b[=4;3u")
+        self.assertEqual(setter.kitty_flags, 3)
+        self.assertEqual(setter.kitty_stack, [], "CSI = set must not push the stack")
+        self.assertEqual(setter.prefix(), b"\x1b[<999u\x1b[=3u")
+        # A nonzero base saved flags: set 1 then push 4 must rebuild as set 1 (+ push 4), not two pushes
+        # (two pushes would put an artificial 0 under the 1 and change the stack depth).
+        base = muxd.TerminalReplayState()
+        base.ingest(b"\x1b[=1u\x1b[>4u")
+        self.assertEqual((base.kitty_flags, base.kitty_stack), (4, [1]))
+        self.assertEqual(base.prefix(), b"\x1b[<999u\x1b[=1u\x1b[>4u")
+        base.ingest(b"\x1b[<u")
+        self.assertEqual((base.kitty_flags, base.kitty_stack), (1, []))
+        self.assertEqual(base.prefix(), b"\x1b[<999u\x1b[=1u")
+        # Stack depth is capped (64) so a long-lived push spray cannot defeat the viewer's <999 pop reset.
+        capped = muxd.TerminalReplayState()
+        capped.ingest(b"\x1b[>1u" * 1000)
+        self.assertEqual((capped.kitty_flags, len(capped.kitty_stack)), (1, 64))
+        self.assertTrue(capped.prefix().startswith(b"\x1b[<999u\x1b[=1u"))
+
+    def test_strip_replay_kitty_removes_only_kitty_state_sequences(self):
+        mixed = (b"a\x1b[>1ub\x1b[<uc\x1b[=4;2ud"
+                 b"\x1b[?1049h\x1b[?u\x1b[>0q\x1b[1u"
+                 b"tail\x1b[<2ue")
+        self.assertEqual(
+            muxd.strip_replay_kitty(mixed),
+            b"abcd\x1b[?1049h\x1b[?u\x1b[>0q\x1b[1utail" + b"e",
+            "kitty state sequences must leave the body; DECSET/queries/other CSI stay for their own passes",
+        )
+        plain = b"no kitty state\x1b[?1049h"
+        self.assertIs(muxd.strip_replay_kitty(plain), plain)
+
+    def test_scrollback_strips_historical_kitty_push_and_prefix_rebuilds_it(self):
+        loop = asyncio.new_event_loop()
+        try:
+            session = muxd.Session(
+                "kitty-replay-session",
+                "",
+                r"Z:\tmp",
+                100,
+                30,
+                loop,
+                asyncio.Queue(),
+                spawn_now=False,
+            )
+            history = b"\x1b[>1uFRAME\x1b[<u\x1b[>1u"
+            session.replay_state.ingest(history)
+            session._append_ring(history)
+            replay = session.scrollback()
+        finally:
+            loop.close()
+        prefix = b"\x1b[<999u\x1b[=0u\x1b[>1u"
+        self.assertTrue(replay.startswith(prefix), "prefix must carry the live kitty stack")
+        self.assertEqual(replay[len(prefix):], b"FRAME",
+                         "the historical push/pop must not replay into the body after the prefix")
+        self.assertEqual(replay.count(b"\x1b[>1u"), 1,
+                         "exactly one push (the prefix's current flags), not the historical ones too")
+
     def test_scrollback_drops_historical_probe_queries_but_keeps_modes_and_text(self):
         loop = asyncio.new_event_loop()
         try:
@@ -299,8 +394,11 @@ class MuxdStateTests(unittest.TestCase):
             b"\x1b]11;?\x07", b"\x1b]10;?\x1b\\",     # OSC colour queries (BEL / ST)
             b"\x1b]12;?\x07", b"\x1b]4;?\x07",
         ]
-        modes = b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[>1u"   # >1u is kitty PUSH flags: a mode set
-        parts, expected = [modes], [modes]
+        # DECSETs stay in the body; the kitty PUSH is a stack push (not idempotent), so history drops it
+        # and TerminalReplayState.prefix() rebuilds the live stack instead.
+        modes_in_body = b"\x1b[?1049h\x1b[?1000h\x1b[?1006h"
+        modes = modes_in_body + b"\x1b[>1u"
+        parts, expected = [modes], [modes_in_body]
         for i, q in enumerate(queries):
             line = f"line {i}\r\n".encode()
             parts += [line, q]

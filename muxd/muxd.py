@@ -1613,6 +1613,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)
 STALE_CSI_RE = re.compile(r"\[[0-?]*[ -/]*[@-~]")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 PRIVATE_MODE_RE = re.compile(br"\x1b\[\?([0-9;]+)([hl])")
+# Kitty keyboard protocol state changes: CSI > flags u (push), CSI < n u (pop, default 1), and
+# CSI = flags ; mode u (1 set / 2 OR / 3 clear). CSI ? u is the app's query and is stripped as a query.
+KITTY_KEYBOARD_RE = re.compile(br"\x1b\[([><=])([0-9;]*)u")
 # Terminal QUERIES: requests an app writes to its pty that a terminal is expected to ANSWER. They
 # render nothing, but a replay carries them forward to a viewer that attaches later, which answers
 # them on behalf of a terminal that is long gone - and the answers land on whatever app is running
@@ -1673,6 +1676,19 @@ def strip_replay_dsr(data):
     if not any(marker in data for marker in _REPLAY_QUERY_MARKERS):
         return data
     return REPLAY_QUERY_RE.sub(b"", data)
+
+
+def strip_replay_kitty(data):
+    """Drop historical Kitty keyboard STATE sequences from a replay body.
+
+    Unlike a DEC private mode set, a Kitty keyboard push (CSI > flags u) is NOT idempotent: it is a
+    stack push. Replaying a historical push after TerminalReplayState.prefix() has already rebuilt the
+    authoritative stack would grow the viewer's stack (and a historical pop could undo the current
+    state). The sequences render nothing, so history drops them and the prefix carries the live stack.
+    """
+    if b"\x1b[" not in data or not KITTY_KEYBOARD_RE.search(data):
+        return data
+    return KITTY_KEYBOARD_RE.sub(b"", data)
 
 
 # OSC 21338 is the gateway's terminal element map: a full, base64url JSON map re-sent every 10 s with
@@ -3319,9 +3335,45 @@ class TerminalReplayState:
         self._scan_tail = b""
         self.private_modes = set()
         self.cursor_visible = None
+        # Kitty keyboard protocol stack: saved flag sets bottom -> top, current flags in kitty_flags.
+        self.kitty_stack = []
+        self.kitty_flags = 0
+
+    def _apply_kitty(self, kind, params):
+        parts = []
+        for raw in params.split(b";"):
+            try:
+                parts.append(int(raw) if raw else None)
+            except ValueError:
+                parts.append(None)
+        if kind == b">":
+            flags = parts[0] if parts and parts[0] is not None else 0
+            self.kitty_stack.append(self.kitty_flags)
+            if len(self.kitty_stack) > 64:
+                self.kitty_stack.pop(0)
+            self.kitty_flags = flags
+        elif kind == b"<":
+            n = parts[0] if parts and parts[0] is not None else 1
+            while n > 0:
+                if self.kitty_stack:
+                    self.kitty_flags = self.kitty_stack.pop()
+                else:
+                    self.kitty_flags = 0
+                    break
+                n -= 1
+        elif kind == b"=":
+            flags = parts[0] if parts and parts[0] is not None else 0
+            mode = parts[1] if len(parts) > 1 and parts[1] is not None else 1
+            if mode == 2:
+                self.kitty_flags |= flags
+            elif mode == 3:
+                self.kitty_flags &= ~flags
+            else:
+                self.kitty_flags = flags
 
     def ingest(self, data):
         with self._lock:
+            prev_len = len(self._scan_tail)
             scan = self._scan_tail + bytes(data or b"")
             for match in PRIVATE_MODE_RE.finditer(scan):
                 enabled = match.group(2) == b"h"
@@ -3337,17 +3389,40 @@ class TerminalReplayState:
                             self.private_modes.add(mode)
                         else:
                             self.private_modes.discard(mode)
+            # Kitty push/pop is NOT idempotent: only sequences whose final byte landed in the NEW data
+            # are applied, so re-scanning the carried tail never double-pushes.
+            for match in KITTY_KEYBOARD_RE.finditer(scan):
+                if match.end() <= prev_len:
+                    continue
+                self._apply_kitty(match.group(1), match.group(2))
             self._scan_tail = scan[-64:]
 
     def prefix(self):
         with self._lock:
             cursor_visible = self.cursor_visible
             private_modes = tuple(sorted(self.private_modes))
+            kitty_stack = list(self.kitty_stack)
+            kitty_flags = self.kitty_flags
         out = []
         if cursor_visible is not None:
             out.append(b"\x1b[?25" + (b"h" if cursor_visible else b"l"))
         for mode in private_modes:
             out.append(f"\x1b[?{mode}h".encode("ascii"))
+        # Rebuild the exact Kitty stack in the viewer. A repair/repaint can land on a client that already
+        # holds an older stack, so FIRST reset past the bottom of that stack (a pop beyond depth clears it
+        # per the protocol); otherwise an old saved entry could survive under the rebuilt state and a
+        # later pop would restore the wrong flags. The saved stack's bottom entry is the flags value that
+        # was current before the first push: set it with CSI = without pushing (a push would add an
+        # artificial zero entry below it), then push every following saved entry, then the current flags.
+        if kitty_stack or kitty_flags:
+            out.append(b"\x1b[<999u")
+        if kitty_stack:
+            out.append(f"\x1b[={kitty_stack[0]}u".encode("ascii"))
+            for saved in kitty_stack[1:]:
+                out.append(f"\x1b[>{saved}u".encode("ascii"))
+            out.append(f"\x1b[>{kitty_flags}u".encode("ascii"))
+        elif kitty_flags:
+            out.append(f"\x1b[={kitty_flags}u".encode("ascii"))
         return b"".join(out)
 
 
@@ -3707,7 +3782,7 @@ class Session:
         for b in reversed(self._ring_snapshot()):
             out.append(b); n += len(b)
             if n >= limit: break
-        return self.replay_state.prefix() + strip_replay_dsr(b"".join(reversed(out)))
+        return self.replay_state.prefix() + strip_replay_kitty(strip_replay_dsr(b"".join(reversed(out))))
 
     def scrollback_view(self, limit=SB_SEND):
         """The replay plus its positional cut: `pos`/`start` in the forwarded-raw coordinate.
@@ -3759,7 +3834,7 @@ class Session:
                             break
                     if start is None or start > pos:
                         start = pos
-        return {"d": self.replay_state.prefix() + strip_replay_dsr(body),
+        return {"d": self.replay_state.prefix() + strip_replay_kitty(strip_replay_dsr(body)),
                 "pos": pos, "start": start, "resync": resync}
 
     def tail_text(self, nbytes=1600, lines=0):
@@ -3996,7 +4071,7 @@ class OwnerSession:
         for b in reversed(self._ring_snapshot()):
             out.append(b); n += len(b)
             if n >= limit: break
-        return self.replay_state.prefix() + strip_replay_dsr(b"".join(reversed(out)))
+        return self.replay_state.prefix() + strip_replay_kitty(strip_replay_dsr(b"".join(reversed(out))))
 
     def scrollback_view(self, limit=SB_SEND):
         """The replay plus its positional cut: `pos`/`start` in the forwarded-raw coordinate.
@@ -4048,7 +4123,7 @@ class OwnerSession:
                             break
                     if start is None or start > pos:
                         start = pos
-        return {"d": self.replay_state.prefix() + strip_replay_dsr(body),
+        return {"d": self.replay_state.prefix() + strip_replay_kitty(strip_replay_dsr(body)),
                 "pos": pos, "start": start, "resync": resync}
 
     def tail_text(self, nbytes=1600, lines=0):

@@ -210,3 +210,64 @@ test('reattach paints a compact snapshot, not the byte log, over the real host l
   first.close();
   second.close();
 });
+
+// HAR-54: a serialized screen carries cells, not terminal modes. A pane that enabled the Kitty keyboard
+// protocol (the Gateway pushes CSI >1u) while its screen was seeded must reach each later viewer with
+// that state painted alongside the snapshot, even though no kitty sequence is in the live output window.
+test('a snapshot attach carries Kitty keyboard state that lived only in the seeded history', async t => {
+  const h = new RelayHarness();
+  await h.start();
+  t.after(async () => h.stop());
+  const session = { name: 'sm-kitty', alive: true, created: 1000, lastOut: 1000, cols: COLS, rows: ROWS, hasCommand: false, shellOnly: true, ready: true, kind: 'shell', sessionId: '', aliases: [] };
+  const host = await h.connectHost([session]);
+  t.after(() => host.close());
+
+  // The enabling sequence is at the START of history; the live window that follows contains none.
+  let log = '\x1b[>1u\x1b[?1004h\r\n';
+  for (let i = 0; i < 400; i++) log += `history line ${String(i).padStart(4, '0')}\r\n`;
+  log += 'KITTY_SCREEN_LINE\r\n';
+
+  const first = new WebSocket(`ws://127.0.0.1:${h.port}/ws?session=sm-kitty&cols=${COLS}&rows=${ROWS}`);
+  const firstWire = [];
+  const firstText = [];
+  first.on('message', (raw, isBinary) => {
+    if (isBinary) firstWire.push(Buffer.from(raw));
+    else firstText.push(raw.toString());
+  });
+  await once(first, 'open');
+  const sbOne = await host.waitFor(m => m.t === 'sb' && m.s === 'sm-kitty', 'scrollback request');
+  const firstPainted = waitForWsText(first, /KITTY_SCREEN_LINE/, 'first viewer painted');
+  host.sendScrollback('sm-kitty', log, sbOne);
+  assert.match(await firstPainted, /KITTY_SCREEN_LINE/);
+  await new Promise(r => setTimeout(r, 80));
+
+  // Like the browser, terminal output must come in BINARY frames; a text frame (e.g. the kitty prefix sent
+  // as a JS string) is routed to the control handler and dropped, never reaching the terminal parser.
+  assert.doesNotMatch(firstText.join(''), /\[999u|\[=0u|\[>1u/,
+    'kitty state was sent as a TEXT frame; the browser would drop it as control');
+  const firstAll = Buffer.concat(firstWire).toString('latin1');
+  assert.match(firstAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/, 'first snapshot must paint BINARY reset + kitty stack');
+  assert.ok(firstAll.indexOf('\x1b[<999u\x1b[=0u\x1b[>1u') < firstAll.indexOf('KITTY_SCREEN_LINE'),
+    'kitty prefix precedes the serialized screen');
+
+  // Live output after the seed carries no kitty bytes; a warm second attach must still learn the state.
+  host.sendOutput('sm-kitty', 'LIVE_LINE_NO_KITTY\r\n');
+  const second = new WebSocket(`ws://127.0.0.1:${h.port}/ws?session=sm-kitty&cols=${COLS}&rows=${ROWS}`);
+  const secondWire = [];
+  const secondText = [];
+  second.on('message', (raw, isBinary) => {
+    if (isBinary) secondWire.push(Buffer.from(raw));
+    else secondText.push(raw.toString());
+  });
+  await once(second, 'open');
+  const secondPainted = waitForWsText(second, /KITTY_SCREEN_LINE/, 'second viewer painted from warm snapshot');
+  assert.match(await secondPainted, /KITTY_SCREEN_LINE/);
+  assert.doesNotMatch(secondText.join(''), /\[999u|\[=0u|\[>1u/,
+    'warm kitty state was sent as a TEXT frame; the browser would drop it as control');
+  const secondAll = Buffer.concat(secondWire).toString('latin1');
+  assert.match(secondAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/,
+    'warm snapshot must still carry the reset + kitty state from the model, not from live output');
+  first.close();
+  second.close();
+  screenModel.dispose('sm-kitty');
+});
