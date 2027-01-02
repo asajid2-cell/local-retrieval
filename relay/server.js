@@ -4520,7 +4520,8 @@ wssHost.on('connection', (ws, req) => {
         const host = hostSessions.get(n);
         // muxd reports its current epoch with the refusal; the session list may be older than that.
         const hostEpoch = Number.isSafeInteger(Number(m.gridEpoch)) ? Number(m.gridEpoch) : 0;
-        const epoch = Math.max(hostEpoch, (host && host.gridEpoch) | 0) + 1;
+        const epoch = Math.max(hostEpoch, Number(st.gridEpochSeq) || 0, Number(host && host.gridEpoch) || 0) + 1;
+        st.gridEpochSeq = epoch;
         const retry = { ...req, epoch, retried: true };
         st.gridReq = retry;
         armGridAckTimeout(n, st, retry);
@@ -5739,13 +5740,22 @@ function recompute(name) {
 }
 // A teed tab's grid is not the relay's to paint: a pin is a REQUEST to muxd, which asks the tee and
 // publishes the committed geometry only after the tee's ack. Until then every viewer keeps the old grid.
+// Epochs are strictly increasing per session (not re-derived from the last committed one): a timed-out
+// request's late ack carries its own epoch and must be attributable to that exact request, never to a
+// later device's take that happened to reuse the same number (HAR-77 review R2).
+function nextGridEpoch(st, host) {
+  const committed = Number(host && host.gridEpoch) || 0;
+  const epoch = Math.max(committed, Number(st && st.gridEpochSeq) || 0) + 1;
+  if (st) st.gridEpochSeq = epoch;
+  return epoch;
+}
 function requestTabGrid(name, st, client, on) {
   const host = hostSessions.get(name);
   if (!st || !host || !host.owner) return false;
   // A new take/release intent supersedes any earlier take the relay already reported as failed: its
   // late commit must not be adopted over this one (HAR-77 review R1).
   st.gridFailReq = null;
-  const epoch = ((host.gridEpoch | 0) + 1);
+  const epoch = nextGridEpoch(st, host);
   const frame = on
     ? { t: 'resize', s: name, epoch, owner: client.deviceId || ('sock-' + client.id), label: String(client.label || '').slice(0, 64),
         cols: clampTermDimension(client.vcols, st.cur ? st.cur.cols : 2, MAX_TERM_COLS),
@@ -5806,10 +5816,11 @@ function reconcileLateGridCommit(name, st, epoch, cols, rows) {
   // expired request's device (HAR-77 review R1).
   if (pins.has(name)) { st.gridFailReq = null; return false; }
   const host = hostSessions.get(name);
-  // A restarted session (new generation), or an epoch already past the failed request, cannot be the
-  // commit of THIS take even when the number repeats.
-  if (host && (String(host.generationId || '') !== String(failed.gen || '')
-    || (Number(host.gridEpoch) || 0) > Number(epoch))) {
+  // A commit with no live host record cannot be adopted; a restarted session (new generation), or an
+  // epoch already past the failed request, cannot be the commit of THIS take even when the number repeats.
+  if (!host
+    || String(host.generationId || '') !== String(failed.gen || '')
+    || (Number(host.gridEpoch) || 0) > Number(epoch)) {
     st.gridFailReq = null;
     return false;
   }

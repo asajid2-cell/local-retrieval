@@ -205,8 +205,9 @@ test('HAR-77 a newer offline take is not overwritten by an earlier take\'s late 
 
   host.close();
   await sleep(200);
+  const beforeOffline = b.got.all().length;
   b.ws.send('P');
-  await waitFor(() => b.got.all().some(f => f.gridFail), 'offline take reported', 3000);
+  await waitFor(() => b.got.all().slice(beforeOffline).some(f => f.gridFail), 'offline take reported', 3000);
 
   const back = new FakeHost(h.port);
   t.after(() => back.close());
@@ -259,4 +260,33 @@ test('HAR-77 a late commit at an epoch the host already superseded is not adopte
   ack(host, epoch, true, { cols: 100, rows: 30 });
   await sleep(300);
   assert.notEqual(got.last().gridOwner, 'mine', 'a superseded epoch is not adopted by a late ack');
+});
+
+// HAR-77 review R2 (Dot): consecutive timeouts must not reuse one epoch. Device A takes at epoch E and
+// times out; device B takes next while the host still reports the old committed epoch. If B reused E,
+// A's delayed ok ack at E would match B's pending request (clearing it) and later look like B's commit.
+test('HAR-77 consecutive two-device timeouts get distinct epochs and a delayed ack for A does not resolve B', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const a = await attach(t, h, 'grid-tab', 100, 30, 'devA');
+  const aMark = a.got.all().length;
+  a.ws.send('P');
+  await waitFor(() => resizes(host).some(r => r.owner === 'devA'), 'A request');
+  const epochA = resizes(host).find(r => r.owner === 'devA').epoch;
+  await waitFor(() => a.got.all().slice(aMark).some(f => f.gridFail), 'A timed out', 3000);
+
+  const b = await attach(t, h, 'grid-tab', 90, 26, 'devB');
+  const bMark = b.got.all().length;
+  b.ws.send('P');
+  await waitFor(() => resizes(host).some(r => r.owner === 'devB'), 'B request');
+  const epochB = resizes(host).find(r => r.owner === 'devB').epoch;
+  assert.ok(epochB > epochA, `B's request must move past A's timed-out epoch (${epochA} -> ${epochB})`);
+
+  // A's delayed ack arrives while B's take is pending: it belongs to A's epoch and must not resolve B.
+  host.ws.send(JSON.stringify({ t: 'gridAck', s: 'grid-tab', epoch: epochA, ok: true, cols: 100, rows: 30 }));
+  await waitFor(() => b.got.all().slice(bMark).some(f => f.gridFail), 'B still times out instead of being acked by A\'s epoch', 3000);
+
+  // A commit at A's epoch must not be adopted as B's pin either.
+  host.sendSessions([tabOf({ cols: 100, rows: 30, gridOwner: 'pin', gridEpoch: epochA, gridOwnerLabel: 'devA' })]);
+  await sleep(250);
+  assert.notEqual(b.got.last().gridOwner, 'mine', 'A\'s late commit is not attributed to B');
 });
