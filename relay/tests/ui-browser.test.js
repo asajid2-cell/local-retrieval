@@ -95,7 +95,9 @@ async function startBrowserRelay(harness) {
   await waitFor(
     () => harness.stdout.includes(`multiplex-app on 127.0.0.1:${harness.port}`),
     'browser relay start',
-    5000,
+    // Cold server boot on the shared dev box has been measured above 13s under load; the product
+    // banner is the same, only the harness deadline was too tight and reported it as a product fail.
+    20000,
   );
 }
 
@@ -582,7 +584,7 @@ test('the horizontal pan affordance moves a terminal wider than the mobile viewp
   });
 });
 
-test('the chats page shows PC archive unavailable when discovery is unreachable', async t => {
+test('the chats page shows PC archive unavailable when discovery is unreachable and Retry recovers', async t => {
   if (skipWithoutChromium(t)) return;
 
   await withBrowserRelay({
@@ -595,7 +597,26 @@ test('the chats page shows PC archive unavailable when discovery is unreachable'
     shellOnly: true,
     ready: true,
   }, async ({ harness, page }) => {
-    await page.route('**/multiplex/pc/api/discovery/**', route => route.abort('failed'));
+    let reachable = false;
+    const pageFixture = {
+      query: '', offset: 0, limit: 40, total: 1, hasMore: false,
+      coverage: {
+        complete: false, indexedFiles: 0, totalFiles: 0,
+        message: 'Transcript search index has not started.',
+      },
+      rows: [{
+        id: 'chat-recovered', title: 'Recovered chat', tool: 'claude',
+        workspaceLabel: 'fixture', updatedAt: '2026-12-10T00:00:00Z',
+        tags: [], phrases: [], userMsgCount: 2, pinned: false,
+        resumable: true, muxName: 'chat-recovered',
+      }],
+    };
+    const facetsFixture = { total: 1, tags: [], phrases: [], projects: [] };
+    await page.route('**/multiplex/pc/api/discovery/**', route => {
+      if (!reachable) return route.abort('failed');
+      const url = route.request().url();
+      return route.fulfill({ json: url.includes('/facets') ? facetsFixture : pageFixture });
+    });
     await page.goto(`http://127.0.0.1:${harness.port}/chats.html`, {
       waitUntil: 'domcontentloaded',
     });
@@ -624,5 +645,249 @@ test('the chats page shows PC archive unavailable when discovery is unreachable'
       /Connecting|Loading/,
       'The chats status stops presenting an infinite loading state when the PC archive cannot be reached.',
     );
+    assert.equal(
+      await page.locator('#connretry').isVisible(),
+      true,
+      'an unreachable archive must expose a Retry connection control',
+    );
+    const retryBox = await page.locator('#connretry').boundingBox();
+    assert.ok(retryBox && retryBox.x >= 0 && retryBox.x + retryBox.width <= 391, 'Retry connection stays inside the 390px viewport');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true,
+      'long archive error text wraps instead of pushing Retry connection off a 390px viewport');
+
+    reachable = true;
+    await page.locator('#connretry').click();
+    await waitFor(async () => {
+      const text = await page.locator('#status').innerText();
+      return text.includes('PC archive connected') && await page.locator('#chatlist .chat').count() === 1
+        ? true
+        : null;
+    }, 'PC archive recovered state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#connretry').isVisible(), false);
+    assert.equal(await page.locator('#state').isVisible(), false);
+    const recoveredText = await page.locator('#status').innerText();
+    assert.match(await page.locator('#status').getAttribute('class'), /\bonline\b/,
+      'a live archive stays online while the transcript index is only partial');
+    assert.match(recoveredText, /PC archive connected/);
+    assert.match(recoveredText, /1 matching chat/);
+    assert.doesNotMatch(recoveredText, /Transcript search index/,
+      'the connection badge does not inherit the transcript-index caveat');
+    assert.equal(await page.locator('#coverage').isVisible(), true);
+    assert.match(await page.locator('#coverage').innerText(), /Transcript search index has not started/);
+    assert.equal(await page.locator('#chatlist .chat .resume').count(), 2,
+      'the recovered chat keeps its Resume and Resume as Gateway controls');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true,
+      'the online status and partial-index caveat fit a 390px viewport without horizontal overflow');
+  });
+});
+
+test('Projects reports a live PC bridge even when the desktop app is closed', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: 'projects-connection', alive: true, shellOnly: true }, async ({ harness, page }) => {
+    // Real relay state: only the always-on bridge pushed its running heartbeat; the desktop app never
+    // synced. This is the shape the live PC currently serves (appLive false, bridgeLive true, app stamps 0).
+    const pushed = await harness.json('POST', '/api/running', {
+      schemaVersion: 3, runningSessions: [], runningVerified: true, host: 'test-pc',
+    });
+    assert.equal(pushed.ok, true);
+    const projection = await harness.json('GET', '/api/projects');
+    assert.equal(projection.appLive, false);
+    assert.equal(projection.bridgeLive, true);
+    assert.equal(projection.syncedAt, 0);
+    await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC connected/.test(text) && /test-pc/.test(text) && /desktop app closed/.test(text) ? true : null;
+    }, 'Projects bridge-live connection state', TEST_TIMEOUT_MS);
+    assert.match(await page.locator('#syncbar').getAttribute('class'), /\blive\b/);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), true);
+    assert.equal(await page.locator('#wscolbtn').isEnabled(), false);
+    assert.equal(await page.locator('#retrypill').isVisible(), false);
+    assert.doesNotMatch(await page.locator('#synctext').innerText(), /Not synced yet/);
+  });
+});
+
+test('Projects connection failure is explicit, offline is actionable, and Retry PC recovers in place', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: 'projects-retry', alive: true, shellOnly: true }, async ({ harness, page }) => {
+    let phase = 'malformed';
+    const offline = {
+      schemaVersion: 3, decks: [], collections: [], allChats: [],
+      host: '', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: 0,
+      runningSessions: [], runningVerified: false, runningVerificationDetail: '',
+      appLive: false, bridgeLive: false, live: false,
+    };
+    const online = {
+      schemaVersion: 3, decks: [], collections: [], allChats: [],
+      host: 'test-pc', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: Date.now(),
+      runningSessions: [], runningVerified: true, runningVerificationDetail: '',
+      appLive: false, bridgeLive: true, live: true,
+    };
+    await page.route('**/api/projects', route => {
+      if (phase === 'malformed') return route.fulfill({ json: [] });   // HTTP 200 with a non-object payload
+      return route.fulfill({ json: phase === 'offline' ? offline : online });
+    });
+    await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+    }, 'Projects malformed-response state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+    assert.match(await page.locator('#viewList').innerText(), /Projects could not be loaded/, 'a malformed truthy response must not become page data');
+
+    phase = 'offline';
+    await page.locator('#retrypill').click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC offline/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+    }, 'Projects offline state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+
+    phase = 'online';
+    await page.locator('#retrypill').click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC connected/.test(text) && /test-pc/.test(text) ? true : null;
+    }, 'Projects recovered state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), true);
+    assert.equal(await page.locator('#retrypill').isVisible(), false);
+  });
+});
+
+test('Projects keeps rows on a post-load failure, disables stale actions, and recovers on Retry now', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: 'projects-postload', alive: true, shellOnly: true }, async ({ harness, page }) => {
+    let fail = false;
+    let reads = 0;
+    const healthy = {
+      schemaVersion: 3,
+      decks: [{ id: 'deck-1', name: 'Deck' }],
+      collections: [{ id: 'col-1', name: 'Work', deckId: 'deck-1', chats: [
+        { id: 'chat-1', title: 'Recovered chat', tool: 'claude', muxName: 'chat-1', resumable: true },
+      ] }],
+      allChats: [], host: 'CRACKERBARREL',
+      runningSessions: [], runningVerified: true, runningVerificationDetail: '',
+      syncedAt: Date.now(), appSyncedAt: Date.now(), runningSyncedAt: Date.now(),
+      appLive: true, bridgeLive: true, live: true,
+    };
+    await page.route('**/api/projects', route => {
+      reads += 1;
+      if (fail) return route.abort('failed');
+      return route.fulfill({ json: { ...healthy, syncedAt: Date.now(), appSyncedAt: Date.now(), runningSyncedAt: Date.now() } });
+    });
+    await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC connected/.test(text) && await page.locator('#viewList .crow').count() === 1 ? true : null;
+    }, 'Projects healthy initial load', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), true);
+    assert.equal(await page.locator('#wscolbtn').isEnabled(), true);
+
+    fail = true;
+    await page.evaluate(() => load());
+    await waitFor(async () => (await page.locator('#synctext').innerText()).includes('Could not load projects'), 'Projects post-load failure state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#viewList .crow').count(), 1, 'last rows stay visible while the read is failing');
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false, 'stale container actions are disabled');
+    assert.equal(await page.locator('#wscolbtn').isEnabled(), false, 'stale workspace actions are disabled');
+    assert.equal(await page.evaluate(() => bridgeLive()), false, 'row actions cannot trust the stale snapshot');
+    const retry = page.locator('#retrypill');
+    assert.equal(await retry.isVisible(), true);
+    const box = await retry.boundingBox();
+    assert.ok(box && box.x >= 0 && box.x + box.width <= 391, 'Retry now stays inside the 390px viewport');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true,
+      'the wrapped Projects syncbar does not overflow a 390px viewport');
+
+    fail = false;
+    await retry.click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC connected/.test(text) && /CRACKERBARREL/.test(text) ? true : null;
+    }, 'Projects post-load recovery', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#viewList .crow').count(), 1);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), true);
+    assert.equal(await page.locator('#wscolbtn').isEnabled(), true);
+    assert.equal(await page.locator('#retrypill').isVisible(), false);
+    assert.ok(reads >= 2);
+  });
+});
+
+test('Chats opens sessions for Resume and Resume as Gateway and copies the Gateway command', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: 'chats-actions', alive: true, shellOnly: true }, async ({ harness, page }) => {
+    const commands = [];
+    const copies = [];
+    const pageFixture = {
+      query: '', offset: 0, limit: 40, total: 2, hasMore: false,
+      rows: [
+        { id: 'chat-claude', title: 'Gateway chat', tool: 'claude', workspaceLabel: 'fixture', updatedAt: '2026-12-10T00:00:00Z', tags: [], phrases: [], userMsgCount: 1, pinned: false, resumable: true, muxName: 'chat-claude' },
+        { id: 'chat-codex', title: 'Codex chat', tool: 'codex', workspaceLabel: 'fixture', updatedAt: '2026-12-10T00:00:00Z', tags: [], phrases: [], userMsgCount: 1, pinned: false, resumable: true, muxName: 'chat-codex' },
+      ],
+    };
+    const facetsFixture = { total: 2, tags: [], phrases: [], projects: [] };
+    await page.addInitScript(() => {
+      window.__opened = [];
+      window.__copied = [];
+      window.open = (url, target) => { window.__opened.push({ url: String(url), target: String(target || '') }); return { closed: false, focus() {} }; };
+      try {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async value => { window.__copied.push(String(value)); } },
+        });
+      } catch (error) {}
+    });
+    await page.route('**/multiplex/pc/api/discovery/**', route => {
+      const url = route.request().url();
+      if (url.includes('/copy')) {
+        const body = route.request().postDataJSON();
+        copies.push(body);
+        return route.fulfill({ json: { sessionId: body.sessionId, tool: body.tool, mode: body.mode, payload: 'claude --resume exact-gateway-command' } });
+      }
+      return route.fulfill({ json: url.includes('/facets') ? facetsFixture : pageFixture });
+    });
+    await page.route('**/api/projects', route => route.fulfill({ json: { appLive: false, bridgeLive: true, live: true, collections: [], decks: [], allChats: [] } }));
+    await page.route('**/api/sessions', route => route.fulfill({ json: [] }));
+    await page.route('**/api/app-commands', route => {
+      const body = route.request().postDataJSON();
+      commands.push(body);
+      return route.fulfill({ json: { id: 'cmd-' + commands.length, intentId: body.intentId, fingerprint: 'a'.repeat(64), status: 'pending' } });
+    });
+    await page.route('**/api/app-commands/by-intent/*', route => {
+      const url = new URL(route.request().url());
+      const intentId = decodeURIComponent(url.pathname.split('/').pop());
+      return route.fulfill({ json: { id: 'cmd-done', intentId, fingerprint: 'a'.repeat(64), status: 'done', detail: 'mux session started' } });
+    });
+
+    await page.goto(`http://127.0.0.1:${harness.port}/chats.html`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#chatlist .chat').first().waitFor();
+    const claudeRow = page.locator('.chat[data-chat-id="chat-claude"]');
+    const codexRow = page.locator('.chat[data-chat-id="chat-codex"]');
+
+    await claudeRow.getByRole('button', { name: 'Resume as Gateway', exact: true }).click();
+    await waitFor(async () => (await page.evaluate(() => window.__opened.length)) === 1, 'Gateway resume navigation', TEST_TIMEOUT_MS);
+    assert.deepEqual(commands[0].type, 'startmux');
+    assert.equal(commands[0].sessionId, 'chat-claude');
+    assert.equal(commands[0].tool, 'claude');
+    assert.equal(commands[0].launchMode, 'gateway');
+    assert.deepEqual(await page.evaluate(() => window.__opened[0]), { url: './?s=chat-claude', target: '_blank' });
+    assert.match(await claudeRow.locator('.rowstatus').innerText(), /Resumed as chat-claude/);
+
+    await codexRow.getByRole('button', { name: 'Resume', exact: true }).click();
+    await waitFor(async () => (await page.evaluate(() => window.__opened.length)) === 2, 'native resume navigation', TEST_TIMEOUT_MS);
+    assert.equal(commands[1].type, 'startmux');
+    assert.equal(commands[1].sessionId, 'chat-codex');
+    assert.equal(commands[1].tool, 'codex');
+    assert.equal(Object.hasOwn(commands[1], 'launchMode'), false);
+    assert.deepEqual(await page.evaluate(() => window.__opened[1]), { url: './?s=chat-codex', target: '_blank' });
+
+    await claudeRow.locator('details summary').click();
+    await claudeRow.getByRole('button', { name: 'Copy Gateway command', exact: true }).click();
+    await waitFor(async () => (await page.evaluate(() => window.__copied.length)) === 1, 'Gateway command copy', TEST_TIMEOUT_MS);
+    assert.equal(copies.length, 1);
+    assert.equal(copies[0].sessionId, 'chat-claude');
+    assert.equal(copies[0].tool, 'claude');
+    assert.equal(copies[0].mode, 'command');
+    assert.equal(copies[0].launchMode, 'gateway');
+    assert.deepEqual(await page.evaluate(() => window.__copied[0]), 'claude --resume exact-gateway-command');
+    assert.match(await claudeRow.locator('.rowstatus').innerText(), /Copied Gateway command/);
   });
 });
