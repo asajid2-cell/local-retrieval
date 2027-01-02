@@ -1,6 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using MuxTee;
 
 namespace MuxTee.Tests;
@@ -344,6 +349,311 @@ public class TeeAcceptanceTests
         // Recall re-echoes the command and reprints its output - two more sightings.
         Assert.IsTrue(h.WaitForOutput(o => CountOf(o, marker) >= before + 2, 8000),
             "up-arrow did not recall the command; saw: " + Snippet(h.Output));
+    }
+
+    // HAR-63 regression: a real Windows Terminal in win32-input-mode sends `CSI Vk;Sc;Uc;Kd;Cs;Rc _`
+    // for every physical key. Forwarding that sequence verbatim into the inner ConPTY made OpenConsole
+    // latch its win32-input-mode heuristic and then hold every trailing lone/incomplete ESC forever, so
+    // the relay's Esc and a shell's Esc stopped reaching the child. Send the real win32 encoding of 'a'
+    // into the tab, then a lone ESC, and require both to reach the child promptly.
+    [TestMethod]
+    public void Win32InputModeKey_DoesNotHoldALaterLoneEscape()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var log = Path.Combine(Path.GetTempPath(), "muxtee-esclog-" + id + ".txt");
+        var script = Path.Combine(Path.GetTempPath(), "muxtee-escchild-" + id + ".py");
+        File.WriteAllText(script, @"
+import ctypes, sys, time, msvcrt
+k = ctypes.windll.kernel32
+h = k.GetStdHandle(-10)
+mode = ctypes.c_uint()
+k.GetConsoleMode(h, ctypes.byref(mode))
+new = (mode.value | 0x0008) & ~(0x0001 | 0x0002 | 0x0004)
+k.SetConsoleMode(h, new)
+log = sys.argv[1]
+with open(log, 'a') as f:
+    f.write('READY\n')
+t0 = time.time()
+while True:
+    ch = msvcrt.getwch()
+    with open(log, 'a') as f:
+        f.write('CH %02x %.2f\n' % (ord(ch), time.time() - t0))
+");
+        string ReadLog() { try { return File.ReadAllText(log); } catch { return ""; } }
+        bool WaitForLine(string prefix, int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (ReadLog().Contains(prefix, StringComparison.Ordinal)) return true;
+                System.Threading.Thread.Sleep(25);
+            }
+            return ReadLog().Contains(prefix, StringComparison.Ordinal);
+        }
+        try
+        {
+            using var link = new MockMuxdLink();
+            using var h = ConsoleHarness.Start(MuxteeExe,
+                new[] { "--", "python", "-u", script, log }, rows: 24, cols: 80,
+                extraEnv: new Dictionary<string, string> { ["MUXTEE_LOCAL_PORT"] = link.Port.ToString() });
+            Assert.IsTrue(WaitForLine("READY", 10000), "input child never became ready: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitConnected(5000), "muxtee did not connect its owner link: " + link.LastError);
+
+            // The same sequence WT sends for the physical 'a' key.
+            h.Write("\x1b[65;30;97;1;0;1_");
+            Assert.IsTrue(WaitForLine("CH 61", 5000),
+                "win32-encoded key did not decode to 'a' at the child: " + Snippet(ReadLog()));
+
+            // The site's Esc arrives over the owner link (the relay path), not the outer pty. Before the
+            // fix the local win32 sequence had already latched the inner ConPTY and this lone ESC was
+            // cached forever.
+            link.SendInput(new byte[] { 0x1b });
+            Assert.IsTrue(WaitForLine("CH 1b", 3000),
+                "lone ESC over the link was held after a win32-input-mode key: " + Snippet(ReadLog()));
+
+            link.SendInput(Encoding.UTF8.GetBytes("x"));
+            Assert.IsTrue(WaitForLine("CH 78", 3000),
+                "the next link byte did not arrive cleanly after ESC: " + Snippet(ReadLog()));
+
+            // A remote incomplete CSI is dropped on timeout (writing ESC[ would arm the inner ConPTY's
+            // CSI parser so a later '_' could complete a win32-input-mode sequence and latch). A
+            // prefixed partial then '_' must not latch: the '_' arrives as text and the next lone ESC
+            // still reaches the child promptly.
+            var escBefore = CountOf(ReadLog(), "CH 1b");
+            link.SendInput(Encoding.UTF8.GetBytes("y\x1b[1;2"));
+            Assert.IsTrue(WaitForLine("CH 79", 3000),
+                "the byte before a partial CSI did not arrive: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"t\":\"inputResult\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "a dropped partial CSI was acknowledged as delivered");
+            link.SendInput(Encoding.UTF8.GetBytes("_"));
+            Assert.IsTrue(WaitForLine("CH 5f", 3000),
+                "the text after a dropped partial CSI did not arrive: " + Snippet(ReadLog()));
+            link.SendInput(new byte[] { 0x1b });
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool secondEsc = false;
+            while (sw.ElapsedMilliseconds < 3000)
+            {
+                if (CountOf(ReadLog(), "CH 1b") >= escBefore + 1) { secondEsc = true; break; }
+                System.Threading.Thread.Sleep(25);
+            }
+            Assert.IsTrue(secondEsc, "a later lone ESC was held after a prefixed partial CSI: " + Snippet(ReadLog()));
+
+            // Per-receipt truthfulness: a cancelled pending frame AND the cancelling frame both fail;
+            // an overflow frame and its discarded continuation chunk both fail even when the continuation
+            // arrives in its own frame.
+            var ridA = link.SendInput(Encoding.UTF8.GetBytes("\x1b[65;30;"));
+            var ridB = link.SendInput(new byte[] { 0x18, 0x1b });   // CAN cancels A, then a new pending ESC
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridA + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the cancelled pending receipt was not failed: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridB + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the cancelling receipt was not failed: " + Snippet(ReadLog()));
+            System.Threading.Thread.Sleep(40);   // let B's pending ESC flush cleanly
+            var ridC = link.SendInput(Encoding.UTF8.GetBytes("\x1b[" + new string('1', 300)));
+            var ridD = link.SendInput(Encoding.UTF8.GetBytes("_"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridC + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the overflow receipt was not failed: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridD + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the discarded continuation receipt was not failed: " + Snippet(ReadLog()));
+
+            // A prior lone ESC that gets committed by the next frame is acked ok=true; only the new
+            // incomplete/cancelled sequence from the second frame is failed.
+            System.Threading.Thread.Sleep(40);   // let prior pending/drop state settle
+            var ridE = link.SendInput(new byte[] { 0x1b });
+            var ridF = link.SendInput(Encoding.UTF8.GetBytes("\x1b[1;2"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridE + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":true", StringComparison.Ordinal), 3000),
+                "the prior lone ESC was not acked ok=true when committed by the next frame: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridF + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the new incomplete CSI receipt was not failed: " + Snippet(ReadLog()));
+
+            System.Threading.Thread.Sleep(40);
+            var ridG = link.SendInput(new byte[] { 0x1b });
+            var ridH = link.SendInput(Encoding.UTF8.GetBytes("\x1b[1;2\x18"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridG + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":true", StringComparison.Ordinal), 3000),
+                "the prior lone ESC was not acked ok=true when committed before a cancelled sequence: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridH + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the cancelled new-sequence receipt was not failed: " + Snippet(ReadLog()));
+
+            // A valid frame that cancels a prior incomplete CSI must itself be acked ok=true (only the
+            // prior prefix was dropped), not falsely failed for the cancellation.
+            System.Threading.Thread.Sleep(40);
+            var ridI = link.SendInput(Encoding.UTF8.GetBytes("\x1b["));
+            var ridJ = link.SendInput(Encoding.UTF8.GetBytes("\x1b[A"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridI + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the prior incomplete CSI receipt was not failed: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridJ + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":true", StringComparison.Ordinal), 3000),
+                "the valid cancelling ESC[A receipt was falsely failed: " + Snippet(ReadLog()));
+        }
+        finally
+        {
+            try { File.Delete(log); } catch { }
+            try { File.Delete(script); } catch { }
+        }
+    }
+
+    // Minimal loopback websocket endpoint speaking muxd's owner-link dialect: accepts muxtee's link,
+    // completes the RFC6455 handshake, and can push `{"t":"i","d":<base64>}` input frames. Enough to
+    // exercise the relay-input path (muxd -> owner link -> T3) without standing up muxd.
+    private sealed class MockMuxdLink : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly ManualResetEventSlim _connected = new(false);
+        private readonly object _writeGate = new();
+        private TcpClient? _client;
+        private NetworkStream? _stream;
+        private readonly List<string> _frames = new();
+        private readonly object _framesGate = new();
+
+        public int Port { get; }
+        public string LastError { get; private set; } = "";
+
+        public MockMuxdLink()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            new Thread(AcceptLoop) { IsBackground = true }.Start();
+        }
+
+        public bool WaitConnected(int timeoutMs) => _connected.Wait(timeoutMs);
+
+        public bool WaitForFrame(Func<string, bool> predicate, int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                lock (_framesGate)
+                    foreach (var f in _frames) if (predicate(f)) return true;
+                System.Threading.Thread.Sleep(25);
+            }
+            lock (_framesGate)
+                foreach (var f in _frames) if (predicate(f)) return true;
+            return false;
+        }
+
+        private void ParseClientFrames(List<byte> raw)
+        {
+            while (raw.Count >= 2)
+            {
+                int opcode = raw[0] & 0x0f;
+                bool masked = (raw[1] & 0x80) != 0;
+                long len = raw[1] & 0x7f;
+                int off = 2;
+                if (len == 126)
+                {
+                    if (raw.Count < 4) return;
+                    len = (raw[2] << 8) | raw[3];
+                    off = 4;
+                }
+                else if (len == 127)
+                {
+                    if (raw.Count < 10) return;
+                    len = 0;
+                    for (int k = 0; k < 8; k++) len = (len << 8) | raw[2 + k];
+                    off = 10;
+                }
+                int maskOff = off;
+                if (masked) off += 4;
+                if (len > int.MaxValue || raw.Count < off + (int)len) return;
+                var payload = new byte[(int)len];
+                for (int i = 0; i < payload.Length; i++)
+                {
+                    byte b = raw[off + i];
+                    if (masked) b ^= raw[maskOff + (i % 4)];
+                    payload[i] = b;
+                }
+                raw.RemoveRange(0, off + payload.Length);
+                if (opcode == 1)
+                {
+                    var text = Encoding.UTF8.GetString(payload);
+                    lock (_framesGate) _frames.Add(text);
+                }
+            }
+        }
+
+        private void AcceptLoop()
+        {
+            try
+            {
+                using var client = _listener.AcceptTcpClient();
+                _client = client;
+                var stream = client.GetStream();
+                _stream = stream;
+                var header = new StringBuilder();
+                while (!header.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    int b = stream.ReadByte();
+                    if (b < 0) { LastError = "eof-in-headers"; return; }
+                    header.Append((char)b);
+                }
+                string? key = null;
+                foreach (var line in header.ToString().Split("\r\n"))
+                    if (line.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
+                        key = line["Sec-WebSocket-Key:".Length..].Trim();
+                if (key is null) { LastError = "no-key: " + header; return; }
+                var accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(
+                    key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                var response = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+                stream.Write(response, 0, response.Length);
+                _connected.Set();
+                // Keep reading client frames so the socket backs up neither acks nor hellos, and record
+                // their text for receipt-contract assertions.
+                var buf = new byte[8192];
+                var raw = new List<byte>();
+                int n;
+                while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    for (int i = 0; i < n; i++) raw.Add(buf[i]);
+                    ParseClientFrames(raw);
+                }
+            }
+            catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; _connected.Set(); }
+        }
+
+        public string SendInput(byte[] data)
+        {
+            var rid = Guid.NewGuid().ToString("N");
+            var payload = Encoding.UTF8.GetBytes(
+                "{\"t\":\"i\",\"rid\":\"" + rid + "\",\"d\":\"" +
+                Convert.ToBase64String(data) + "\"}");
+            var frame = new byte[4 + payload.Length];
+            frame[0] = 0x81;   // FIN + text
+            int p = 1;
+            if (payload.Length < 126) frame[p++] = (byte)payload.Length;
+            else
+            {
+                frame[p++] = 126;
+                frame[p++] = (byte)(payload.Length >> 8);
+                frame[p++] = (byte)(payload.Length & 0xff);
+            }
+            Array.Copy(payload, 0, frame, p, payload.Length);
+            var stream = _stream ?? throw new InvalidOperationException("link not connected");
+            lock (_writeGate)
+            {
+                stream.Write(frame, 0, p + payload.Length);
+                stream.Flush();
+            }
+            return rid;
+        }
+
+        public void Dispose()
+        {
+            try { _client?.Close(); } catch { }
+            try { _listener.Stop(); } catch { }
+            _connected.Dispose();
+        }
     }
 
     private static int CountOf(string haystack, string needle)

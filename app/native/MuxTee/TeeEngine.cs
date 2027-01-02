@@ -508,31 +508,180 @@ internal sealed class TeeEngine : IDisposable
 
     // ---- T3 -------------------------------------------------------------------------------------
 
+    // How long a trailing ESC/CSI prefix may wait for the rest of a possible win32-input-mode sequence
+    // before it is flushed as ordinary input. Remote partials flush fast (reviewer requirement); local
+    // fragments wait a little longer; the absolute deadline bounds both under a continuous byte stream.
+    private const int MaxPendingHoldMs = 250;
+    // A split ESC / "ESC [" write is separated from its continuation by a short pause so the inner
+    // ConPTY's reader sees the short prefix as its own read and flushes it; back-to-back byte-pipe
+    // writes can otherwise coalesce into one read and defeat the split.
+    private const int SplitWritePaceMs = 3;
+
     private void InputWriterLoop()
     {
+        var translator = new Win32InputTranslator();
+        // Items whose bytes include a prefix still held by the translator; their "reached the child" ack
+        // is owed once that prefix is actually written, not when it was first seen. Keep the item (not
+        // just the rid) so the link's per-connection receipt token travels with the deferred ack.
+        var deferred = new List<InputItem>();
+        // The translator has separate local and remote channels; each pending channel keeps its own
+        // idle and absolute deadlines so one source's activity cannot extend or corrupt the other's.
+        long localSince = 0, localIdle = 0, remoteSince = 0, remoteIdle = 0;
+        // High-resolution stamp of the last write that ended with ESC, across WritePending calls, so
+        // ESC + <next write> cannot coalesce in the inner ConPTY read buffer across items/channels.
+        long lastEscTimestamp = 0;
         try
         {
-            while (_input.TryTake(out var item))
+            while (true)
             {
-                bool ok = false;
+                long now = Environment.TickCount64;
+                bool flushLocal = translator.HasLocalPending &&
+                    (now - localIdle >= Win32InputTranslator.LocalHoldMs || now - localSince >= MaxPendingHoldMs);
+                bool flushRemote = translator.HasRemotePending &&
+                    (now - remoteIdle >= Win32InputTranslator.RemoteHoldMs || now - remoteSince >= MaxPendingHoldMs);
+                if (flushLocal)
+                {
+                    WritePending(translator.FlushLocalPending(out _), ref lastEscTimestamp);
+                    localSince = 0;
+                }
+                if (flushRemote)
+                {
+                    var remoteChunks = translator.FlushRemotePending(out bool remoteDropped);
+                    WritePending(remoteChunks, ref lastEscTimestamp);
+                    NotifyDeferred(deferred, !remoteDropped);
+                    remoteSince = 0;
+                }
+                if (flushLocal || flushRemote) continue;
+
+                int timeout = Timeout.Infinite;
+                if (translator.HasLocalPending)
+                    timeout = Remaining(now, localIdle, localSince, Win32InputTranslator.LocalHoldMs);
+                if (translator.HasRemotePending)
+                {
+                    int remoteWait = Remaining(now, remoteIdle, remoteSince, Win32InputTranslator.RemoteHoldMs);
+                    timeout = timeout == Timeout.Infinite ? remoteWait : Math.Min(timeout, remoteWait);
+                }
+
+                if (!_input.TryTake(out var item, timeout))
+                {
+                    if (_input.IsCompleted) break;
+                    continue;
+                }
+
                 try
                 {
-                    WriteAll(_innerWrite, item.Data);
-                    ok = true;
+                    WritePending(translator.Feed(item.Data, item.FromRemote), ref lastEscTimestamp);
                 }
-                finally
+                catch
                 {
-                    // The ack means "these bytes reached the child", which is the only claim muxd's
-                    // write_confirmed can honestly make. Answering at enqueue time would let a remote
-                    // sender believe a keystroke landed when the child had already gone away.
-                    _input.NotifyWritten(item.Rid, ok, item.ReceiptToken);
+                    NotifyDeferred(deferred, false);
+                    _input.NotifyWritten(item.Rid, false, item.ReceiptToken);
+                    throw;
+                }
+
+                now = Environment.TickCount64;
+                if (item.FromRemote)
+                {
+                    // Settle any prefix that was pending from an earlier frame first: committed means
+                    // its bytes were written and deferred receipts are owed success; dropped/cancelled
+                    // means failure; still-pending keeps them deferred on the same sequence.
+                    var prior = translator.TakeRemotePrior();
+                    if (prior.Committed)
+                    {
+                        NotifyDeferred(deferred, true);
+                        remoteSince = 0;
+                    }
+                    else if (prior.Dropped)
+                    {
+                        NotifyDeferred(deferred, false);
+                        remoteSince = 0;
+                    }
+
+                    bool itemDropped = translator.TakeRemoteDropped();
+                    if (translator.HasRemotePending)
+                    {
+                        if (!prior.StillPending) remoteSince = now;
+                        else if (remoteSince == 0) remoteSince = now;
+                        remoteIdle = now;
+                        if (item.Rid is not null)
+                        {
+                            if (itemDropped) _input.NotifyWritten(item.Rid, false, item.ReceiptToken);
+                            else deferred.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        // The ack means "these bytes reached the child", which is the only claim muxd's
+                        // write_confirmed can honestly make. Answering at enqueue time would let a
+                        // remote sender believe a keystroke landed when the child was already gone. A
+                        // dropped/cancelled sequence is reported failure, never success.
+                        NotifyDeferred(deferred, !itemDropped);
+                        _input.NotifyWritten(item.Rid, !itemDropped, item.ReceiptToken);
+                        remoteSince = 0;
+                    }
+                }
+                else
+                {
+                    var localPrior = translator.TakeLocalPrior();
+                    _ = translator.TakeLocalDropped();
+                    if (localPrior.Committed || localPrior.Dropped) localSince = 0;
+                    if (translator.HasLocalPending)
+                    {
+                        if (!localPrior.StillPending) localSince = now;
+                        else if (localSince == 0) localSince = now;
+                        localIdle = now;
+                    }
+                    else
+                    {
+                        localSince = 0;
+                    }
                 }
             }
+
+            WritePending(translator.FlushLocalPending(out _), ref lastEscTimestamp);
+            var pendingRemote = translator.FlushRemotePending(out bool pendingDropped);
+            WritePending(pendingRemote, ref lastEscTimestamp);
+            NotifyDeferred(deferred, !pendingDropped);
         }
         catch (Exception ex)
         {
+            NotifyDeferred(deferred, false);
             _log("T3 input writer ended: " + ex.Message);
         }
+    }
+
+    // Milliseconds left before a pending channel must flush: the smaller of its idle hold and the
+    // absolute deadline, clamped to at least 1 so the loop wakes and flushes it.
+    private static int Remaining(long now, long idleAt, long since, int idleMs)
+    {
+        long idle = idleMs - (now - idleAt);
+        long absolute = MaxPendingHoldMs - (now - since);
+        long left = Math.Min(idle, absolute);
+        return left <= 0 ? 1 : (int)Math.Min(left, int.MaxValue);
+    }
+
+    private void WritePending(List<byte[]> chunks, ref long lastEscTimestamp)
+    {
+        foreach (var chunk in chunks)
+        {
+            if (chunk.Length == 0) continue;
+            if (lastEscTimestamp != 0)
+            {
+                double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - lastEscTimestamp)
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                int remaining = SplitWritePaceMs - (int)elapsedMs;
+                if (remaining > 0) System.Threading.Thread.Sleep(remaining);
+                lastEscTimestamp = 0;
+            }
+            WriteAll(_innerWrite, chunk);
+            if (chunk[^1] == 0x1b) lastEscTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+    }
+
+    private void NotifyDeferred(List<InputItem> items, bool ok)
+    {
+        foreach (var item in items) _input.NotifyWritten(item.Rid, ok, item.ReceiptToken);
+        items.Clear();
     }
 
     // ---- waiter ---------------------------------------------------------------------------------
