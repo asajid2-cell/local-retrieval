@@ -524,8 +524,13 @@
     entry.detail = ''; entry.code = ''; entry.lastError = ''; entry.olderError = ''; entry.loadingOlder = false;
     entry.loadToken = null; entry.inflight = false; entry.inflightToken = null; entry.olderToken = null;
     entry.unseen = 0; entry.trimPending = false; entry.frontTrimmed = false;
-    var initialDropped = trimEvents(entry, { hasOlder: false });
-    if (initialDropped > 0) entry.hasOlder = true;
+    var initialDropped = 0;
+    if (opts.deferTrim) {
+      entry.trimPending = entry.events.length > ATTACH_MAX_EVENTS || entry.chars > ATTACH_MAX_CHARS;
+    } else {
+      initialDropped = trimEvents(entry, { hasOlder: false });
+      if (initialDropped > 0) entry.hasOlder = true;
+    }
     entry.attemptedAt = typeof opts.now === 'function' ? opts.now() : Date.now();
     entry.attachGen = (entry.attachGen || 0) + 1;
     entry.resetGen = (entry.resetGen || 0) + 1;
@@ -765,7 +770,7 @@
             return;
           }
           cancelEntryWork(e);
-          var baseInfo = applyTailToEntry(e, d, { now: now });
+          var baseInfo = applyTailToEntry(e, d, { now: now, deferTrim: true });
           if (baseInfo.identityChanged) onReplace(name, baseInfo);
           e.boundaryLabel = ''; e.sig = '';
           notify(name, 'poll');

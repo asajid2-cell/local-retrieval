@@ -421,6 +421,47 @@ test('front-trimmed retention rebases paging from a fresh tail and restores disc
   }
 });
 
+test('a fresh-tail rebase that itself exceeds the character cap at offset zero is deferred, not front-trimmed', async () => {
+  const { controller, fetchKit, setBottom } = makeController();
+  controller.activate('A');
+  const e = controller.entry('A');
+  const initial = Array.from({ length: 1000 }, (_, i) => ({ id: 'a' + i, role: 'user', text: 'x' }));
+  controller.load('A');
+  fetchKit.calls[0].resolve(base({ events: initial, startOffset: 0, endOffset: 1000, hasOlder: true }));
+  await e.loadPromise;
+  controller.poll('A');
+  const pollPromise = e.inflightPromise;
+  fetchKit.calls[1].resolve(base({
+    events: [{ id: 'p0', role: 'user', text: 'y' }], endOffset: 1100, endAnchor: 'ea2',
+  }));
+  await pollPromise;
+  assert.equal(e.frontTrimmed, true);
+  setBottom(false);
+  controller.loadEarlier('A');
+  const rebasePromise = e.olderPromise;
+  assert.equal(fetchKit.calls.length, 3);
+  assert.deepEqual({ ...fetchKit.calls[2].params }, {});
+  // The fresh tail itself exceeds the 1M-char budget and reports offset zero (no older cursor).
+  fetchKit.calls[2].resolve(base({
+    events: [
+      { id: 'huge1', role: 'assistant', text: 'h'.repeat(600000) },
+      { id: 'huge2', role: 'assistant', text: 'j'.repeat(600000) },
+    ],
+    startOffset: 0, endOffset: 1400000, startAnchor: 'sa-huge', endAnchor: 'ea-huge', hasOlder: false,
+  }));
+  await rebasePromise;
+  assert.deepEqual(Array.from(e.events, x => x.id), ['huge1', 'huge2'],
+    'rebasing must not discard the fresh tail leading events');
+  assert.equal(e.startOffset, 0);
+  assert.equal(e.hasOlder, false);
+  assert.equal(e.trimPending, true, 'retention is deferred until the reader returns to the bottom');
+  assert.equal(fetchKit.calls.length, 3, 'no paging request is issued when the offset is already zero');
+  assert.equal(controller.trimAtBottom('A'), 0, 'not at bottom yet');
+  setBottom(true);
+  assert.equal(controller.trimAtBottom('A'), 1);
+  assert.deepEqual(Array.from(e.events, x => x.id), ['huge2']);
+});
+
 test('applyTail never reactivates an abandoned session attachment', async () => {
   const { controller, fetchKit } = makeController();
   controller.activate('A');
