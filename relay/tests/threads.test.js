@@ -645,3 +645,23 @@ test('HAR-56 canonical keys use full substantive content, not a 120-char prefix'
   const b = { role: 'assistant', text: '● ' + prefix + ' BETA ending' };
   assert.notEqual(T.canonicalKey(a), T.canonicalKey(b), 'messages sharing a long prefix remain distinct');
 });
+
+test('HAR-30 legacy screen segmenter keeps compaction boundary and summary as distinct turns', () => {
+  const T = load();
+  const rows = [
+    row('⏺ Before compaction.', false, 0),
+    row('Conversation compacted (470875 tokens before)', false, 1),
+    row('This session is being continued from a previous conversation.', false, 2),
+    row('  Summary of the earlier work.', false, 3),
+    row('⏺ After compaction.', false, 4),
+  ];
+  const screen = T.inspectScreen(rows, 'normal');
+  const msgs = screen.messages;
+  assert.equal(Array.prototype.join.call(msgs.map(m => m.kind), ','), 'text,compaction_boundary,compaction_summary,text');
+  assert.equal(Array.prototype.join.call(msgs.map(m => m.role), ','), 'assistant,compaction,compaction,assistant');
+  assert.match(msgs[1].text, /Conversation compacted/);
+  assert.match(msgs[2].text, /This session is being continued/);
+  assert.match(msgs[2].text, /Summary of the earlier work/);
+  assert.equal(T.classify('Conversation compacted').kind, 'compaction_boundary');
+  assert.equal(T.classify('This session is being continued from a previous conversation.').kind, 'compaction_summary');
+});

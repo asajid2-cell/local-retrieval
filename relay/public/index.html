@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2027-01-02-har34-projects';</script>
+<script>window.__muxBuild='2027-01-02-har30-threads-messenger';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -1936,6 +1936,14 @@ function currentLeafBar(){
     return (s && s.chrome && s.chrome.leafBar) || null;
   }catch(e){ return null; }
 }
+function pollLiveAfterLeafTap(){
+  if(chatMode!=='live' || !current) return;
+  const e=liveChatState[current];
+  if(!e || e.status!=='ready') return;
+  const name=current;
+  setTimeout(()=>{ if(chatMode==='live' && current===name) pollLiveChat(name); }, 250);
+  setTimeout(()=>{ if(chatMode==='live' && current===name) pollLiveChat(name); }, 900);
+}
 function tapThreadLeaf(leaf, idx, leaves){
   if(!leaf) return;
   const bar=currentLeafBar();
@@ -1953,12 +1961,14 @@ function tapThreadLeaf(leaf, idx, leaves){
   if(!lf){ flash('That leaf is no longer on the live screen'); return; }
   if(lf.active) return;
   clickPtyCell(lf.row, lf.col, lf.label, true);
+  pollLiveAfterLeafTap();
 }
 function tapThreadArrow(which){
   const bar=currentLeafBar();
   const cell=bar && bar.arrows && bar.arrows[which];
   if(!cell){ flash('The leaf bar is no longer on the live screen'); return; }
   clickPtyCell(cell.row, cell.col, '', true);
+  pollLiveAfterLeafTap();
 }
 
 // ---- Transcript streaming mode (HAR-56) ----------------------------------------------------------
@@ -2358,26 +2368,35 @@ function renderThreadNav(name, chrome){
 }
 
 // The TUI strip: when the app is asking a question (a picker), or is working (a spinner), the conversation
-// surface has the controls for it. Keys go through the same send('i', ...) path the keybar uses.
+// surface has the controls for it. In structured Live the same strip is driven by the screen chrome while
+// every dispatch goes through the leaf fence; screen-mirror / legacy tabs keep the direct input path.
 let tuiSig='';
-function renderTuiControls(chrome){
+function renderTuiControls(chrome, opts){
   const host=$('#tuiControls'); if(!host) return;
+  opts=opts||{};
+  const liveStructured=!!(opts.live && chatMode==='live');
+  const target=opts.name || current || '';
+  const liveStatus=String(opts.liveStatus||'');
   const picker=chrome && chrome.picker;
-  const spinner=chrome && chrome.spinner;
-  const sig=picker?('p|'+picker.selected+'|'+picker.options.map(o=>o.text).join(',')):(spinner?('s|'+spinner):'');
+  const spinner=(chrome && chrome.spinner) || (liveStructured && liveStatus==='running' && !(picker && picker.options.length) ? 'Working' : '');
+  const modeKey=target+'|'+(liveStructured?'L':'S')+'|';
+  const sig=(picker && picker.options && picker.options.length)
+    ? modeKey+'p|'+picker.selected+'|'+picker.options.map(o=>o.text).join(',')
+    : (spinner ? modeKey+'s|'+spinner : '');
   if(sig===tuiSig) return;
   tuiSig=sig;
   host.innerHTML='';
   host.classList.toggle('on', !!sig);
   host.setAttribute('aria-hidden', sig?'false':'true');
   if(!sig) return;
-  const key=(label, seq, title)=>{ const b=document.createElement('button'); b.type='button'; b.textContent=label; if(title) b.title=title; b.onclick=()=>{ send('i', typeof seq==='function'?seq():seq); markActive(); }; return b; };
+  const key=(label, seq, title)=>{ const b=document.createElement('button'); b.type='button'; b.textContent=label; if(title) b.title=title;
+    b.onclick=()=>{ dispatchThreadKey(typeof seq==='function'?seq():seq, {name:target, live:liveStructured, label:title||label}); }; return b; };
   if(picker && picker.options.length){
     const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='choose'; host.appendChild(lbl);
     picker.options.forEach((o,i)=>{
       const b=document.createElement('button'); b.type='button'; b.className='opt'+(i===picker.selected?' sel':'');
       b.textContent=o.text; b.title=o.text;
-      b.onclick=()=>sendPickerChoice(picker, i);
+      b.onclick=()=>sendPickerChoice(picker, i, {name:target, live:liveStructured});
       host.appendChild(b);
     });
     const arrows=document.createElement('span'); arrows.className='lbl'; arrows.textContent='or'; host.appendChild(arrows);
@@ -2391,15 +2410,101 @@ function renderTuiControls(chrome){
     host.appendChild(key('^C','\x03','Ctrl-C'));
   }
 }
-// A numbered option answers with its digit; a cursor menu answers with arrows. Both end in Enter.
-function sendPickerChoice(picker, index){
-  const opt=picker.options[index]||{};
+function pickerChoiceSeq(picker, index){
+  const opt=(picker && picker.options && picker.options[index])||{};
   const m=/^\s*(?:\[(\d{1,2})\]|(\d{1,2})[.)]?)\s/.exec(String(opt.text||''));
-  if(m){ try{ send('i', (m[1]||m[2])+'\r'); }catch(e){} markActive(); return; }
-  const delta=(index|0)-(picker.selected|0);
-  const seq=(delta>0?'\x1b[B':'\x1b[A').repeat(Math.abs(delta)||0)+'\r';
+  if(m) return (m[1]||m[2])+'\r';
+  const delta=(index|0)-((picker&&picker.selected)|0);
+  return (delta>0?'\x1b[B':'\x1b[A').repeat(Math.abs(delta)||0)+'\r';
+}
+// A numbered option answers with its digit; a cursor menu answers with arrows. Both end in Enter.
+// In structured Live the choice is re-checked against the fresh screen before the fenced send, so a stale
+// button cannot answer a menu that has already changed or disappeared.
+function sendPickerChoice(picker, index, opts){
+  opts=opts||{};
+  const liveTarget=!!opts.live && chatMode==='live';
+  if(liveTarget){
+    const name=opts.name||current;
+    const e=liveChatState[name];
+    if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen || !threadsTermIdle()
+      || (threadsLastSignalAt && Date.now()-threadsLastSignalAt<150)){
+      flash('The terminal is updating — try the picker again'); return Promise.resolve(false);
+    }
+    const fresh=liveScreenChrome(name, e);
+    const fp=fresh && fresh.picker;
+    const wanted=String((picker&&picker.options&&picker.options[index]||{}).text||'');
+    if(!fp || !fp.options || !fp.options.length || (e && e.status==='ready' && !fp.options.some(o=>String(o.text||'')===wanted))){
+      flash('That option is no longer on screen — not sent'); return Promise.resolve(false);
+    }
+    let idx=fp.options.findIndex(o=>String(o.text||'')===wanted);
+    if(idx<0) idx=(index>=0 && index<fp.options.length)?index:-1;
+    if(idx<0){ flash('That option is no longer on screen — not sent'); return Promise.resolve(false); }
+    return dispatchThreadKey(pickerChoiceSeq(fp, idx), {name, live:true, label:'Option'});
+  }
+  const seq=pickerChoiceSeq(picker, index);
   try{ send('i', seq); }catch(e){}
   markActive();
+  return seq;
+}
+// One fenced action path for picker keys, interrupt/cancel buttons and composer Escape in structured Live.
+// Legacy/screen-mirror tabs keep the direct (unsigned) key path. A structured action must never queue
+// plaintext or outlive a leaf switch, and it refuses to run concurrently with a composer send.
+async function dispatchThreadKey(seq, opts){
+  opts=opts||{};
+  const name=opts.name||current;
+  if(!name) return false;
+  const seqValue=typeof seq==='function'?seq():seq;
+  const lc=liveChatState[name];
+  const structuredLive=!!(opts.live && chatMode==='live' && lc && lc.status==='ready');
+  if(!structuredLive){
+    try{ send('i', seqValue); }catch(e){}
+    markActive();
+    return true;
+  }
+  if(threadActionInFlight || threadSendInFlight){ flash('Another action is still in flight — try again'); return false; }
+  const originKey=String(lc.streamKey||'');
+  const originLeaf=String(lc.viewedSessionId||'');
+  const originReset=lc.resetGen||0;
+  const originGen=String(lc.fileId||'');
+  const changedFromOrigin=()=>{
+    const e=liveChatState[name];
+    return !e || e.status!=='ready' || String(e.streamKey||'')!==originKey
+      || String(e.viewedSessionId||'')!==originLeaf || (e.resetGen||0)!==originReset
+      || String(e.fileId||'')!==originGen;
+  };
+  threadActionInFlight=true;
+  try{
+    if(!(await fenceLiveChatBeforeSend(name))) return false;
+    if(chatMode!=='live'){ flash('Action cancelled — switched away from Live'); return false; }
+    if(current!==name){ flash('Active session changed — action not sent'); return false; }
+    if(changedFromOrigin()){ flash('Active leaf changed — action not sent'); return false; }
+    const lcNow=liveChatState[name];
+    if(!(ws && ws.readyState===1)){ flash('Not sent — live connection needed to verify the active leaf'); return false; }
+    const fence=beginLiveChatFence(name, lcNow);
+    if(!fence.rid){ flash('Not sent — could not fence the active leaf'); return false; }
+    let result=null;
+    try{
+      composerInputNoQueue=true;
+      result=await send('i', seqValue);
+    }catch(e){ result='dropped'; }
+    finally{ composerInputNoQueue=false; }
+    if(result!=='sent'){
+      cancelLiveChatFence(name, fence.rid);
+      flash('Not sent — live input could not be sent');
+      return false;
+    }
+    const ack=await fence.promise;
+    if(!ack.ok && !ack.legacy){
+      if(ack.code==='timeout') flash('Action unconfirmed — host did not acknowledge in time');
+      else flash('Action not sent — '+(ack.detail||ack.code||'active leaf changed'));
+      if(ack.code==='livechat-fence' || ack.code==='leaf-changed') pollLiveChat(name);
+      return false;
+    }
+    if(changedFromOrigin()){ flash('Active leaf changed — action not confirmed'); pollLiveChat(name); return false; }
+    markActive();
+    pollLiveChat(name);
+    return true;
+  } finally { threadActionInFlight=false; }
 }
 
 // ---- slash commands --------------------------------------------------------------------------------
@@ -2690,8 +2795,11 @@ function liveChatSkipHydration(name){
   return !!(e.code && ['unresolved-transcript','unresolved-leaf','ambiguous-gateway','stale-session','read-error','resolve-error','unknown-session'].includes(e.code));
 }
 function liveChatSig(name, e){
+  const ch=lastThreadChrome||{};
+  const pickerSig=(ch.picker && ch.picker.options && ch.picker.options.length)
+    ? 'pk:'+ch.picker.selected+':'+ch.picker.options.map(o=>o.text).join('|') : '';
   const parts=[name,e.status,e.streamKey,e.speaker||'',e.liveStatus||'',e.events.length,e.startOffset,e.endOffset,
-    e.hasOlder?'o':'',e.hasNewer?'n':'',e.loadingOlder?'l':'',e.olderError||'',e.boundaryLabel||'',e.unseen||0,e.lastError||''];
+    e.hasOlder?'o':'',e.hasNewer?'n':'',e.loadingOlder?'l':'',e.olderError||'',e.boundaryLabel||'',e.unseen||0,e.lastError||'',pickerSig];
   const tail=e.events.map(ev=>String(ev.id||'')+':'+String(ev.role||'')+':'+String(ev.text||'').length+':'
     +threadSigHash(String(ev.text||'')+String((ev.peer&&ev.peer.summary)||''))).join(',');
   return parts.join('|')+'#'+threadSigHash(tail);
@@ -2771,9 +2879,12 @@ function pollLiveChat(name){
   }).catch(err=>{ e.inflight=false; e.lastError=String(err&&err.message||err); }).finally(()=>{ if(e.inflightPromise===p) e.inflightPromise=null; });
   e.inflightPromise=p;
 }
-function loadEarlierLiveChat(name){
+function loadEarlierLiveChat(name, opts){
+  opts=opts||{};
+  const hop=opts.hop||0;
   const e=liveChatState[name]; if(!e || e.status!=='ready' || e.loadingOlder) return;
   if(!(e.hasOlder && e.startOffset>0)) return;
+  const prevStart=Number(e.startOffset)||0;
   e.loadingOlder=true; e.olderError=''; const gen=e.resetGen||0;
   liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.startAnchor, before:e.startOffset}).then(d=>{
     e.loadingOlder=false;
@@ -2796,9 +2907,20 @@ function loadEarlierLiveChat(name){
       e.byId[ev.id]=ev;
     }
     if(additions.length) e.events=additions.concat(e.events);
-    e.startOffset=Number(d.startOffset)||0; e.hasOlder=!!d.hasOlder;
+    const nextStart=Number(d.startOffset);
+    const startNum=Number.isFinite(nextStart)?nextStart:0;
+    // The cursor must move strictly backwards. A server that reports the same start offset would
+    // otherwise make "Load earlier" fetch forever; a page made only of overlapping ids gets one
+    // automatic follow-up hop so a legitimate overlap-only page does not look like a dead click.
+    const stalled=startNum>=prevStart;
+    e.startOffset=startNum;
+    e.hasOlder=!!d.hasOlder && !stalled;
     if(d.startAnchor!==undefined) e.startAnchor=String(d.startAnchor||'');
     if(e.events.length && e.startOffset===0) e.hasOlder=false;
+    if(!stalled && added===0 && e.hasOlder && startNum<prevStart && hop<1){
+      loadEarlierLiveChat(name, {hop:hop+1});
+      return;
+    }
     renderThreads(false);
   }).catch(err=>{ e.loadingOlder=false; e.olderError=String(err&&err.message||err); renderThreads(false); });
 }
@@ -2898,6 +3020,41 @@ async function fenceLiveChatBeforeSend(name){
   if(added) { liveChatRenderSig=''; renderThreads(false); }
   return true;
 }
+function leafChromeLabelMatches(a, b){
+  const norm=s=>String(s||'').replace(/\s+/g,' ').trim().toLowerCase();
+  const x=norm(a), y=norm(b);
+  if(!x || !y) return false;
+  if(x===y) return true;
+  if(x.length>=6 && y.length>=6 && (x.indexOf(y)===0 || y.indexOf(x)===0)) return true;
+  return false;
+}
+function liveLeafMatchesChrome(lcLeaf, chromeLeaf){
+  if(!lcLeaf || !chromeLeaf) return true;
+  const lcVals=[lcLeaf.label, lcLeaf.name].filter(Boolean);
+  const chVals=[chromeLeaf.label, chromeLeaf.name].filter(Boolean);
+  if(!lcVals.length || !chVals.length) return true;
+  for(const a of lcVals) for(const b of chVals) if(leafChromeLabelMatches(a,b)) return true;
+  return false;
+}
+// Screen MODEL chrome only (picker/spinner/completions/leaf bar) for structured Live. The transcript stream
+// stays the authority for messages; screen messages/prose are never fed into the bubble list. When the
+// terminal is mid-repaint keep the last chrome, and when the screen's active leaf contradicts the stream's
+// leaf suppress action chrome until both agree (leaf chips themselves stay usable).
+function liveScreenChrome(name, lc){
+  try{
+    if(!segmenterMatches() || !window.MuxThreads || !MuxThreads.inspectScreen) return lastThreadChrome || {};
+    if(!threadsTermIdle() || (threadsLastSignalAt && Date.now()-threadsLastSignalAt<150)) return lastThreadChrome || {};
+    const buf=threadRowsFromBuffer();
+    const screen=MuxThreads.inspectScreen(buf.rows, buf.kind, term.cols);
+    const chrome=(screen && screen.chrome) || {};
+    const bar=chrome.leafBar;
+    if(bar && bar.leaves && lc && lc.leaf){
+      const active=bar.leaves.find(l=>l.active);
+      if(active && !liveLeafMatchesChrome(lc.leaf, active)) return { leafBar: bar };
+    }
+    return chrome;
+  }catch(e){ return lastThreadChrome || {}; }
+}
 function renderLiveChatLoading(host, name){
   const e=liveEntry(name);
   if(host.dataset.livechat!=='loading'){ liveChatRenderSig=''; threadsLastSig=''; }
@@ -2909,6 +3066,28 @@ function renderLiveChatLoading(host, name){
   const d=document.createElement('div'); d.className='th-empty';
   d.textContent='Loading live events from the Gateway transcript…';
   host.appendChild(d);
+}
+function syncLiveJumpButton(host, e){
+  if(!host || !e) return;
+  const gap=host.scrollHeight-host.scrollTop-host.clientHeight;
+  let b=host.querySelector('.th-updated');
+  if(gap<80){
+    e.unseen=0;
+    if(b) b.remove();
+    return;
+  }
+  if(!b){
+    b=document.createElement('button'); b.type='button'; b.className='th-updated';
+    b.onclick=()=>{
+      const cur=liveChatState[current];
+      if(cur) cur.unseen=0;
+      forceBottomRender=true;
+      renderThreads(true);
+    };
+    host.appendChild(b);
+  }
+  const label=e.unseen>0 ? ('Jump to latest ('+e.unseen+' new)') : 'Jump to latest';
+  if(b.textContent!==label) b.textContent=label;
 }
 function renderLiveChatThreads(force, name){
   const host=$('#threads'); if(!host) return;
@@ -2927,7 +3106,10 @@ function renderLiveChatThreads(force, name){
   let anchor=null;
   if(!wasAtBottom){
     const hostTop=host.getBoundingClientRect().top;
-    for(const n of host.querySelectorAll('.lc-list > *, .th-statusnote, .th-live-boundary, .th-empty')){
+    // Anchor on a keyed event node first. Status banners above .lc-list have no id and cannot be found
+    // again after a prepend; choosing one here used to drop the reader to the top of the earlier page.
+    const candidates=[...host.querySelectorAll('.lc-list > *'), ...host.querySelectorAll('.th-live-boundary, .th-empty')];
+    for(const n of candidates){
       const r=n.getBoundingClientRect();
       if(r.height>0 && r.bottom>hostTop+2){
         anchor={ id:(n.dataset&&n.dataset.id)||'', text:(n.textContent||'').slice(0,60), viewportOffset:r.top-hostTop };
@@ -2953,7 +3135,8 @@ function renderLiveChatThreads(force, name){
   }
   if(e.liveStatus==='awaiting-approval'){
     const note=document.createElement('div'); note.className='th-statusnote live-notice lc-approval';
-    const txt=document.createElement('span'); txt.textContent='Waiting for approval in terminal';
+    const hasPicker=!!(lastThreadChrome && lastThreadChrome.picker && lastThreadChrome.picker.options && lastThreadChrome.picker.options.length);
+    const txt=document.createElement('span'); txt.textContent=hasPicker?'Approval needed — choose an option below':'Waiting for approval in terminal';
     const b=document.createElement('button'); b.type='button'; b.className='tchip'; b.textContent='Open terminal';
     b.onclick=()=>{ if(isMobile()) setMobileView('terminal'); else setDesktopChatView(false); };
     note.appendChild(txt); note.appendChild(b); headFrag.appendChild(note);
@@ -2977,14 +3160,7 @@ function renderLiveChatThreads(force, name){
   window.MuxLiveChat.syncList(list, e.events, {
     agentLabel: e.speaker || (e.leaf&&e.leaf.label) || 'agent',
   });
-  if(wasAtBottom){
-    e.unseen=0;
-  } else if(e.unseen>0){
-    const b=document.createElement('button'); b.type='button'; b.className='th-updated';
-    b.textContent='Jump to latest ('+e.unseen+' new)';
-    b.onclick=()=>{ e.unseen=0; forceBottomRender=true; renderThreads(true); };
-    host.appendChild(b);
-  }
+  if(wasAtBottom) e.unseen=0;
   if(forceBottomRender || wasAtBottom){
     host.scrollTop=host.scrollHeight;
     forceBottomRender=false;
@@ -3000,14 +3176,13 @@ function renderLiveChatThreads(force, name){
       host.scrollTop=oldScroll;
     }
   }
+  syncLiveJumpButton(host, e);
 }
 function liveChatScrollNote(){
   const host=$('#threads'); if(!host || !chatSurfaceActive() || chatMode!=='live' || !current) return;
-  const e=liveChatState[current]; if(!e || e.status!=='ready' || !e.unseen) return;
-  if(host.scrollHeight-host.scrollTop-host.clientHeight<80){
-    e.unseen=0;
-    const b=host.querySelector('.th-updated'); if(b) b.remove();
-  }
+  const e=liveChatState[current]; if(!e || e.status!=='ready') return;
+  if(host.scrollHeight-host.scrollTop-host.clientHeight<80) e.unseen=0;
+  syncLiveJumpButton(host, e);
 }
 if($('#threads')) $('#threads').addEventListener('scroll', liveChatScrollNote, {passive:true});
 // Periodic poll keeps the live stream moving even while the terminal repaints silently.
@@ -3036,16 +3211,19 @@ function renderThreads(force){
   if(chatMode==='live'){
     const lc=ensureLiveChatLoaded(current);
     if(lc.status==='loading'){
+      lastThreadChrome={};
       renderThreadNav(current, null);
-      renderTuiControls({});
+      renderTuiControls({}, {live:true, name:current, liveStatus:'loading'});
       renderSlashTray({});
       renderLiveChatLoading(host, current);
       return;
     }
     if(lc.status==='ready'){
-      renderThreadNav(current, null);
-      renderTuiControls({});
-      renderSlashTray({});
+      const chrome=liveScreenChrome(current, lc);
+      lastThreadChrome=chrome;
+      renderThreadNav(current, chrome);
+      renderTuiControls(chrome, {live:true, name:current, liveStatus:lc.liveStatus});
+      renderSlashTray(chrome);
       renderLiveChatThreads(force, current);
       return;
     }
@@ -3203,7 +3381,7 @@ function renderThreads(force){
   });
   for(let i=keep;i<list.length;i++){
     const m=list[i];
-    const node=threadNodeFor(m);
+    const node=(m.kind==='compaction_boundary'||m.kind==='compaction_summary') ? transcriptNodeFor(m) : threadNodeFor(m);
     if(!node) continue;
     node.dataset.id=String(m.id||'');
     node.dataset.sig=threadMsgSig(m);
@@ -3472,10 +3650,11 @@ function scheduleThreadsRender(){
 // The composer is not a second input channel: it hands text to the SAME path the terminal uses (term.paste
 // -> onData -> send), so the lease checks, mouse-report stripping and signing all still apply. Sending is
 // text plus one CR, which is exactly what pressing Enter in the terminal does.
+let threadActionInFlight=false;
 let threadSendInFlight=false;
 async function sendThreadMessage(){
   const ta=$('#threadinput'); if(!ta) return;
-  if(threadSendInFlight) return;
+  if(threadSendInFlight || threadActionInFlight) return;
   if(chatMode==='transcript'){ flash('Switch to Live to send into this session'); return; }
   const text=ta.value; if(!text.trim()) return;
   if(!current){ flash('No session open'); return; }
@@ -3651,7 +3830,14 @@ function initMobileViews(){
       ta.addEventListener('keydown', e=>{
         if(e.key==='Escape'){
           if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || chatMode==='transcript' || !current) return;
-          e.preventDefault(); e.stopPropagation(); clearMods(); send('i', escKeySeq()); markActive(); return;
+          e.preventDefault(); e.stopPropagation(); clearMods();
+          const escapeEntry=liveChatState[current];
+          if(escapeEntry && escapeEntry.status==='ready'){
+            void dispatchThreadKey(escKeySeq(), {name:current, live:true, label:'Escape'});
+          } else {
+            send('i', escKeySeq()); markActive();
+          }
+          return;
         }
         if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendThreadMessage(); }
       });
@@ -4381,7 +4567,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2027-01-02-har34-projects';
+window.__muxBuild = window.__muxBuild || '2027-01-02-har30-threads-messenger';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
