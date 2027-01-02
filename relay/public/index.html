@@ -2935,8 +2935,11 @@ function draftOriginMismatch(){
   return '';
 }
 function draftCanConfirmCurrent(){
+  if(chatMode!=='live') return true;
   const e=liveChatState[current];
-  if(!e || e.status!=='ready') return false;
+  if(!e) return false;
+  if(liveChatLegacySendAllowed(e)) return true;
+  if(e.status!=='ready') return false;
   const id=draftOriginIdentity(current);
   return !!(id.streamKey || id.leafId);
 }
@@ -2975,9 +2978,8 @@ function hideDraftNotice(){
   notice.hidden=true; notice.textContent='';
 }
 function confirmDraftForCurrentLeaf(){
-  const e=liveChatState[current];
   const id=draftOriginIdentity(current);
-  if(!e || e.status!=='ready' || !(id.streamKey || id.leafId)){
+  if(!draftCanConfirmCurrent()){
     flash('Wait for the active leaf to resolve before confirming this draft');
     return;
   }
@@ -3155,8 +3157,8 @@ async function fenceLiveChatBeforeSend(name){
     || (liveChatController && liveChatController.activeSession()!==name)
     || (e.attachGen||0)!==startAttachGen || (e.resetGen||0)!==startReset || e.streamKey!==startKey;
   if(e.inflight && e.inflightPromise){ try{ await e.inflightPromise; }catch(err){} }
-  if(liveChatLegacySendAllowed(e)) return true;
   if(stale()){ flash('Active leaf changed — review before sending'); return false; }
+  if(liveChatLegacySendAllowed(e)) return true;
   if(e.status!=='ready'){ flash('Live stream unavailable — not sent'); return false; }
   let d;
   try{ d=await liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}); }

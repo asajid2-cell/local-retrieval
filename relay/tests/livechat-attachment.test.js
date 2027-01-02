@@ -462,6 +462,75 @@ test('a fresh-tail rebase that itself exceeds the character cap at offset zero i
   assert.deepEqual(Array.from(e.events, x => x.id), ['huge2']);
 });
 
+test('front-trimmed paging rebase that discovers a leaf replacement stays on the new leaf and does not page it', async () => {
+  const { controller, fetchKit, events, setBottom } = makeController();
+  controller.activate('A');
+  const e = controller.entry('A');
+  const initial = Array.from({ length: 1000 }, (_, i) => ({ id: 'a' + i, role: 'user', text: 'x' }));
+  controller.load('A');
+  fetchKit.calls[0].resolve(base({ events: initial, startOffset: 0, endOffset: 1000, hasOlder: true }));
+  await e.loadPromise;
+  controller.poll('A');
+  const pollPromise = e.inflightPromise;
+  fetchKit.calls[1].resolve(base({
+    events: [{ id: 'p0', role: 'user', text: 'y' }], endOffset: 1100, endAnchor: 'ea2',
+  }));
+  await pollPromise;
+  assert.equal(e.frontTrimmed, true);
+  setBottom(false);
+  events.length = 0;
+  controller.loadEarlier('A');
+  const rebasePromise = e.olderPromise;
+  assert.equal(fetchKit.calls.length, 3);
+  const replacement = Array.from({ length: 1001 }, (_, i) => ({ id: 'b' + i, role: 'assistant', text: 'z' }));
+  fetchKit.calls[2].resolve(base({
+    streamKey: 'root|leaf2', speaker: 'Leaf 2: two', viewedSessionId: 'leaf2',
+    leaf: { sessionId: 'leaf2', number: 2, name: 'two', label: 'Leaf 2: two', isRoot: false },
+    events: replacement, startOffset: 100, endOffset: 1101, hasOlder: true,
+  }));
+  await rebasePromise;
+  assert.equal(e.events.length, 1000, 'a leaf replacement applies normal retention immediately');
+  assert.deepEqual(Array.from(e.events, x => x.id), replacement.slice(1).map(x => x.id));
+  assert.match(e.boundaryLabel, /Leaf 2: two/, 'the new leaf boundary must be preserved');
+  assert.equal(fetchKit.calls.length, 3, 'must not auto-page the newly discovered leaf');
+  assert.ok(events.some(x => x.type === 'replace'), 'leaf replacement is reported');
+  assert.ok(events.some(x => x.type === 'notify' && x.kind === 'poll'));
+});
+
+test('an aborted load cannot wedge the attachment in loading', async () => {
+  const a = makeController();
+  a.controller.activate('A');
+  const ea = a.controller.entry('A');
+  a.controller.load('A');
+  a.controller.abort('A');
+  assert.equal(ea.status, 'unavailable');
+  assert.equal(ea.code, 'aborted');
+  assert.equal(ea.attemptedAt, 0);
+  assert.ok(a.events.some(x => x.type === 'notify' && x.kind === 'status'));
+
+  const b = makeController();
+  b.controller.activate('A');
+  const eb = b.controller.entry('A');
+  b.controller.load('A');
+  b.fetchKit.calls[0].resolve({ ok: false, code: 'aborted', detail: 'backgrounded' });
+  await eb.loadPromise;
+  assert.equal(eb.status, 'unavailable');
+  assert.equal(eb.code, 'aborted');
+  assert.equal(eb.attemptedAt, 0);
+  assert.ok(b.events.some(x => x.type === 'notify' && x.kind === 'status'));
+
+  const c = makeController();
+  c.controller.activate('A');
+  const ec = c.controller.entry('A');
+  c.controller.load('A');
+  c.fetchKit.calls[0].reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+  await ec.loadPromise;
+  assert.equal(ec.status, 'unavailable');
+  assert.equal(ec.code, 'aborted');
+  assert.equal(ec.attemptedAt, 0);
+  assert.ok(c.events.some(x => x.type === 'notify' && x.kind === 'status'));
+});
+
 test('applyTail never reactivates an abandoned session attachment', async () => {
   const { controller, fetchKit } = makeController();
   controller.activate('A');

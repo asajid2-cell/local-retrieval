@@ -525,7 +525,7 @@
     entry.loadToken = null; entry.inflight = false; entry.inflightToken = null; entry.olderToken = null;
     entry.unseen = 0; entry.trimPending = false; entry.frontTrimmed = false;
     var initialDropped = 0;
-    if (opts.deferTrim) {
+    if (opts.deferTrim && !identityChanged) {
       entry.trimPending = entry.events.length > ATTACH_MAX_EVENTS || entry.chars > ATTACH_MAX_CHARS;
     } else {
       initialDropped = trimEvents(entry, { hasOlder: false });
@@ -587,6 +587,7 @@
       abortField(e, '_olderAbort');
       e.loadToken = null; e.inflightToken = null; e.olderToken = null;
       e.inflight = false; e.loadingOlder = false;
+      if (e.status === 'loading') e.status = 'idle';
     }
     function schedulePoll(name, e, delay) {
       clearTimer(e);
@@ -646,7 +647,10 @@
           e.sig = '';
           notify(name, 'load');
         } else {
-          if (d && d.code === 'aborted') return;
+          if (d && d.code === 'aborted') {
+            e.status = 'unavailable'; e.code = 'aborted'; e.detail = 'aborted'; e.attemptedAt = 0;
+            notify(name, 'status'); return;
+          }
           e.status = (d && d.code === 'unsupported') ? 'unsupported' : 'unavailable';
           e.code = (d && d.code) || 'error'; e.detail = (d && d.detail) || ''; e.attemptedAt = now();
           notify(name, 'status');
@@ -654,7 +658,10 @@
       }, function (err) {
         if (entries[name] !== e || e.attachGen !== gen || e.loadToken !== token) return;
         e.loadToken = null; e._loadAbort = null;
-        if (err && (err.name === 'AbortError' || err.code === 'aborted')) return;
+        if (err && (err.name === 'AbortError' || err.code === 'aborted')) {
+          e.status = 'unavailable'; e.code = 'aborted'; e.detail = 'aborted'; e.attemptedAt = 0;
+          notify(name, 'status'); return;
+        }
         e.status = 'unavailable'; e.code = 'network'; e.detail = String(err && err.message || err); e.attemptedAt = now();
         notify(name, 'status');
       });
@@ -718,7 +725,7 @@
         if (d.liveStatus !== undefined) e.liveStatus = String(d.liveStatus || '');
         e.lastError = '';
         if (added > 0 && !wasAtBottom) e.unseen = (e.unseen || 0) + added;
-        if (added > 0 || d.hasNewer || e.liveStatus !== prevStatus) {
+        if (added > 0 || res.dropped > 0 || d.hasNewer || e.liveStatus !== prevStatus) {
           if (e.liveStatus !== prevStatus) notify(name, 'status');
           else notify(name, 'poll');
         }
@@ -771,7 +778,15 @@
           }
           cancelEntryWork(e);
           var baseInfo = applyTailToEntry(e, d, { now: now, deferTrim: true });
-          if (baseInfo.identityChanged) onReplace(name, baseInfo);
+          if (baseInfo.identityChanged) {
+            // The fresh tail moved to another leaf: stay on that leaf's new tail instead of paging
+            // the old leaf's cursor into it; applyTailToEntry already enforced normal retention.
+            onReplace(name, baseInfo);
+            e.sig = '';
+            notify(name, 'poll');
+            notify(name, 'older');
+            return;
+          }
           e.boundaryLabel = ''; e.sig = '';
           notify(name, 'poll');
           if (entries[name] === e && e.status === 'ready' && e.hasOlder && e.startOffset > 0) {
@@ -896,7 +911,13 @@
       prependEvents: prependEvents,
       abort: function (name) {
         var e = entries[name];
-        if (e) cancelEntryWork(e);
+        if (!e) return;
+        var wasLoading = e.status === 'loading';
+        cancelEntryWork(e);
+        if (wasLoading) {
+          e.status = 'unavailable'; e.code = 'aborted'; e.detail = 'aborted'; e.attemptedAt = 0;
+          notify(name, 'status');
+        }
       },
       maxEvents: ATTACH_MAX_EVENTS,
       maxChars: ATTACH_MAX_CHARS,

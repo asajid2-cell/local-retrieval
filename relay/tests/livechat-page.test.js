@@ -2034,6 +2034,94 @@ test('HAR-78: confirming a draft requires the resolved current leaf, not an empt
   });
 });
 
+test('HAR-78: a draft can be confirmed on an unsupported legacy session', async t => {
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      if (m.s === OTHER_SESSION && !m.key) return { ok: false, code: 'unsupported', detail: 'legacy host' };
+      if (m.s === SESSION && !m.key) {
+        return basePayload({ tab: SESSION, events: [{ id: 'legacy#0', role: 'user', kind: 'text', text: 'base' }] });
+      }
+      return basePayload({ tab: m.s, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.focus('#threadinput');
+    await page.locator('#threadinput').fill('draft for legacy destination');
+    await page.evaluate(other => connect(other), OTHER_SESSION);
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#draftnotice');
+      const c = n && n.querySelector('button.confirm');
+      const s = liveChatState['tab-other'];
+      return n && !n.hidden && /tab-other/.test(n.textContent || '') && c && s && s.status === 'unsupported';
+    }, null, { timeout: 5000 });
+    const pending = await page.evaluate(() => ({
+      status: liveChatState['tab-other'].status,
+      legacy: liveChatLegacySendAllowed(liveChatState['tab-other']),
+      disabled: document.querySelector('#draftnotice button.confirm').disabled,
+    }));
+    assert.equal(pending.status, 'unsupported');
+    assert.equal(pending.legacy, true);
+    assert.equal(pending.disabled, false, 'Confirm is enabled for an unsupported legacy destination');
+    await page.evaluate(() => document.querySelector('#draftnotice button.confirm').click());
+    const after = await page.evaluate(() => ({
+      hidden: document.querySelector('#draftnotice').hidden,
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+      draft: document.querySelector('#threadinput').value,
+    }));
+    assert.equal(after.hidden, true);
+    assert.equal(after.origin.session, OTHER_SESSION);
+    assert.equal(after.draft, 'draft for legacy destination');
+  });
+});
+
+test('HAR-78: a stale preflight after a poll becomes legacy-allowed still refuses an abandoned session', async t => {
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      if (m.s === OTHER_SESSION && !m.key) {
+        return basePayload({
+          tab: OTHER_SESSION, streamKey: 'other|leafB', speaker: 'Leaf 30: otherleaf', viewedSessionId: 'leafB',
+          leaf: { sessionId: 'leafB', number: 30, name: 'otherleaf', label: 'Leaf 30: otherleaf', isRoot: false },
+          startOffset: 5, endOffset: 50, events: [{ id: 'b#0', role: 'user', kind: 'text', text: 'other session' }],
+        });
+      }
+      if (m.s === SESSION && !m.key) {
+        return basePayload({ tab: SESSION, events: [{ id: 'a#0', role: 'user', kind: 'text', text: 'current session' }] });
+      }
+      return basePayload({ tab: m.s, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => {
+      const e = liveChatState['tab-2bf8'];
+      let resolveHold;
+      const hold = new Promise(r => { resolveHold = r; });
+      e.inflight = true;
+      e.inflightPromise = hold;
+      window.__releaseHold = resolveHold;
+      window.__legacyStale = fenceLiveChatBeforeSend('tab-2bf8');
+    });
+    const result = await page.evaluate(other => {
+      // The abandoned attachment's poll settles to a legacy-allowed unsupported state, then the user
+      // switches away before the preflight continuation runs.
+      liveChatState['tab-2bf8'].status = 'unsupported';
+      liveChatState['tab-2bf8'].code = 'unsupported';
+      window.__releaseHold();
+      connect(other);
+      return window.__legacyStale;
+    }, OTHER_SESSION);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="b#0"]'), null, { timeout: 8000 });
+    const after = await page.evaluate(() => ({
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      otherEvents: liveChatState['tab-other'].events.map(e => e.id),
+    }));
+    assert.equal(result, false, 'stale preflight must be refused even if the abandoned entry became legacy-allowed');
+    assert.deepEqual(after.stateKeys, [OTHER_SESSION], 'abandoned session is not reactivated');
+    assert.deepEqual(after.otherEvents, ['b#0']);
+  });
+});
+
 test('HAR-78: a draft edited while awaiting the receipt keeps its original origin across a session switch', async t => {
   await withLivePage(t, {
     sessionNames: [SESSION, OTHER_SESSION],
