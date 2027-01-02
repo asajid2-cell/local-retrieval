@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const WebSocket = require('ws');
 const { RelayHarness, HOST_CAPS, waitFor } = require('./harness');
 
 const EVENTS_FIXTURE = path.join(__dirname, 'fixtures', 'har61-livechat-events.json');
@@ -205,6 +206,37 @@ test('relay allowlists nested peer metadata and refuses over-budget event pages 
     assert.equal(over.status, 200, over.text);
     assert.equal(over.body.ok, false, 'an over-budget host page is refused, not silently sliced');
     assert.equal(over.body.code, 'bad-host-reply');
+  });
+});
+
+test('relay forwards a composer leaf fence immediately before the next input and only once', async t => {
+  await withRelay(t, [...HOST_CAPS, 'livechat'], async ({ harness, host }) => {
+    const hostSeen = [];
+    host.ws.on('message', raw => {
+      try { const m = JSON.parse(raw.toString()); if (m) hostSeen.push(m); } catch {}
+    });
+    const viewer = new WebSocket(`ws://127.0.0.1:${harness.port}/ws?session=${SESSION}&cols=100&rows=30`);
+    await new Promise((res, rej) => { viewer.once('open', res); viewer.once('error', rej); });
+    try {
+      viewer.send('f' + JSON.stringify({ s: SESSION, key: FIXTURE.streamKey, leaf: '674546f0-5a0e-453b-8612-cfbbaa3275c8' }));
+      viewer.send('ihello');
+      await waitFor(() => hostSeen.some(m => m.t === 'i'), 'fenced input forwarded to host');
+      const fenceIdx = hostSeen.findIndex(m => m.t === 'fence');
+      const inputIdx = hostSeen.findIndex(m => m.t === 'i');
+      assert.ok(fenceIdx >= 0 && fenceIdx < inputIdx, 'fence arrives before its input');
+      const fence = hostSeen[fenceIdx];
+      assert.equal(fence.kind, 'livechat');
+      assert.equal(fence.s, SESSION);
+      assert.equal(fence.key, FIXTURE.streamKey);
+      assert.equal(fence.leaf, '674546f0-5a0e-453b-8612-cfbbaa3275c8');
+      assert.equal(Buffer.from(hostSeen[inputIdx].d, 'base64').toString(), 'hello');
+      const before = hostSeen.length;
+      viewer.send('iworld');
+      await waitFor(() => hostSeen.slice(before).some(m => m.t === 'i'), 'plain input after fence');
+      assert.equal(hostSeen.slice(before).filter(m => m.t === 'fence').length, 0, 'fence is one-shot');
+    } finally {
+      viewer.close();
+    }
   });
 });
 

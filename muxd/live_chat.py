@@ -521,6 +521,14 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
     return last_error
 
 
+def fence_matches(resolved, fence_key, fence_leaf):
+    """True when a host-resolved stream still matches the composer's leaf fence."""
+    if not isinstance(resolved, dict) or not resolved.get("ok"):
+        return False
+    return (str(resolved.get("streamKey") or "") == str(fence_key or "")
+            and str(resolved.get("viewedSessionId") or "") == str(fence_leaf or ""))
+
+
 # ---- Transcript JSONL -> normalized events -------------------------------------------------------
 
 def _redact_secrets(text):

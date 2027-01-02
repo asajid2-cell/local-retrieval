@@ -517,6 +517,12 @@ function sendHost(obj) { if (hostUp()) { try { hostWs.send(JSON.stringify(obj));
 // this session has a slot, the bytes go as one binary frame with no base64 in either direction. A session
 // with no slot (created since the last hello) falls back to the JSON frame, which is also the only format
 // an old muxd understands — so the capability gate and the slot check are the whole compatibility story.
+function sendHostLiveChatFence(name, client) {
+  const fence = client && client.liveChatFence;
+  if (client) client.liveChatFence = null;
+  if (!fence) return true;
+  return sendHost({ t: 'fence', s: name, kind: 'livechat', key: fence.key, leaf: fence.leaf });
+}
 function sendHostInput(name, channelId, body, rid = '') {
   if (!hostUp()) return false;
   // The correlation id rides its own small frame so the input bytes are never touched and BOTH host
@@ -5915,10 +5921,26 @@ wss.on('connection', async (ws, req) => {
         if (MUX_INSTRUMENT) client.pendingInstrRid = s.slice(1);
         return;
       }
+      if (s[0] === 'f') {
+        // Composer leaf fence: not authority by itself, just the leaf the page believes it is sending
+        // into. It rides to the PC host immediately before the next input so muxd verifies at dispatch.
+        try {
+          const f = JSON.parse(s.slice(1));
+          if (f && typeof f.key === 'string' && f.key.length > 0 && f.key.length <= 512
+              && typeof f.leaf === 'string' && f.leaf.length > 0 && f.leaf.length <= 128) {
+            client.liveChatFence = { key: f.key, leaf: f.leaf };
+          }
+        } catch {}
+        return;
+      }
       if (s[0] === 'i') {
         const receivedAt = MUX_INSTRUMENT ? performance.now() : 0;
         const rid = MUX_INSTRUMENT ? String(client.pendingInstrRid || '') : '';
         if (MUX_INSTRUMENT) client.pendingInstrRid = null;
+        if (!sendHostLiveChatFence(name, client)) {
+          try { ws.close(1013, 'PC mux host offline'); } catch {}
+          return;
+        }
         // The origin key must stay `name + ':'`: a plain-input refusal carries no intentId, so the
         // reply router looks up exactly that key. The rid is measurement-only and must not key it.
         rememberHostInputOrigin(name + ':', client.id);
@@ -5953,6 +5975,10 @@ wss.on('connection', async (ws, req) => {
           if (!bodyB64) return;
           delete out.auth;
           out.d = bodyB64;
+        }
+        if (out.t === 'i' && !sendHostLiveChatFence(name, client)) {
+          try { ws.close(1013, 'PC mux host offline'); } catch {}
+          return;
         }
         if (!sendHost(out)) { try { ws.close(1013, 'PC mux host offline'); } catch {} return; }
         if (MUX_INSTRUMENT && out.t === 'i') {

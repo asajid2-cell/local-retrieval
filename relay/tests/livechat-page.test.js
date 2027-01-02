@@ -524,6 +524,9 @@ test('composer fails closed on unresolved Gateway stream, serializes double subm
     }));
     assert.equal(out.text, 'single serialized send', 'draft remains when post-paste verification rejects');
     assert.equal(out.inputs.filter(d => d === 'isingle serialized send').length, 1, 'double submit pasted exactly once');
+    const fences = out.inputs.filter(d => d.startsWith('f'));
+    assert.equal(fences.length, 1, 'one host fence accompanies the paste; none for a rejected Enter');
+    assert.equal(JSON.parse(fences[0].slice(1)).key, FIXTURE.streamKey, 'fence carries the verified stream key');
     assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'Enter is never sent after the leaf changed during paste');
     assert.ok(!out.disabled, 'send button is re-enabled after the in-flight lock clears');
   });

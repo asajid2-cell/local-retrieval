@@ -782,5 +782,15 @@ class HardeningTests(unittest.TestCase):
             live_chat.MAX_PAGE_EVENTS = old_events
 
 
+class FenceTests(unittest.TestCase):
+    def test_fence_matches_stream_and_viewed_leaf(self):
+        base = {"ok": True, "streamKey": "fam|leaf-a", "viewedSessionId": "leaf-a"}
+        self.assertTrue(live_chat.fence_matches(base, "fam|leaf-a", "leaf-a"))
+        self.assertFalse(live_chat.fence_matches(base, "fam|leaf-b", "leaf-a"))
+        self.assertFalse(live_chat.fence_matches(base, "fam|leaf-a", "leaf-b"))
+        self.assertFalse(live_chat.fence_matches({"ok": False}, "fam|leaf-a", "leaf-a"))
+        self.assertFalse(live_chat.fence_matches(None, "fam|leaf-a", "leaf-a"))
+
+
 if __name__ == "__main__":
     unittest.main()

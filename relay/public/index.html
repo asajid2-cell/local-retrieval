@@ -2776,6 +2776,14 @@ function liveChatLegacySendAllowed(e){
   // composer path. A Gateway tab whose structured stream is unresolved or failed stays fail-closed.
   return !!(e && (e.status==='unsupported' || e.code==='no-gateway-session'));
 }
+function sendLiveChatFence(name, e){
+  // Host-enforced dispatch fence: accompanies the next terminal input only, so muxd re-checks the
+  // active leaf at the moment it accepts the bytes (not merely when this page asked).
+  if(!e || e.status!=='ready') return true;
+  if(!(ws && ws.readyState===1)) return false;
+  try{ ws.send('f'+JSON.stringify({s:name, key:String(e.streamKey||''), leaf:String(e.viewedSessionId||'')})); return true; }
+  catch(err){ return false; }
+}
 async function fenceLiveChatBeforeSend(name){
   if(chatMode!=='live') return true;
   const e=liveChatState[name];
@@ -3408,11 +3416,20 @@ async function sendThreadMessage(){
   try {
     if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
     if(current!==sendTarget) return;
+    const lcNow=liveChatState[sendTarget];
+    const structuredLive=!!(lcNow && lcNow.status==='ready');
+    if(structuredLive && !(ws && ws.readyState===1)){
+      flash('Not sent — live connection needed to verify the active leaf. Your text is still here.');
+      return;
+    }
     // The one case we can settle without touching the terminal: no socket and no queue means no path at all.
     // Anything else has to attempt the send, because only the buffer knows whether it can hold the bytes -
     // and a refused buffer is a DROP, not a queue. Clearing the box before that was known is how a message
     // could disappear with nothing on screen and nothing in the session.
     if(!(ws && ws.readyState===1) && !inputQueue){ flash('Not sent - no connection. Your text is still here.'); return; }
+    if(!sendLiveChatFence(sendTarget, lcNow)){
+      flash('Not sent — could not verify the active leaf. Your text is still here.'); return;
+    }
     const seen=[];
     inputSendProbe.sink=seen;
     let pasted=true;
@@ -3426,6 +3443,9 @@ async function sendThreadMessage(){
     // switch or stream reset during paste cannot route this draft to another agent.
     if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
     if(current!==sendTarget) return;
+    if(!sendLiveChatFence(sendTarget, liveChatState[sendTarget])){
+      flash('Not sent — could not verify the active leaf before Enter. Your text is still here.'); return;
+    }
     // Only now is the text committed: clear the box, then send the Enter the terminal would have sent.
     ta.value=''; ta.style.height='auto';
     hideSlashTray();

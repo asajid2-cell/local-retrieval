@@ -6957,6 +6957,24 @@ async def main():
                         # own small frame. Keyed by session so two lanes can never steal each other's rid;
                         # the relay stamps `s` so this frame lands on the same lane as its input.
                         pending_instr = {}
+                        livechat_fences = {}
+
+                        def consume_livechat_fence(fence_name, fence_session):
+                            fence = livechat_fences.pop(fence_name, None)
+                            if not fence:
+                                return None, None
+                            if time.monotonic() - float(fence.get("at") or 0) > 20.0:
+                                return False, "livechat fence expired"
+                            pid = int(getattr(fence_session, "child_pid", 0) or 0)
+                            token = str(getattr(fence_session, "child_start_token", "") or "")
+                            if pid <= 0 or not _same_process_instance(pid, token):
+                                return False, "registered tab process changed"
+                            resolved = live_chat.resolve_transcript(pid)
+                            if not isinstance(resolved, dict) or not resolved.get("ok"):
+                                return False, str((resolved or {}).get("code") or "unresolved transcript")
+                            if not live_chat.fence_matches(resolved, fence.get("key"), fence.get("leaf")):
+                                return False, "active leaf changed"
+                            return True, None
 
                         async def handle_relay_frame(raw):
                             try:
@@ -6985,6 +7003,13 @@ async def main():
                                         bsession = sessions.get(bname)
                                         if bsession is None:
                                             return
+                                        fence_ok, fence_err = consume_livechat_fence(bname, bsession)
+                                        if fence_ok is False:
+                                            await ws.send(json.dumps({
+                                                "t": "err", "s": bname, "code": "livechat-fence",
+                                                "error": "livechat-fence", "detail": fence_err,
+                                            }))
+                                            return
                                         bprincipal, bbody, brefusal = authorize_relay_input(bm, bsession)
                                         if brefusal is not None:
                                             refused = brefusal.frame(bname)
@@ -7010,6 +7035,18 @@ async def main():
                                     # Correlation only; applied to the very next input on this session.
                                     if MUX_INSTRUMENT:
                                         pending_instr[name] = str(m.get("rid") or "")
+                                    return
+                                if t == "fence":
+                                    # Composer leaf fence from the relay for the NEXT input on this session.
+                                    # Stored one-shot; no PTY write happens here.
+                                    if m.get("kind") == "livechat" and name in sessions:
+                                        fkey = m.get("key")
+                                        fleaf = m.get("leaf")
+                                        if (isinstance(fkey, str) and isinstance(fleaf, str)
+                                                and 0 < len(fkey) <= 512 and 0 < len(fleaf) <= 128):
+                                            livechat_fences[name] = {
+                                                "key": fkey, "leaf": fleaf, "at": time.monotonic(),
+                                            }
                                     return
                                 if t == "create":
                                     violation = remote_create_violation(m)
@@ -7153,6 +7190,14 @@ async def main():
                                     if not m.get("rid") and rid_pending:
                                         m["rid"] = rid_pending
                                     input_session = sessions[name]
+                                    fence_ok, fence_err = consume_livechat_fence(name, input_session)
+                                    if fence_ok is False:
+                                        log(f"[{name}] input refused: livechat-fence: {fence_err}")
+                                        await ws.send(json.dumps({
+                                            "t": "err", "s": name, "code": "livechat-fence",
+                                            "error": "livechat-fence", "detail": fence_err,
+                                        }))
+                                        return
                                     # Remote input is proof the owning device is still there: refresh the
                                     # pin TTL so an idle hands-on viewer does not lose the grid.
                                     owner_touch(input_session)
