@@ -2290,7 +2290,7 @@ function renderTuiControls(chrome){
   host.classList.toggle('on', !!sig);
   host.setAttribute('aria-hidden', sig?'false':'true');
   if(!sig) return;
-  const key=(label, seq, title)=>{ const b=document.createElement('button'); b.type='button'; b.textContent=label; if(title) b.title=title; b.onclick=()=>{ send('i', seq); markActive(); }; return b; };
+  const key=(label, seq, title)=>{ const b=document.createElement('button'); b.type='button'; b.textContent=label; if(title) b.title=title; b.onclick=()=>{ send('i', typeof seq==='function'?seq():seq); markActive(); }; return b; };
   if(picker && picker.options.length){
     const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='choose'; host.appendChild(lbl);
     picker.options.forEach((o,i)=>{
@@ -2303,10 +2303,10 @@ function renderTuiControls(chrome){
     host.appendChild(key('↑','\x1b[A','Up'));
     host.appendChild(key('↓','\x1b[B','Down'));
     host.appendChild(key('⏎','\r','Enter'));
-    host.appendChild(key('esc','\x1b','Escape'));
+    host.appendChild(key('esc', escKeySeq, 'Escape'));
   } else {
     const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent=String(spinner||'').trim().slice(0,42)||'working'; host.appendChild(lbl);
-    host.appendChild(key('esc','\x1b','Interrupt / cancel'));
+    host.appendChild(key('esc', escKeySeq, 'Interrupt / cancel'));
     host.appendChild(key('^C','\x03','Ctrl-C'));
   }
 }
@@ -6328,6 +6328,15 @@ function createMouseGuard(){
   // and only an app that asked should receive them. Kept apart from `modes` so the mouse leak-latch (which
   // wipes `modes` to force a re-arm) can never silently switch focus reporting off.
   let focusOn = false;
+  // KITTY KEYBOARD PROTOCOL (HAR-54). The Gateway enables it via CSI > 1 u (push flags, bit 1 =
+  // disambiguate escape codes) and pops via CSI < u; under it the Escape KEY is reported as CSI 27 u,
+  // while a lone 0x1b is treated as an incomplete prefix by the terminal input path and can be dropped.
+  // Push/pop are a STACK, so unlike DECSET this is not idempotent: a sequence must be consumed exactly
+  // once, at the chunk boundary (only completions ending in the NEW bytes are applied; kittyTail carries
+  // the last 64 bytes so a sequence split across frames still completes).
+  let kittyStack = [];    // saved flag sets, bottom -> top (the current flags are kittyFlags)
+  let kittyFlags = 0;
+  let kittyTail = [];
 
   const tracking = () => TRACK.some(m => modes[m]);
   const mouseActive = () => TRACK.some(m => xtermModes[m]);
@@ -6375,6 +6384,52 @@ function createMouseGuard(){
         } else { delete modes[mode]; delete xtermModes[mode]; }
       }
       i = end;
+    }
+    // Kitty keyboard protocol: CSI > flags u (push), CSI < n u (pop, default 1), CSI = flags ; mode u
+    // (1 set / 2 OR / 3 clear). CSI ? u is the app's QUERY (a request, never state) and is ignored.
+    {
+      const kfrom = kittyTail.length;
+      const kn = kfrom + body.length;
+      const kat = i => (i < kfrom ? kittyTail[i] : body.at(i - kfrom));
+      for(let i = 0; i + 2 < kn; i++){
+        if(kat(i) !== 0x1b || kat(i+1) !== 0x5b) continue;
+        const kind = kat(i+2);
+        if(kind !== 0x3e && kind !== 0x3c && kind !== 0x3d) continue;   // > < =
+        let j = i + 3, p1 = -1, p2 = -1, cur = 0, hasDigit = false, sep = false, ok = false;
+        for(; j < kn; j++){
+          const c = kat(j);
+          if(c >= 0x30 && c <= 0x39){ cur = cur * 10 + (c - 0x30); hasDigit = true; continue; }
+          if(c === 0x3b && !sep){ p1 = hasDigit ? cur : -1; sep = true; cur = 0; hasDigit = false; continue; }
+          if(c === 0x75){                                   // 'u'
+            ok = true;
+            if(!sep) p1 = hasDigit ? cur : -1;
+            else p2 = hasDigit ? cur : -1;
+          }
+          break;
+        }
+        if(!ok) continue;                                   // truncated: kittyTail completes it next chunk
+        if(j < kfrom){ i = j; continue; }                   // already consumed on a previous chunk
+        if(kind === 0x3e){                                  // CSI > flags u — push
+          kittyStack.push(kittyFlags);
+          kittyFlags = p1 < 0 ? 0 : p1;
+        } else if(kind === 0x3c){                           // CSI < n u — pop n; past the bottom = 0
+          let pops = p1 < 0 ? 1 : p1;
+          while(pops-- > 0){
+            if(kittyStack.length) kittyFlags = kittyStack.pop();
+            else { kittyFlags = 0; break; }
+          }
+        } else {                                            // CSI = flags ; mode u — set/add/clear
+          const flags = p1 < 0 ? 0 : p1;
+          const mode = p2 < 0 ? 1 : p2;
+          if(mode === 2) kittyFlags |= flags;
+          else if(mode === 3) kittyFlags &= ~flags;
+          else kittyFlags = flags;
+        }
+        i = j;
+      }
+      const kcarry = [];
+      for(let i = Math.max(0, kn - TAIL_MAX); i < kn; i++) kcarry.push(kat(i));
+      kittyTail = kcarry;
     }
     // Carry the last 64 bytes exactly like muxctl does, so a split sequence is seen on the next chunk.
     const carry = [];
@@ -6424,6 +6479,10 @@ function createMouseGuard(){
   // really is echoing our reports re-blocks within the echo window.
   function reset(keepModes){
     tail = []; blocked = false; pending = [];
+    // Kitty state is ALWAYS cleared on attach: muxd replays the authoritative kitty stack in its snapshot
+    // prefix (TerminalReplayState.prefix), so keeping a client-side stack across a reconnect would double
+    // push or carry a pop the app already did. A session switch starts from empty either way.
+    kittyTail = []; kittyStack = []; kittyFlags = 0;
     if(!keepModes){ modes = Object.create(null); xtermModes = Object.create(null); focusOn = false; }
   }
   return {
@@ -6434,11 +6493,17 @@ function createMouseGuard(){
     leakBlocked: () => blocked,
     focusReporting: () => focusOn,
     mouseActive,
-    stats: () => ({ tracking:tracking(), mouseActive:mouseActive(), blocked, leaks, pending:pending.length, modes:Object.keys(modes).map(Number) }),
+    kittyKeyboard: () => kittyFlags,
+    // Under the Kitty protocol with the disambiguate-escape-codes flag (bit 1) the Escape KEY is CSI 27 u.
+    escSequence: () => ((kittyFlags & 1) ? '\x1b[27u' : '\x1b'),
+    stats: () => ({ tracking:tracking(), mouseActive:mouseActive(), blocked, leaks, pending:pending.length, modes:Object.keys(modes).map(Number), kitty:kittyFlags }),
   };
 }
 const mouseGuard = createMouseGuard();
 try{ window.__muxMouseGuard = mouseGuard; }catch(e){}
+// One source of truth for the site's Esc buttons: CSI-u Escape only while the pane's Kitty keyboard
+// protocol is active (the Gateway TUI), a plain 0x1b for every shell, vim or other TUI (HAR-54).
+function escKeySeq(){ try{ return mouseGuard.escSequence(); }catch(e){ return '\x1b'; } }
 // TRUST SEAM. Every mouse-originated write — a forwarded click/release and the leak detector's DECRST —
 // leaves through here so it is signed as input.raw for the current session/channel/lease epoch. Nothing on
 // the mouse path calls send('i', …) directly. principal-auth.js (r.2 trust leaf) installs the signer; until
@@ -8039,9 +8104,12 @@ function seqForKey(k){
   if(k==='backtab') return '\x1b[Z';                              // ⇧Tab (Claude/Codex mode cycle)
   if(k==='tab')  return mods.shift ? '\x1b[Z' : (mods.alt?'\x1b\t':'\t');
   if(k==='enter')return mods.alt ? '\x1b\r' : '\r';
-  // ESCAPE GOES OUT ALONE. ConPTY merges a bare ESC with whatever byte follows it in the same write
-  // ("\x1b" then "a" becomes ALT+a - measured), so an Esc key never carries a modifier here.
-  if(k==='esc')  return '\x1b';
+  // ESCAPE has two encodings: under the Kitty keyboard protocol (disambiguate flag, which the Gateway
+  // pushes with CSI >1u) the Escape KEY is CSI 27 u — a lone 0x1b is an incomplete prefix the terminal
+  // input path can hold and drop (HAR-54). Without Kitty it stays the lone 0x1b every shell/vim expects.
+  // It never carries a modifier either way (ConPTY merges a bare ESC with a following byte in the same
+  // write: "\x1b" then "a" becomes ALT+a — measured).
+  if(k==='esc')  return escKeySeq();
   if(k==='bksp') return mods.alt ? '\x1b\x7f' : '\x7f';
   return '';
 }
