@@ -10,7 +10,7 @@
 <!-- THE BUILD STAMP IS DEFINED BEFORE ANY SCRIPT LOADS, because threads.js is requested under this name:
      a segmenter fetched as part of a different build is a different URL, so the parser the page runs is
      always the parser that build was written against. Bumped per web deploy. -->
-<script>window.__muxBuild='2027-01-02-har77-ios-reliability';</script>
+<script>window.__muxBuild='2027-01-02-har78-livechat-hygiene';</script>
 <link rel="stylesheet" href="vendor/xterm.css">
 <style>
   /* Operational terminal control surface, harmonizer black-rose. One clean top bar (brand + tabs +
@@ -753,7 +753,17 @@
   /* Composer: the phone's own input row, so typing into a thread never needs the grid or the keybar. */
   #composer {
     grid-area:composer; display:none; align-items:flex-end; gap:var(--sp2); padding:var(--sp2) var(--sp3);
-    border-top:1px solid var(--line); background:var(--panel); flex:0 0 auto;
+    border-top:1px solid var(--line); background:var(--panel); flex:0 0 auto; flex-wrap:wrap;
+  }
+  #composer #draftnotice {
+    flex:1 0 100%; display:flex; flex-wrap:wrap; align-items:center; gap:var(--sp2);
+    padding:var(--sp1) var(--sp2); border:1px solid #3a3a2a; border-radius:var(--r-m);
+    background:rgba(120,110,30,.10); color:var(--muted); font-size:12px;
+  }
+  #composer #draftnotice[hidden] { display:none; }
+  #composer #draftnotice button {
+    min-height:30px; padding:0 var(--sp2); border:1px solid var(--line); border-radius:999px;
+    background:var(--panel-2); color:var(--txt); font:600 12px/1 inherit; cursor:pointer;
   }
   #composer textarea {
     flex:1 1 auto; min-height:40px; max-height:38vh; resize:none; padding:10px var(--sp3);
@@ -1408,6 +1418,7 @@ SCROLL
        sends, so a menu the phone could not previously reach is one tap away. -->
   <div id="tuiControls" aria-hidden="true"></div>
   <form id="composer" autocomplete="off">
+    <div id="draftnotice" role="status" hidden></div>
     <textarea id="threadinput" rows="1" placeholder="Message this session&hellip;" aria-label="Message this session"></textarea>
     <button type="button" id="threadattach" aria-label="Attach a file" title="Attach a file">📎</button>
     <button type="submit" id="sendthread">Send</button>
@@ -2302,6 +2313,12 @@ function setChatMode(mode){
 }
 function onChatSessionChange(prev, next){
   if(prev===next) return;
+  // Replacing the session attachment aborts the old stream work, clears its fence waiters, closes the
+  // file picker dialog (it belongs to the session it was opened on), and re-evaluates any draft origin.
+  cancelAllLiveChatFences();
+  closeUploadDialog();
+  if(liveChatController) liveChatController.activate(next);
+  syncDraftNotice();
   for(const k in threadBucketEpoch) threadBucketEpoch[k]=(threadBucketEpoch[k]||0)+1;
   threadLeafKey=''; threadsRenderedFor=''; threadsLastSig=''; threadNodes={}; threadWindowFirst={}; transcriptWindowStart={};
   transcriptRenderSig=''; transcriptNodesKey=''; threadNavSig=''; lastThreadChrome={}; lastThreadChromeKey=''; tuiSig=''; liveChatRenderSig='';
@@ -2377,6 +2394,12 @@ function renderThreadNav(name, chrome, opts){
       const rb=document.createElement('button');
       rb.type='button'; rb.className='tchip refresh'; rb.textContent='Refresh';
       rb.title='Fetch new live events now'; rb.setAttribute('aria-label','Refresh live events');
+      rb.onclick=()=>refreshLiveChat(name);
+      host.appendChild(rb);
+    } else if(lcEntry && lcEntry.status==='unavailable'){
+      const rb=document.createElement('button');
+      rb.type='button'; rb.className='tchip retry'; rb.textContent='Retry';
+      rb.title='Retry loading the live event stream now'; rb.setAttribute('aria-label','Retry live events');
       rb.onclick=()=>refreshLiveChat(name);
       host.appendChild(rb);
     }
@@ -2829,13 +2852,23 @@ function addBottomWindowButton(host, cls, text, onClick){
 // answer and fall back to the screen mirror below.
 const liveChatState = {};
 let liveChatRenderSig = '';
+let liveChatController = null;
+let draftOrigin = null;
+function liveChatAtBottom(){
+  const host=$('#threads');
+  return !host || (host.scrollHeight-host.scrollTop-host.clientHeight<80);
+}
 function liveEntry(name){
+  if(liveChatController) return liveChatController.activate(name);
   let e=liveChatState[name];
   if(!e){
-    e={ status:'idle', events:[], ids:new Set(), streamKey:'', startOffset:0, endOffset:0, hasOlder:false,
-        hasNewer:false, leaf:null, speaker:'', viewedSessionId:'', processSessionId:'', rootSessionId:'',
-        fileSize:0, fileId:'', startAnchor:'', endAnchor:'', liveStatus:'', detail:'', code:'', attemptedAt:0, inflight:false,
-        loadingOlder:false, olderError:'', unseen:0, boundaryLabel:'', lastError:'', gen:0, resetGen:0, loadGen:0 };
+    e=(window.MuxLiveChat && window.MuxLiveChat.newAttachmentState)
+      ? window.MuxLiveChat.newAttachmentState(name)
+      : { session:String(name||''), status:'idle', events:[], ids:new Set(), byId:Object.create(null), chars:0,
+          streamKey:'', startOffset:0, endOffset:0, hasOlder:false, hasNewer:false, leaf:null, speaker:'', viewedSessionId:'',
+          processSessionId:'', rootSessionId:'', fileSize:0, fileId:'', startAnchor:'', endAnchor:'', liveStatus:'',
+          detail:'', code:'', attemptedAt:0, inflight:false, loadingOlder:false, olderError:'', unseen:0, boundaryLabel:'',
+          lastError:'', gen:0, resetGen:0, loadGen:0, attachGen:0 };
     liveChatState[name]=e;
   }
   return e;
@@ -2843,12 +2876,135 @@ function liveEntry(name){
 function liveChatActive(name){
   return chatSurfaceActive() && chatMode==='live' && current===name;
 }
-function liveChatNotify(name){
+function liveChatNotify(name, kind){
+  try{ syncDraftNotice(); }catch(e){}
   if(!chatSurfaceActive() || current!==name) return;
-  if(chatMode==='live'){ renderThreads(true); }
-  else if(chatMode==='transcript'){ transcriptRenderSig=''; renderThreads(true); }
+  if(chatMode==='live'){
+    if(kind===undefined) kind='load';
+    renderThreads(kind==='load' || kind==='status' || kind==='reconnect');
+  } else if(chatMode==='transcript'){
+    transcriptRenderSig=''; renderThreads(true);
+  }
 }
-async function liveChatFetch(name, params){
+function liveChatSocketOpened(name, reattached){
+  if(!reattached || chatMode!=='live') return;
+  if(liveChatController && liveChatState[name]) liveChatController.reconcile(name);
+  try{ syncDraftNotice(); }catch(e){}
+}
+function liveChatOnReplace(name, info){
+  if(info && (info.sessionSwitch || info.identityChanged)){
+    closeUploadDialog();
+    cancelAllLiveChatFences();
+  }
+  try{ syncDraftNotice(); }catch(e){}
+}
+
+// ---- Composer draft-origin guard ----------------------------------------------------------------
+// Record which session+leaf a non-empty draft was typed on. If the active attachment later changes to
+// another leaf/session, keep the draft but show an inline notice and block Send until the user confirms
+// it for the new leaf or clears it: a draft written for Leaf A can never silently submit to Leaf B.
+function draftOriginIdentity(name){
+  const nm=name||current||'';
+  const e=liveChatState[nm]||null;
+  const leaf=e&&e.leaf;
+  return {
+    session:String(nm),
+    streamKey:String((e&&e.streamKey)||''),
+    leafId:String((e&&e.viewedSessionId)||''),
+    label:String((e&&(e.speaker || (leaf&&leaf.label))) || (e&&e.viewedSessionId) || ''),
+  };
+}
+function draftOriginName(id){
+  if(!id) return 'this leaf';
+  if(id.label) return id.label;
+  if(id.leafId) return id.leafId;
+  return id.session || 'session';
+}
+function draftOriginMismatch(){
+  const ta=$('#threadinput');
+  if(!ta || !ta.value.trim() || !draftOrigin) return '';
+  const nowId=draftOriginIdentity(current);
+  if(String(draftOrigin.session||'')!==nowId.session) return 'session';
+  if(!draftOrigin.streamKey && !draftOrigin.leafId && (nowId.streamKey || nowId.leafId)){
+    // Typed before the first attachment snapshot resolved on this same session: adopt the resolved leaf.
+    draftOrigin={ session:draftOrigin.session, streamKey:nowId.streamKey, leafId:nowId.leafId, label:nowId.label||draftOrigin.label||'' };
+    return '';
+  }
+  if(draftOrigin.streamKey && draftOrigin.streamKey!==nowId.streamKey) return 'leaf';
+  if(draftOrigin.leafId && draftOrigin.leafId!==nowId.leafId) return 'leaf';
+  return '';
+}
+function draftCanConfirmCurrent(){
+  if(chatMode!=='live') return true;
+  const e=liveChatState[current];
+  if(!e) return false;
+  if(liveChatLegacySendAllowed(e)) return true;
+  if(e.status!=='ready') return false;
+  const id=draftOriginIdentity(current);
+  return !!(id.streamKey || id.leafId);
+}
+function syncDraftNotice(){
+  const notice=$('#draftnotice'); if(!notice) return;
+  const mismatch=draftOriginMismatch();
+  if(!mismatch){ notice.hidden=true; notice.textContent=''; return; }
+  const currentId=draftOriginIdentity(current);
+  notice.hidden=false; notice.textContent='';
+  const text=document.createElement('span');
+  const originName=draftOriginName(draftOrigin);
+  const currentName=draftOriginName(currentId) || 'this leaf';
+  text.textContent='Draft started on '+originName+' — now viewing '+currentName+'. Review or clear it before sending.';
+  notice.appendChild(text);
+  const confirmable=draftCanConfirmCurrent();
+  const confirm=document.createElement('button');
+  confirm.type='button'; confirm.className='tchip confirm'; confirm.textContent='Confirm for '+currentName;
+  confirm.disabled=!confirmable;
+  confirm.title=confirmable
+    ? 'Treat this draft as written for '+currentName
+    : 'Wait for the active leaf to resolve before confirming this draft';
+  confirm.onclick=()=>confirmDraftForCurrentLeaf();
+  const clear=document.createElement('button');
+  clear.type='button'; clear.className='tchip clear'; clear.textContent='Clear draft';
+  clear.onclick=()=>clearDraftAndOrigin();
+  notice.appendChild(confirm); notice.appendChild(clear);
+}
+function captureDraftOrigin(){
+  const ta=$('#threadinput'); if(!ta) return;
+  if(!ta.value.trim()){ draftOrigin=null; hideDraftNotice(); return; }
+  if(!draftOrigin) draftOrigin=draftOriginIdentity(current);
+  syncDraftNotice();
+}
+function hideDraftNotice(){
+  const notice=$('#draftnotice'); if(!notice) return;
+  notice.hidden=true; notice.textContent='';
+}
+function confirmDraftForCurrentLeaf(){
+  const id=draftOriginIdentity(current);
+  if(!draftCanConfirmCurrent()){
+    flash('Wait for the active leaf to resolve before confirming this draft');
+    return;
+  }
+  draftOrigin=id;
+  syncDraftNotice();
+  const ta=$('#threadinput'); if(ta) ta.focus();
+}
+function clearDraftAndOrigin(){
+  const ta=$('#threadinput'); if(ta){ ta.value=''; ta.style.height='auto'; }
+  hideSlashTray();
+  draftOrigin=null;
+  hideDraftNotice();
+}
+
+liveChatController = (window.MuxLiveChat && typeof window.MuxLiveChat.createAttachmentController==='function')
+  ? window.MuxLiveChat.createAttachmentController({
+      entries: liveChatState,
+      fetch: liveChatFetch,
+      notify: liveChatNotify,
+      isActive: liveChatActive,
+      atBottom: liveChatAtBottom,
+      onReplace: liveChatOnReplace,
+    })
+  : null;
+async function liveChatFetch(name, params, opts){
   const p=new URLSearchParams();
   if(params && params.key) p.set('key', String(params.key));
   if(params && params.gen) p.set('gen', String(params.gen));
@@ -2856,54 +3012,16 @@ async function liveChatFetch(name, params){
   if(params && params.after!==undefined && params.after!==null) p.set('after', String(params.after));
   if(params && params.before!==undefined && params.before!==null) p.set('before', String(params.before));
   const qs=p.toString();
+  const signal=opts && opts.signal ? opts.signal : undefined;
   let r, data=null;
-  try{ r=await fetch(base + '/api/livechat/' + encodeURIComponent(name) + (qs?'?'+qs:'')); }
-  catch(err){ return {ok:false, code:'network', detail:String(err&&err.message||err)}; }
+  try{ r=await fetch(base + '/api/livechat/' + encodeURIComponent(name) + (qs?'?'+qs:''), signal ? { signal } : undefined); }
+  catch(err){
+    if((err && (err.name==='AbortError' || err.code==='aborted')) || (signal && signal.aborted)) return {ok:false, code:'aborted', detail:'aborted'};
+    return {ok:false, code:'network', detail:String(err&&err.message||err)};
+  }
   try{ data=await r.json(); }catch(err){ data=null; }
   if(!r.ok || !data){ return {ok:false, code:(data&&data.code)||('http-'+r.status), detail:(data&&(data.detail||data.error))||('HTTP '+r.status)}; }
   return data;
-}
-function setLiveEntryFromTail(e, d){
-  const prevKey=e.streamKey;
-  const events=[]; const ids=new Set(); const byId=Object.create(null);
-  for(const ev of (Array.isArray(d.events)?d.events:[])){
-    if(!ev || !ev.id || ids.has(ev.id)) continue;
-    ids.add(ev.id); events.push(ev); byId[ev.id]=ev;
-  }
-  e.status='ready'; e.events=events; e.ids=ids; e.byId=byId;
-  e.streamKey=String(d.streamKey||''); e.startOffset=Number(d.startOffset)||0; e.endOffset=Number(d.endOffset)||0;
-  e.fileId=String(d.fileId||''); e.startAnchor=String(d.startAnchor||''); e.endAnchor=String(d.endAnchor||'');
-  e.hasOlder=!!d.hasOlder; e.hasNewer=!!d.hasNewer;
-  e.leaf=d.leaf||null; e.speaker=String(d.speaker||''); e.viewedSessionId=String(d.viewedSessionId||'');
-  e.processSessionId=String(d.processSessionId||''); e.rootSessionId=String(d.rootSessionId||'');
-  e.fileSize=Number(d.fileSize)||0; e.liveStatus=String(d.liveStatus||'');
-  e.detail=''; e.code=''; e.lastError=''; e.olderError=''; e.loadingOlder=false;
-  e.unseen=0;
-  e.attemptedAt=Date.now(); e.resetGen=(e.resetGen||0)+1;
-  forceBottomRender=true;
-  if(prevKey && e.streamKey && prevKey!==e.streamKey){
-    e.boundaryLabel='Now viewing '+(e.speaker || (e.leaf&&e.leaf.label) || e.viewedSessionId);
-  }
-  return events.length;
-}
-function appendLiveEvents(e, d){
-  let added=0;
-  if(!e.byId) e.byId=Object.create(null);
-  for(const ev of (Array.isArray(d.events)?d.events:[])){
-    if(!ev || !ev.id) continue;
-    if(e.ids.has(ev.id)){
-      const prev=e.byId[ev.id];
-      // Cross-poll revision of the same stable event id (e.g. streamed assistant text): replace the
-      // stored event object so the keyed renderer refreshes its text instead of discarding the update.
-      if(prev && JSON.stringify(prev)!==JSON.stringify(ev)){
-        const idx=e.events.indexOf(prev);
-        if(idx>=0){ e.events[idx]=ev; e.byId[ev.id]=ev; added++; }
-      }
-      continue;
-    }
-    e.ids.add(ev.id); e.byId[ev.id]=ev; e.events.push(ev); added++;
-  }
-  return added;
 }
 function liveChatStatusText(name){
   const e=liveChatState[name]; if(!e) return '';
@@ -2942,131 +3060,23 @@ function liveChatSig(name, e){
   return parts.join('|')+'#'+threadSigHash(tail);
 }
 function ensureLiveChatLoaded(name){
-  const e=liveEntry(name);
-  if(e.status==='loading'||e.status==='ready') return e;
-  if(e.status==='unsupported') return e;
-  if(Date.now()-(e.attemptedAt||0)<5000) return e;
-  e.status='loading'; e.attemptedAt=Date.now(); e.lastError=''; e.code=''; e.detail='';
-  const gen=++e.loadGen;
-  liveChatFetch(name, {}).then(d=>{
-    if(e.loadGen!==gen) return;
-    if(d && d.ok){
-      setLiveEntryFromTail(e, d);
-      e.boundaryLabel=''; e.sig='';
-      liveChatNotify(name);
-    } else {
-      e.status=(d && d.code==='unsupported') ? 'unsupported' : 'unavailable';
-      e.code=(d&&d.code)||'error'; e.detail=(d&&d.detail)||''; e.attemptedAt=Date.now();
-      liveChatNotify(name);
-    }
-  }).catch(err=>{
-    if(e.loadGen!==gen) return;
-    e.status='unavailable'; e.code='network'; e.detail=String(err&&err.message||err); e.attemptedAt=Date.now();
-    liveChatNotify(name);
-  });
-  return e;
+  if(liveChatController) return liveChatController.load(name);
+  return liveEntry(name);
 }
 function pollLiveChat(name){
-  const e=liveChatState[name]; if(!e || e.status!=='ready' || e.inflight) return;
-  if(!liveChatActive(name)) return;
-  e.inflight=true; const gen=e.resetGen||0;
-  const p = liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}).then(d=>{
-    e.inflight=false;
-    if(gen!==(e.resetGen||0)) return;
-    if(!liveChatActive(name)) return;
-    if(!d || !d.ok){
-      if(d && ['unknown-session','no-gateway-session','unresolved-transcript','unresolved-leaf','ambiguous-gateway','stale-session','unsupported'].includes(d.code)){
-        e.status = d.code==='unsupported' ? 'unsupported' : 'unavailable';
-        e.code=d.code; e.detail=d.detail||''; e.attemptedAt=Date.now();
-        renderThreads(true);
-      } else {
-        e.lastError=(d&&(d.detail||d.code))||'poll failed';
-        renderThreads(false);
-      }
-      return;
-    }
-    if(d.reset){
-      const prevKey=e.streamKey;
-      setLiveEntryFromTail(e, d);
-      if(prevKey && d.streamKey && prevKey!==d.streamKey) e.boundaryLabel='Now viewing '+(e.speaker||(e.leaf&&e.leaf.label)||e.viewedSessionId);
-      else if(d.resetReason==='file-changed' || d.resetReason==='rewritten') e.boundaryLabel='Archive changed — live stream restarted';
-      else if(d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
-      renderThreads(false);
-      if(d.hasNewer) setTimeout(()=>pollLiveChat(name), 50);
-      return;
-    }
-    const added=appendLiveEvents(e, d);
-    const prevStatus=e.liveStatus;
-    e.endOffset=Number(d.endOffset)||e.endOffset;
-    if(d.endAnchor!==undefined) e.endAnchor=String(d.endAnchor||'');
-    e.hasNewer=!!d.hasNewer;
-    if(d.speaker) e.speaker=d.speaker; if(d.leaf) e.leaf=d.leaf;
-    if(d.liveStatus!==undefined) e.liveStatus=String(d.liveStatus||'');
-    e.lastError='';
-    if(added>0 || d.hasNewer || e.liveStatus!==prevStatus){
-      if(added>0){
-        const host=$('#threads');
-        const stick=host ? (host.scrollHeight-host.scrollTop-host.clientHeight<80) : true;
-        if(!stick) e.unseen=(e.unseen||0)+added;
-      }
-      if(e.liveStatus!==prevStatus) liveChatRenderSig='';
-      renderThreads(false);
-    }
-    if(d.hasNewer) setTimeout(()=>pollLiveChat(name), 30);
-  }).catch(err=>{ e.inflight=false; e.lastError=String(err&&err.message||err); }).finally(()=>{ if(e.inflightPromise===p) e.inflightPromise=null; });
-  e.inflightPromise=p;
+  if(liveChatController) return liveChatController.poll(name);
+  return liveChatState[name] || null;
 }
 function loadEarlierLiveChat(name, opts){
-  opts=opts||{};
-  const hop=opts.hop||0;
-  const e=liveChatState[name]; if(!e || e.status!=='ready' || e.loadingOlder) return;
-  if(!(e.hasOlder && e.startOffset>0)) return;
-  const prevStart=Number(e.startOffset)||0;
-  e.loadingOlder=true; e.olderError=''; const gen=e.resetGen||0;
-  liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.startAnchor, before:e.startOffset}).then(d=>{
-    e.loadingOlder=false;
-    if(gen!==(e.resetGen||0)){ renderThreads(false); return; }
-    if(!liveChatActive(name)) return;
-    if(!d || !d.ok){ e.olderError=(d&&(d.detail||d.code))||'load failed'; renderThreads(false); return; }
-    if(d.reset){
-      const prevKey=e.streamKey;
-      setLiveEntryFromTail(e,d);
-      if(prevKey && d.streamKey && prevKey!==d.streamKey) e.boundaryLabel='Now viewing '+(e.speaker||(e.leaf&&e.leaf.label)||e.viewedSessionId);
-      else if(d.resetReason==='file-changed' || d.resetReason==='rewritten') e.boundaryLabel='Archive changed — live stream restarted';
-      else if(d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
-      renderThreads(false); return;
-    }
-    let added=0; const additions=[];
-    for(const ev of (Array.isArray(d.events)?d.events:[])){
-      if(!ev || !ev.id || e.ids.has(ev.id)) continue;
-      e.ids.add(ev.id); additions.push(ev); added++;
-      if(!e.byId) e.byId=Object.create(null);
-      e.byId[ev.id]=ev;
-    }
-    if(additions.length) e.events=additions.concat(e.events);
-    const nextStart=Number(d.startOffset);
-    const startNum=Number.isFinite(nextStart)?nextStart:0;
-    // The cursor must move strictly backwards. A server that reports the same start offset would
-    // otherwise make "Load earlier" fetch forever; a page made only of overlapping ids gets one
-    // automatic follow-up hop so a legitimate overlap-only page does not look like a dead click.
-    const stalled=startNum>=prevStart;
-    e.startOffset=startNum;
-    e.hasOlder=!!d.hasOlder && !stalled;
-    if(d.startAnchor!==undefined) e.startAnchor=String(d.startAnchor||'');
-    if(e.events.length && e.startOffset===0) e.hasOlder=false;
-    if(!stalled && added===0 && e.hasOlder && startNum<prevStart && hop<1){
-      loadEarlierLiveChat(name, {hop:hop+1});
-      return;
-    }
-    renderThreads(false);
-  }).catch(err=>{ e.loadingOlder=false; e.olderError=String(err&&err.message||err); renderThreads(false); });
+  if(liveChatController) return liveChatController.loadEarlier(name, opts);
+  return liveChatState[name] || null;
 }
 function refreshLiveChat(name){
-  const e=liveChatState[name];
-  if(e && e.status==='ready'){ pollLiveChat(name); return; }
-  if(e){ e.status='idle'; e.attemptedAt=0; e.code=''; e.detail=''; e.olderError=''; }
-  ensureLiveChatLoaded(name);
-  if(liveChatActive(name)) renderThreads(true);
+  const before=liveChatState[name];
+  const wasReady=!!(before && before.status==='ready');
+  const e=liveChatController ? liveChatController.refresh(name) : liveEntry(name);
+  if(!wasReady && liveChatActive(name)) renderThreads(true);
+  return e;
 }
 // Fence the composer to the leaf the reader is actually looking at. Sending blind while the stream
 // is unresolved, or after a leaf switch has changed the displayed conversation, could put the text
@@ -3088,16 +3098,25 @@ function onLiveChatFenceAck(s){
   let m; try{ m=JSON.parse(s.slice(1)); }catch(e){ return; }
   if(!m || m.t!=='fencer') return;
   const rid=String(m.rid||'');
-  const cb=liveChatFenceWaiters.get(rid);
-  if(!cb) return;
+  const waiter=liveChatFenceWaiters.get(rid);
+  if(!waiter) return;
   liveChatFenceWaiters.delete(rid);
-  cb({ok:!!m.ok, code:m.code||'', detail:m.detail||'', key:m.key||'', leaf:m.leaf||''});
+  waiter.cb({ok:!!m.ok, code:m.code||'', detail:m.detail||'', key:m.key||'', leaf:m.leaf||''});
 }
 function cancelLiveChatFence(name, rid){
   if(!rid) return;
   try{ if(ws && ws.readyState===1) ws.send('f'+JSON.stringify({s:name, rid, cancel:true})); }catch(e){}
-  const cb=liveChatFenceWaiters.get(rid);
-  if(cb){ liveChatFenceWaiters.delete(rid); cb({ok:false, code:'cancelled'}); }
+  const waiter=liveChatFenceWaiters.get(rid);
+  if(waiter){ liveChatFenceWaiters.delete(rid); waiter.cb({ok:false, code:'cancelled'}); }
+}
+function cancelAllLiveChatFences(name){
+  const pending=[...liveChatFenceWaiters.keys()];
+  for(const rid of pending){
+    const waiter=liveChatFenceWaiters.get(rid);
+    if(!waiter) continue;
+    if(name && waiter.name && waiter.name!==name) continue;
+    cancelLiveChatFence(waiter.name || name || '', rid);
+  }
 }
 function beginLiveChatFence(name, e){
   // Host-enforced dispatch fence: accompanies the next terminal input only, so muxd re-checks the
@@ -3112,7 +3131,7 @@ function beginLiveChatFence(name, e){
         resolve({ok:false, code:'timeout', detail:'Host did not acknowledge the leaf fence'});
       }
     }, 6000);
-    liveChatFenceWaiters.set(rid, ack=>{ clearTimeout(timer); resolve(ack); });
+    liveChatFenceWaiters.set(rid, { name, cb: ack=>{ clearTimeout(timer); resolve(ack); } });
     try{ ws.send('f'+JSON.stringify({s:name, rid, key:String(e.streamKey||''), leaf:String(e.viewedSessionId||'')})); }
     catch(err){
       clearTimeout(timer); liveChatFenceWaiters.delete(rid);
@@ -3133,21 +3152,27 @@ async function fenceLiveChatBeforeSend(name){
   }
   const startKey=e.streamKey;
   const startReset=e.resetGen||0;
+  const startAttachGen=e.attachGen||0;
+  const stale=()=> liveChatState[name]!==e || current!==name || !liveChatActive(name)
+    || (liveChatController && liveChatController.activeSession()!==name)
+    || (e.attachGen||0)!==startAttachGen || (e.resetGen||0)!==startReset || e.streamKey!==startKey;
   if(e.inflight && e.inflightPromise){ try{ await e.inflightPromise; }catch(err){} }
+  if(stale()){ flash('Active leaf changed — review before sending'); return false; }
   if(liveChatLegacySendAllowed(e)) return true;
   if(e.status!=='ready'){ flash('Live stream unavailable — not sent'); return false; }
-  if((e.resetGen||0)!==startReset || e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
   let d;
   try{ d=await liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}); }
   catch(err){ d=null; }
-  if((e.resetGen||0)!==startReset || e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
+  if(stale()){ flash('Active leaf changed — review before sending'); return false; }
   if(!d || !d.ok){ flash('Could not confirm the active leaf — not sent'); return false; }
   if(d.reset){
     const prevKey=e.streamKey;
-    setLiveEntryFromTail(e, d);
-    if(prevKey && d.streamKey && prevKey!==d.streamKey) e.boundaryLabel='Now viewing '+(e.speaker||(e.leaf&&e.leaf.label)||e.viewedSessionId);
-    else if(d.resetReason==='file-changed' || d.resetReason==='rewritten') e.boundaryLabel='Archive changed — live stream restarted';
-    else if(d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
+    const info=liveChatController
+      ? liveChatController.applyTail(name, d)
+      : (function(){ const old=e.streamKey; const r={identityChanged:!!(old && d.streamKey && old!==d.streamKey), prevKey:old}; return r; })();
+    if(info && info.missing){ flash('Active leaf changed — review before sending'); return false; }
+    if(!info.identityChanged && (d.resetReason==='file-changed' || d.resetReason==='rewritten')) e.boundaryLabel='Archive changed — live stream restarted';
+    else if(!info.identityChanged && d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
     liveChatRenderSig='';
     renderThreads(true);
     flash(prevKey && d.streamKey && d.streamKey!==prevKey
@@ -3155,7 +3180,10 @@ async function fenceLiveChatBeforeSend(name){
       : 'Live stream changed — review before sending');
     return false;
   }
-  const added=appendLiveEvents(e, d);
+  const res=liveChatController
+    ? liveChatController.appendEvents(e, Array.isArray(d.events)?d.events:[], {atBottom: liveChatAtBottom()})
+    : {added:0};
+  const added=res.added;
   const nextEnd=Number(d.endOffset);
   if(Number.isFinite(nextEnd) && nextEnd>=e.endOffset){
     e.endOffset=nextEnd;
@@ -3339,7 +3367,11 @@ function renderLiveChatThreads(force, name){
 function liveChatScrollNote(){
   const host=$('#threads'); if(!host || !chatSurfaceActive() || chatMode!=='live' || !current) return;
   const e=liveChatState[current]; if(!e || e.status!=='ready') return;
-  if(host.scrollHeight-host.scrollTop-host.clientHeight<80) e.unseen=0;
+  if(host.scrollHeight-host.scrollTop-host.clientHeight<80){
+    e.unseen=0;
+    const trimmed=liveChatController ? liveChatController.trimAtBottom(current) : 0;
+    if(trimmed && liveChatActive(current)) renderThreads(false);
+  }
   syncLiveJumpButton(host, e);
 }
 if($('#threads')) $('#threads').addEventListener('scroll', liveChatScrollNote, {passive:true});
@@ -3361,7 +3393,16 @@ setInterval(()=>{
     if(Date.now()-(e.attemptedAt||0)>delay) ensureLiveChatLoaded(current);
   }
 }, 2000);
-window.__muxLiveChatDebug = { state: liveChatState, poll: pollLiveChat, refresh: refreshLiveChat, ensure: ensureLiveChatLoaded, earlier: loadEarlierLiveChat };
+window.__muxLiveChatDebug = {
+  state: liveChatState,
+  poll: pollLiveChat,
+  refresh: refreshLiveChat,
+  ensure: ensureLiveChatLoaded,
+  earlier: loadEarlierLiveChat,
+  reconcile: (name)=>{ if(liveChatController) return liveChatController.reconcile(name); return null; },
+  controller: liveChatController,
+  draftOrigin: ()=>draftOrigin,
+};
 function renderThreads(force){
   const host=$('#threads'); if(!host) return;
   if(!chatSurfaceActive()) return;
@@ -3816,6 +3857,14 @@ async function sendThreadMessage(){
   if(chatMode==='transcript'){ flash('Switch to Live to send into this session'); return; }
   const text=ta.value; if(!text.trim()) return;
   if(!current){ flash('No session open'); return; }
+  if(!draftOrigin) draftOrigin=draftOriginIdentity(current);
+  if(draftOriginMismatch()){
+    syncDraftNotice();
+    const originName=draftOriginName(draftOrigin);
+    const currentName=draftOriginName(draftOriginIdentity(current)) || 'this leaf';
+    flash('Draft started on '+originName+' — confirm or clear it before sending to '+currentName+'. Your text is still here.');
+    return;
+  }
   const sendTarget=current;
   threadSendInFlight=true;
   const sendBtn=$('#sendthread');
@@ -3929,6 +3978,13 @@ async function sendThreadMessage(){
     if(!newerDraft){
       ta.value=''; ta.style.height='auto';
       hideSlashTray();
+      draftOrigin=null;
+      hideDraftNotice();
+    } else {
+      // Never re-anchor unsent text to whatever attachment happens to be current at settlement: preserve
+      // its original provenance so a session/leaf switch during the ack keeps the mismatch guard up.
+      if(!ta.value.trim()) draftOrigin=null;
+      syncDraftNotice();
     }
     markActive();
     if(!chatSurfaceActive()) return;
@@ -3979,6 +4035,7 @@ function initMobileViews(){
         // A leading "/" raises the command tray. It filters as the token grows and closes on a space,
         // because past the command name the rest is arguments, not a second command.
         renderSlashTray(lastThreadChrome);
+        captureDraftOrigin();
       });
       // ESCAPE GOES TO THE APP (HAR-54). The composer is a prompt surface like the sheet's prompt bar: a
       // hardware Escape while typing is the session's key (cancel a menu, leave insert mode), never a
@@ -4753,7 +4810,7 @@ document.addEventListener('keydown', e=>{ if(e.ctrlKey && e.altKey && (e.key==='
 // The build stamp itself is declared in <head>, before threads.js is requested under its name. Re-assert
 // it here so a page assembled by an older template still reports a build (and never silently inherits
 // whatever __muxBuild a cached segmenter left behind), then make the segmenter's own build checkable.
-window.__muxBuild = window.__muxBuild || '2027-01-02-har77-ios-reliability';
+window.__muxBuild = window.__muxBuild || '2027-01-02-har78-livechat-hygiene';
 try{ console.info('multiplex build', window.__muxBuild, '· segmenter', window.MuxThreads && window.MuxThreads.BUILD); }catch(e){}
 // A SEGMENTER FROM ANOTHER BUILD IS NOT A DEGRADED SEGMENTER, IT IS A WRONG ONE. Its leaf parse is what
 // decides which cell a chip taps, so a mismatch has to disable leaf switching outright rather than draw
@@ -8318,6 +8375,9 @@ function connect(name, isRetry){
       // Fresh socket => fresh signing channel. The queue opens+verifies its own channel.accept and attach
       // replay before it flushes anything; the old channel id and its sequence are burned, never reused.
       if(inputQueue) inputQueue.reconnect(name).catch(err => flash('Buffered input not flushed: '+(err&&err.message||err)));
+      // Same-session re-attach/reconnect: reconcile the live attachment immediately from its saved cursor
+      // rather than leaving the user behind an old unavailable backoff.
+      if(typeof liveChatSocketOpened==='function') liveChatSocketOpened(name, prevName===name && !!isRetry);
     };
     sock.onmessage = e => { if(!fresh()) return;
       if(typeof e.data==='string'){ if(e.data[0]==='F'){ onLiveChatFenceAck(e.data); return; } onControl(e.data); return; }     // control frame: shared window size
@@ -9098,6 +9158,7 @@ let wsScope = LS.get('mux_wsscope','session');   // 'session' | 'all'
 let wsFiles = [];                                 // current scope's files
 let wsSel = null;                                 // selected file id (detail view) or null (grid)
 
+function closeUploadDialog(){ const d=$('#uploaddlg'); if(d && d.open){ try{ d.close(); }catch(e){} } }
 function openUpload(){ if(!current){ flash('Open a session first'); return; } wsSel=null; openDialog('#uploaddlg'); loadWorkspace(); }
 $('#fileinput').addEventListener('change', e=>{ const files=[...e.target.files]; e.target.value=''; if(files.length) wsUploadFiles(files); });
 $('#wsupload').onclick = ()=>{ $('#fileinput').value=''; $('#fileinput').click(); };
