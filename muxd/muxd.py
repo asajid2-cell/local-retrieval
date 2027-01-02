@@ -20,6 +20,7 @@ import faulthandler
 from profile import PROFILE, ProfileError
 from winpty import PtyProcess
 import host_input_intent
+import live_chat
 
 HOME = os.path.expanduser("~")
 # PROFILE is the only source of muxd resource identity. In particular, non-production profiles
@@ -1494,7 +1495,7 @@ CUSTODY_GC_INTERVAL_SECONDS = max(
 )
 CLAIM_SWEEP_SECONDS = max(15, int(ENV.get("LAUNCH_CLAIM_SWEEP_SECONDS", "60")))
 PROTOCOL = 4
-CAPS = ["ls", "info", "create", "createAck", "bind", "input", "open", "attach", "kill", "killFence", "relayKillFence", "rename", "heal", "tail", "scrollback", "resize", "owner", "relaunch", "agentTruth", "resync", "inputDurable", "inputFence", "resumeOnly", "principalRegister", "binaryFrames", "watch", "watchAck"]
+CAPS = ["ls", "info", "create", "createAck", "bind", "input", "open", "attach", "kill", "killFence", "relayKillFence", "rename", "heal", "tail", "livechat", "scrollback", "resize", "owner", "relaunch", "agentTruth", "resync", "inputDurable", "inputFence", "resumeOnly", "principalRegister", "binaryFrames", "watch", "watchAck"]
 
 # Lever 4. The `o` and unsigned `i` frames are the two hot paths over the host link, and both used to
 # pay base64 twice: muxd base64'd the payload into a JSON dict, and the relay decoded it back out. On a
@@ -7031,6 +7032,40 @@ async def main():
                         # own small frame. Keyed by session so two lanes can never steal each other's rid;
                         # the relay stamps `s` so this frame lands on the same lane as its input.
                         pending_instr = {}
+                        livechat_fences = {}
+
+                        async def consume_livechat_fence(fence_name, fence_session):
+                            fence = livechat_fences.pop(fence_name, None)
+                            if not fence:
+                                return None, None, None
+                            if time.monotonic() - float(fence.get("at") or 0) > 20.0:
+                                return False, "livechat fence expired", fence
+                            pid = int(getattr(fence_session, "child_pid", 0) or 0)
+                            token = str(getattr(fence_session, "child_start_token", "") or "")
+                            if pid <= 0 or not _same_process_instance(pid, token):
+                                return False, "registered tab process changed", fence
+                            try:
+                                resolved = await asyncio.get_running_loop().run_in_executor(
+                                    None, lambda: live_chat.resolve_transcript(pid)
+                                )
+                            except Exception as error:
+                                return False, "resolve error: " + str(error)[:160], fence
+                            if not isinstance(resolved, dict) or not resolved.get("ok"):
+                                return False, str((resolved or {}).get("code") or "unresolved transcript"), fence
+                            if not live_chat.fence_matches(resolved, fence.get("key"), fence.get("leaf")):
+                                return False, "active leaf changed", fence
+                            return True, None, fence
+
+                        def livechat_fence_ack(fence, ok, code="", detail=""):
+                            if not fence:
+                                return None
+                            return {
+                                "t": "fencer", "s": fence.get("s", ""),
+                                "rid": fence.get("rid", ""),
+                                "channelId": fence.get("channelId", ""),
+                                "ok": bool(ok), "code": code, "detail": detail,
+                                "key": fence.get("key", ""), "leaf": fence.get("leaf", ""),
+                            }
 
                         async def handle_relay_frame(raw):
                             try:
@@ -7059,14 +7094,36 @@ async def main():
                                         bsession = sessions.get(bname)
                                         if bsession is None:
                                             return
+                                        fence_ok, fence_err, bfence = await consume_livechat_fence(bname, bsession)
+                                        if fence_ok is False:
+                                            ack = livechat_fence_ack(bfence, False, "livechat-fence", fence_err)
+                                            if ack:
+                                                await ws.send(json.dumps(ack))
+                                            await ws.send(json.dumps({
+                                                "t": "err", "s": bname, "code": "livechat-fence",
+                                                "error": "livechat-fence", "detail": fence_err,
+                                            }))
+                                            return
                                         bprincipal, bbody, brefusal = authorize_relay_input(bm, bsession)
                                         if brefusal is not None:
                                             refused = brefusal.frame(bname)
                                             await ws.send(json.dumps(refused))
+                                            ack = livechat_fence_ack(bfence, False, brefusal.code, brefusal.detail)
+                                            if ack:
+                                                await ws.send(json.dumps(ack))
                                         else:
                                             boutcome = await execute_input_intent(bm, bsession, bbody, principal=bprincipal)
                                             if boutcome.get("t") == "err":
                                                 await ws.send(json.dumps(relay_input_error_frame(boutcome, bname, bm, bprincipal)))
+                                                ack = livechat_fence_ack(
+                                                    bfence, False,
+                                                    str(boutcome.get("code") or "input-refused"),
+                                                    str(boutcome.get("m") or boutcome.get("detail") or "input refused"),
+                                                )
+                                                if ack:
+                                                    await ws.send(json.dumps(ack))
+                                            elif bfence:
+                                                await ws.send(json.dumps(livechat_fence_ack(bfence, True)))
                                         return
                                     if bkind == "r" and bname in sessions:
                                         rsession = sessions[bname]
@@ -7084,6 +7141,21 @@ async def main():
                                     # Correlation only; applied to the very next input on this session.
                                     if MUX_INSTRUMENT:
                                         pending_instr[name] = str(m.get("rid") or "")
+                                    return
+                                if t == "fence":
+                                    # Composer leaf fence from the relay for the NEXT input on this session.
+                                    # Stored one-shot; no PTY write happens here.
+                                    if m.get("kind") == "livechat" and name in sessions:
+                                        fkey = m.get("key")
+                                        fleaf = m.get("leaf")
+                                        if (isinstance(fkey, str) and isinstance(fleaf, str)
+                                                and 0 < len(fkey) <= 512 and 0 < len(fleaf) <= 128):
+                                            livechat_fences[name] = {
+                                                "s": name,
+                                                "rid": str(m.get("rid") or "")[:80],
+                                                "channelId": str(m.get("channelId") or "")[:80],
+                                                "key": fkey, "leaf": fleaf, "at": time.monotonic(),
+                                            }
                                     return
                                 if t == "create":
                                     violation = remote_create_violation(m)
@@ -7227,6 +7299,17 @@ async def main():
                                     if not m.get("rid") and rid_pending:
                                         m["rid"] = rid_pending
                                     input_session = sessions[name]
+                                    fence_ok, fence_err, fence = await consume_livechat_fence(name, input_session)
+                                    if fence_ok is False:
+                                        log(f"[{name}] input refused: livechat-fence: {fence_err}")
+                                        ack = livechat_fence_ack(fence, False, "livechat-fence", fence_err)
+                                        if ack:
+                                            await ws.send(json.dumps(ack))
+                                        await ws.send(json.dumps({
+                                            "t": "err", "s": name, "code": "livechat-fence",
+                                            "error": "livechat-fence", "detail": fence_err,
+                                        }))
+                                        return
                                     # Remote input is proof the owning device is still there: refresh the
                                     # pin TTL so an idle hands-on viewer does not lose the grid.
                                     owner_touch(input_session)
@@ -7240,6 +7323,9 @@ async def main():
                                             or ""
                                         )
                                         await ws.send(json.dumps(refused))
+                                        ack = livechat_fence_ack(fence, False, refusal.code, refusal.detail)
+                                        if ack:
+                                            await ws.send(json.dumps(ack))
                                     else:
                                         outcome = await execute_input_intent(
                                             m, input_session, body, principal=principal
@@ -7248,6 +7334,15 @@ async def main():
                                             await ws.send(json.dumps(relay_input_error_frame(
                                                 outcome, name, m, principal
                                             )))
+                                            ack = livechat_fence_ack(
+                                                fence, False,
+                                                str(outcome.get("code") or "input-refused"),
+                                                str(outcome.get("m") or outcome.get("detail") or "input refused"),
+                                            )
+                                            if ack:
+                                                await ws.send(json.dumps(ack))
+                                        elif fence:
+                                            await ws.send(json.dumps(livechat_fence_ack(fence, True)))
                                 elif t == "resize" and name in sessions:
                                     session = sessions[name]
                                     if isinstance(session, OwnerSession) and getattr(session, "stream", False):
@@ -7335,6 +7430,42 @@ async def main():
                                         ),
                                     )
                                     await ws.send(json.dumps({"t": "tailr", "rid": m.get("rid", ""), "text": tail}))
+                                elif t == "livechat":
+                                    # Structured Gateway event stream for a REGISTERED local tab. The tab
+                                    # name is the only identity the relay may name; the transcript path is
+                                    # resolved here from the PC's own process tree and gateway state, never
+                                    # from the request. Read-only: no input path, no writes.
+                                    rid = m.get("rid", "")
+                                    session = sessions.get(name)
+                                    if session is None:
+                                        await ws.send(json.dumps({
+                                            "t": "livechatr", "rid": rid, "ok": False,
+                                            "code": "unknown-session", "detail": "session is not registered",
+                                        }))
+                                        return
+                                    pid = int(getattr(session, "child_pid", 0) or 0)
+                                    token = str(getattr(session, "child_start_token", "") or "")
+                                    if pid <= 0 or not _same_process_instance(pid, token):
+                                        await ws.send(json.dumps({
+                                            "t": "livechatr", "rid": rid, "ok": False,
+                                            "code": "stale-session",
+                                            "detail": "registered tab process instance is gone or changed",
+                                        }))
+                                        return
+                                    opts = {"after": m.get("after"), "before": m.get("before"),
+                                            "key": m.get("key", ""), "gen": m.get("gen", ""),
+                                            "sig": m.get("sig", "")}
+                                    try:
+                                        result = await asyncio.get_running_loop().run_in_executor(
+                                            None,
+                                            lambda: live_chat.handle_request(
+                                                name, pid, opts, expected_start_token=token),
+                                        )
+                                    except Exception as error:
+                                        result = {"ok": False, "code": "resolve-error",
+                                                  "detail": str(error)[:200]}
+                                    result = dict(result, t="livechatr", rid=rid)
+                                    await ws.send(json.dumps(result))
                                 elif t == "kill":
                                     session_id = m.get("sessionId")
                                     generation_id = m.get("generationId")

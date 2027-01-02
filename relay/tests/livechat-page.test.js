@@ -1,0 +1,1018 @@
+'use strict';
+// HAR-61: Live chat mode for a real Gateway tab renders the structured event stream
+// (/api/livechat/:name -> PC transcript JSONL), not a screen scrape:
+//   * role-separated bubbles from a real live transcript excerpt
+//   * one node per event id, never duplicated across hydration/polls
+//   * leaf switch resets with a visible boundary headed by the new active leaf
+//   * load-earlier history pages prepend in order
+//   * follow-at-bottom vs scroll anchor + jump-to-latest
+//   * Transcript mode on a local Gateway tab explains the structured stream instead of "no linked chat"
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { RelayHarness, HOST_CAPS, freePort, launchBrowser, waitFor } = require('./harness');
+
+const SESSION = 'tab-2bf8';
+const FIXTURE = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'har61-livechat-events.json'), 'utf8'));
+const INSTALL = 'npm install --save-dev playwright --package-lock=false\nnpx playwright install chromium';
+
+let browser = null, browserError = null;
+test.before(async () => {
+  try { browser = await launchBrowser(); } catch (e) { browserError = e; }
+});
+test.after(async () => { if (browser) await browser.close(); });
+
+function basePayload(over = {}) {
+  return {
+    ok: true,
+    tab: SESSION,
+    streamKey: FIXTURE.streamKey,
+    speaker: FIXTURE.speaker,
+    rootSessionId: 'd02db832-ace0-42b6-948d-d98a6bd80e4d',
+    viewedSessionId: '674546f0-5a0e-453b-8612-cfbbaa3275c8',
+    processSessionId: 'd02db832-ace0-42b6-948d-d98a6bd80e4d',
+    leaf: { sessionId: '674546f0-5a0e-453b-8612-cfbbaa3275c8', number: 13, name: 'babyboy', label: 'Leaf 13: babyboy', isRoot: false },
+    fileSize: 200000,
+    startOffset: 1000,
+    endOffset: 2000,
+    fileId: 'gen-1',
+    startAnchor: 'sa-1',
+    endAnchor: 'ea-1',
+    liveStatus: '',
+    hasOlder: false,
+    hasNewer: false,
+    reset: false,
+    resetReason: '',
+    events: [],
+    ...over,
+  };
+}
+
+async function withLivePage(t, opts, fn) {
+  if (!browser) { t.skip(`Chromium unavailable.\n${INSTALL}\n${browserError && browserError.message}`); return; }
+  const harness = new RelayHarness();
+  let context = null, host = null;
+  try {
+    await harness.start();
+    host = await harness.connectHost([
+      { name: SESSION, sessionId: '', alive: true, created: Date.now(), cols: 209, rows: 51,
+        owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
+    ], { caps: [...HOST_CAPS, 'livechat'] });
+    const requests = [];
+    host.ws.on('message', raw => {
+      let m;
+      try { m = JSON.parse(raw.toString()); } catch { return; }
+      if (!m || m.t !== 'livechat') return;
+      requests.push(m);
+      let out;
+      try { out = opts.handler(m, requests); } catch (e) { out = { ok: false, code: 'test-handler', detail: String(e && e.message || e) }; }
+      Promise.resolve(out).then(resolved => {
+        try { host.ws.send(JSON.stringify({ t: 'livechatr', s: m.s, rid: m.rid, ...resolved })); } catch {}
+      });
+    });
+    context = await browser.newContext({ viewport: opts.viewport || { width: 1280, height: 800 }, locale: 'en-US' });
+    context.setDefaultTimeout(15000);
+    const page = await context.newPage();
+    if (opts.initScript) await page.addInitScript(opts.initScript);
+    const pageErrors = [];
+    page.on('pageerror', e => pageErrors.push(e.message));
+    const apiHits = [];
+    page.on('request', req => { try { if (req.url().includes('/api/')) apiHits.push(new URL(req.url()).pathname); } catch {} });
+    await page.goto(`http://127.0.0.1:${harness.port}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(name => window._sessions && window._sessions.some(s => s.name === name), SESSION);
+    await page.evaluate(name => connect(name), SESSION);
+    await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
+    await page.waitForTimeout(350);
+    if (opts.mobile) await page.evaluate(() => setMobileView('threads'));
+    else await page.evaluate(() => { const b = document.querySelector('#chatbtn'); if (b) b.click(); });
+    await waitFor(async () => await page.evaluate(() =>
+      document.querySelector('#app').classList.contains('chat-view') || (isMobile() && mobileView === 'threads')), 'chat surface open');
+    await fn({ page, host, requests, apiHits, pageErrors, harness });
+    assert.deepEqual(pageErrors, [], 'no page errors');
+  } finally {
+    if (context) await context.close();
+    if (host) host.close();
+    await harness.stop();
+  }
+}
+
+const waitRendered = page => page.waitForFunction(
+  () => !!document.querySelector('#threads .th-msg, #threads .th-compaction'),
+  null, { timeout: 10000 },
+);
+
+test('real Gateway transcript renders role-separated, deduplicated live events with provenance', async t => {
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) {
+        // duplicate two real event objects in the same tail page: dedupe must keep one node each
+        const dupes = [FIXTURE.events[0], FIXTURE.events[1]];
+        return basePayload({ reset: true, resetReason: 'initial', events: [...FIXTURE.events, ...dupes] });
+      }
+      return basePayload({ reset: false, startOffset: 1000, endOffset: 2000, hasOlder: false, hasNewer: false, events: [] });
+    },
+  }, async ({ page, apiHits }) => {
+    await waitRendered(page);
+    const view = await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      const nodes = [...host.querySelectorAll('.th-msg[data-id]')];
+      const ids = nodes.map(n => n.dataset.id);
+      const byRole = role => [...host.querySelectorAll('.th-msg.' + role)];
+      return {
+        ids,
+        idCount: ids.length,
+        uniqueIds: new Set(ids).size,
+        roles: Object.fromEntries(['user', 'assistant', 'thought', 'toolcall', 'tool', 'peer', 'system'].map(r => [r, byRole(r).length])),
+        userTexts: byRole('user').map(n => n.textContent),
+        peerWho: byRole('peer').map(n => (n.querySelector('.th-who') || {}).textContent || ''),
+        peerSummary: [...host.querySelectorAll('.th-msg.peer .lc-peer-summary')].map(n => n.textContent),
+        assistantWho: (byRole('assistant')[0]?.querySelector('.th-who') || {}).textContent || '',
+        thoughtsCollapsed: [...host.querySelectorAll('details.th-thought')].every(d => !d.open),
+        thoughtsSummary: [...host.querySelectorAll('details.th-thought > summary')].map(n => n.textContent),
+        toolNames: [...host.querySelectorAll('.th-msg.toolcall .lc-toolname')].map(n => n.textContent),
+        toolResults: byRole('tool').length,
+        compactionBoundary: [...host.querySelectorAll('.th-compaction:not(.th-live-boundary) span')].map(n => n.textContent),
+        compactionSummaries: host.querySelectorAll('details.th-compaction-summary').length,
+        boundaryOpen: [...host.querySelectorAll('details.th-compaction-summary')].some(d => d.open),
+        tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+        modes: [...document.querySelectorAll('#threadnav .tchip.mode')].map(b => b.textContent),
+        leafChips: document.querySelectorAll('#threadnav .tchip.leaf').length,
+        refresh: !!document.querySelector('#threadnav .tchip.refresh'),
+        tuiOn: document.querySelector('#tuiControls').classList.contains('on'),
+        stateCount: (window.__muxLiveChatDebug.state[window.current || Object.keys(window.__muxLiveChatDebug.state)[0]].events || []).length,
+        userNodeTexts: byRole('user').map(n => (n.querySelector('.th-body') || n).textContent),
+      };
+    });
+    assert.equal(view.idCount, view.uniqueIds, 'one DOM node per event id after duplicate tail events');
+    assert.equal(view.idCount, 17, 'all non-compaction fixture events render once');
+    assert.equal(view.roles.user, 1, 'only the real operator message is a user bubble');
+    assert.equal(view.roles.peer, 2, 'cross-session + Gateway peer messages stay peer bubbles');
+    assert.match(view.userNodeTexts.join('\n'), /idle/i);
+    assert.ok(!view.userNodeTexts.join('\n').includes('another session'), 'peer message never impersonates the operator');
+    assert.ok(view.peerWho.every(w => w.startsWith('Peer · ')), `peer labels separate sender: ${JSON.stringify(view.peerWho)}`);
+    assert.ok(view.peerWho.some(w => w.includes('session 0206159d')), `cross-session message labelled as peer: ${JSON.stringify(view.peerWho)}`);
+    assert.ok(view.peerSummary.some(s => s.includes('Catch-up')), 'peer summary rendered');
+    assert.equal(view.assistantWho, 'Leaf 13: babyboy', 'assistant bubbles are headed by the active leaf');
+    assert.equal(view.roles.thought, 4);
+    assert.equal(view.thoughtsCollapsed, true, 'thinking is collapsed by default');
+    assert.ok(view.thoughtsSummary.every(s => s === 'Thinking'));
+    assert.equal(view.roles.toolcall, 4);
+    assert.ok(view.toolNames.includes('Bash') && view.toolNames.includes('Leaf'));
+    assert.equal(view.toolResults, 3);
+    assert.equal(view.compactionBoundary.length, 1);
+    assert.match(view.compactionBoundary[0], /Conversation compacted/);
+    assert.match(view.compactionBoundary[0], /470875 tokens before/);
+    assert.equal(view.compactionSummaries, 2);
+    assert.equal(view.boundaryOpen, false, 'compaction summaries start collapsed');
+    assert.equal(view.roles.system, 1);
+    assert.equal(view.tstat, 'Live events · Leaf 13: babyboy · 20');
+    assert.deepEqual(view.modes, ['Live', 'Transcript']);
+    assert.equal(view.leafChips, 0, 'structured mode does not draw the screen-scrape leaf carousel');
+    assert.equal(view.refresh, true);
+    assert.equal(view.tuiOn, false, 'no TUI picker derived from prose');
+    // The structured Live path must not fetch the legacy screen-derived thread-store.
+    assert.ok(!apiHits.some(p => p.startsWith('/api/threads/')), `legacy hydration fetched in livechat mode: ${apiHits.join(',')}`);
+    assert.ok(apiHits.includes(`/api/livechat/${SESSION}`));
+  });
+});
+
+test('live poll appends new events once, follows at bottom, and keeps scroll position with jump-to-latest', async t => {
+  const bulk = [];
+  for (let i = 0; i < 30; i++) {
+    const src = FIXTURE.events.find(e => e.role === 'assistant') || FIXTURE.events[0];
+    bulk.push({ ...src, id: `bulk-${i}#0`, text: `Event ${i}\n` + src.text + '\n' + 'detail '.repeat(30) });
+  }
+  let appended = 0;
+  const liveNew = [
+    { ...bulk[0], id: 'live-1#0', text: 'fresh live event one' },
+    { ...bulk[0], id: 'live-2#0', text: 'fresh live event two' },
+  ];
+  await withLivePage(t, {
+    viewport: { width: 1280, height: 500 },
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', startOffset: 500, endOffset: 5000, hasOlder: false, events: bulk });
+      if (m.after === 5000 && appended === 0) {
+        appended = 1;
+        return basePayload({ startOffset: 500, endOffset: 5100, hasHole: false, events: [liveNew[0], liveNew[0]] });
+      }
+      if (m.after === 5100 && appended === 1) {
+        appended = 2;
+        return basePayload({ startOffset: 500, endOffset: 5200, events: [liveNew[1]] });
+      }
+      return basePayload({ startOffset: 500, endOffset: appended === 2 ? 5200 : (appended === 1 ? 5100 : 5000), events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length >= 30);
+    const initial = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      return { sh: h.scrollHeight, ch: h.clientHeight, top: h.scrollTop, ids: document.querySelectorAll('#threads .th-msg[data-id]').length };
+    });
+    assert.ok(initial.sh > initial.ch + 80, `test layout must overflow for scroll assertions: ${JSON.stringify(initial)}`);
+    assert.ok(initial.sh - initial.top - initial.ch < 80, 'initial render starts at the live tail');
+
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="live-1#0"]'));
+    await page.waitForTimeout(150);
+    const after1 = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const ids = [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id);
+      return { ids, top: h.scrollTop, sh: h.scrollHeight, ch: h.clientHeight,
+        duplicate: ids.filter(x => x === 'live-1#0').length, jump: !!document.querySelector('.th-updated') };
+    });
+    assert.equal(after1.duplicate, 1, 'duplicate live event id appended once');
+    assert.ok(after1.sh - after1.top - after1.ch < 90, 'stayed at the bottom to follow live');
+    assert.equal(after1.jump, false, 'no jump button while following live');
+
+    // Scroll up and pause following: a new event must not yank the reader to the bottom.
+    await page.evaluate(() => { document.querySelector('#threads').scrollTop = 0; });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="live-2#0"]'));
+    await page.waitForTimeout(150);
+    const paused = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const b = document.querySelector('#threads .th-updated');
+      return { top: h.scrollTop, pill: b ? b.textContent : '', sh: h.scrollHeight, ch: h.clientHeight };
+    });
+    assert.ok(paused.top < 20, `scrolled-up reader was moved to top=${paused.top}`);
+    assert.match(paused.pill, /Jump to latest \(1 new\)/);
+    await page.evaluate(() => document.querySelector('#threads .th-updated').click());
+    await page.waitForTimeout(150);
+    const jumped = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      return { bottomGap: h.scrollHeight - h.scrollTop - h.clientHeight, pill: !!document.querySelector('.th-updated') };
+    });
+    assert.ok(jumped.bottomGap < 90, `jump-to-latest did not reach bottom: ${jumped.bottomGap}`);
+    assert.equal(jumped.pill, false, 'jump button dismissed');
+  });
+});
+
+test('leaf switch resets the stream with a visible boundary headed by the new active leaf', async t => {
+  let phase = 0;
+  const otherEvents = [
+    { id: 'other-user#0', role: 'user', kind: 'text', text: 'operator prompt on the new leaf', ts: '2027-01-01T23:00:00Z' },
+    { id: 'other-assistant#0', role: 'assistant', kind: 'text', text: 'reply from the new leaf', ts: '2027-01-01T23:00:02Z' },
+  ];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      phase += 1;
+      if (phase === 1) {
+        return basePayload({
+          reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf14', speaker: 'Leaf 14: brandnew',
+          viewedSessionId: 'leaf14', leaf: { sessionId: 'leaf14', number: 14, name: 'brandnew', label: 'Leaf 14: brandnew', isRoot: false },
+          startOffset: 10, endOffset: 200, hasOlder: false, events: otherEvents,
+        });
+      }
+      return basePayload({ streamKey: 'root|leaf14', speaker: 'Leaf 14: brandnew', startOffset: 10, endOffset: 200, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length > 10);
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="other-assistant#0"]'));
+    const view = await page.evaluate(() => {
+      const host = document.querySelector('#threads');
+      return {
+        ids: [...host.querySelectorAll('.th-msg[data-id]')].map(n => n.dataset.id),
+        boundary: (host.querySelector('.th-live-boundary span') || {}).textContent || '',
+        tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+        firstText: (host.querySelector('.th-msg .th-body') || {}).textContent || '',
+      };
+    });
+    assert.deepEqual(view.ids, ['other-user#0', 'other-assistant#0'], 'old leaf events are gone after reset');
+    assert.match(view.boundary, /Now viewing Leaf 14: brandnew/, 'reset boundary names the active leaf');
+    assert.match(view.tstat, /Live events · Leaf 14: brandnew · 2/);
+    assert.match(view.firstText, /operator prompt on the new leaf/);
+  });
+});
+
+test('keyed incremental list keeps existing event nodes and open details across append and prepend', async t => {
+  const thought = { id: 'keyed-thought#0', role: 'thought', ts: '2027-01-01T10:00:00.000Z', text: 'thinking about keyed nodes' };
+  const user = { id: 'keyed-user#0', role: 'user', ts: '2027-01-01T10:01:00.000Z', text: 'operator anchor' };
+  const newly = { id: 'keyed-new#0', role: 'assistant', ts: '2027-01-01T10:02:00.000Z', text: 'new tail assistant' };
+  const older = { id: 'keyed-old#0', role: 'peer', ts: '2026-12-26T10:00:00.000Z', text: 'older peer history', peer: { sender: 'session old', kind: 'message' } };
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', hasOlder: true, events: [thought, user] });
+      if (m.before) return basePayload({ reset: false, startOffset: 0, endOffset: 100, hasOlder: false, hasNewer: true, events: [older] });
+      return basePayload({ reset: false, startOffset: 200, endOffset: 250, events: [newly] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought'));
+    await page.evaluate(() => {
+      const d = document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought');
+      d.open = true;
+      window.__lcThoughtNode = d;
+    });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="keyed-new#0"]'));
+    const afterAppend = await page.evaluate(() => {
+      const node = document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought');
+      return {
+        same: node === window.__lcThoughtNode,
+        open: node ? node.open : null,
+        ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      };
+    });
+    assert.equal(afterAppend.same, true, 'live append reuses the existing event DOM node');
+    assert.equal(afterAppend.open, true, 'open thinking details survive the live append');
+    assert.equal(new Set(afterAppend.ids).size, afterAppend.ids.length);
+    assert.equal(afterAppend.ids.length, 3);
+
+    await page.click('#threads .tchip.older');
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="keyed-old#0"]'));
+    const afterPrepend = await page.evaluate(() => {
+      const node = document.querySelector('#threads [data-id="keyed-thought#0"] details.th-thought');
+      const ids = [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id);
+      return { same: node === window.__lcThoughtNode, open: node ? node.open : null, ids };
+    });
+    assert.equal(afterPrepend.same, true, 'history prepend reuses existing event DOM nodes');
+    assert.equal(afterPrepend.open, true, 'open thinking details survive the history prepend');
+    assert.equal(new Set(afterPrepend.ids).size, afterPrepend.ids.length);
+    assert.equal(afterPrepend.ids.length, 4);
+    assert.ok(afterPrepend.ids.indexOf('keyed-old#0') < afterPrepend.ids.indexOf('keyed-thought#0'), 'older event prepended before existing events');
+  });
+});
+
+test('load-earlier pages prepend in order without duplicates and preserve the reader anchor', async t => {
+  const make = (prefix, n, base) => Array.from({ length: n }, (_, i) => ({
+    id: `${prefix}-${i}#0`, role: i % 2 ? 'assistant' : 'user', kind: 'text',
+    text: `${prefix} message ${i} ` + 'x'.repeat(base),
+  }));
+  const late = make('late', 12, 40);
+  const middle = make('mid', 10, 40);
+  const early = make('old', 8, 40);
+  await withLivePage(t, {
+    viewport: { width: 1280, height: 620 },
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', startOffset: 4000, endOffset: 6000, hasOlder: true, events: late });
+      if (m.before === 4000) return basePayload({ startOffset: 2000, endOffset: 4000, hasOlder: true, hasNewer: true, events: middle });
+      if (m.before === 2000) return basePayload({ startOffset: 0, endOffset: 2000, hasOlder: false, hasNewer: true, events: early });
+      return basePayload({ startOffset: 0, endOffset: 6000, hasOlder: false, hasNewer: false, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 12);
+    const btn = await page.evaluate(() => (document.querySelector('#threads .tchip.older') || {}).textContent || '');
+    assert.match(btn, /Load earlier/);
+    // Scroll into the middle so the anchor rule is exercised.
+    await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      h.scrollTop = Math.floor((h.scrollHeight - h.clientHeight) * 0.4);
+    });
+    const beforeAnchor = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const top = h.getBoundingClientRect().top;
+      const nodes = [...h.querySelectorAll('.th-msg[data-id]')];
+      const firstVisible = nodes.find(n => n.getBoundingClientRect().bottom > top + 2);
+      return { id: firstVisible && firstVisible.dataset.id, top: firstVisible ? firstVisible.getBoundingClientRect().top - top : 0 };
+    });
+    await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 22);
+    const mid = await page.evaluate(() => [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id));
+    assert.deepEqual(mid.slice(0, 10), middle.map(e => e.id), 'earlier page prepended in order');
+    assert.deepEqual(mid.slice(10), late.map(e => e.id));
+    assert.equal(new Set(mid).size, 22, 'no duplicates after prepend');
+    const anchorAfter = await page.evaluate(anchorId => {
+      const h = document.querySelector('#threads');
+      const top = h.getBoundingClientRect().top;
+      const n = h.querySelector(`.th-msg[data-id="${anchorId}"]`);
+      return { top: n ? n.getBoundingClientRect().top - top : null, scrollTop: h.scrollTop };
+    }, beforeAnchor.id);
+    assert.ok(anchorAfter.top !== null, 'anchor node survived prepend');
+    assert.ok(Math.abs(anchorAfter.top - beforeAnchor.top) < 12,
+      `scroll anchor moved on prepend: ${JSON.stringify({ beforeAnchor, anchorAfter })}`);
+
+    await page.evaluate(() => document.querySelector('#threads .tchip.older').click());
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 30);
+    const all = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      older: !!document.querySelector('#threads .tchip.older'),
+    }));
+    assert.deepEqual(all.ids, [...early.map(e => e.id), ...middle.map(e => e.id), ...late.map(e => e.id)]);
+    assert.equal(all.older, false, 'no Load earlier button at the start of the transcript');
+  });
+});
+
+test('Transcript mode on a local Gateway tab explains the structured stream and links to Live', async t => {
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      return basePayload({ events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => document.querySelector('#threadnav .tchip.mode[data-mode="transcript"]').click());
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-empty button'));
+    const msg = await page.evaluate(() => ({
+      text: (document.querySelector('#threads .th-empty') || {}).textContent || '',
+      btn: (document.querySelector('#threads .th-empty button') || {}).textContent || '',
+      mode: document.querySelector('#threadnav .tchip.mode[data-mode="transcript"]').getAttribute('aria-pressed'),
+    }));
+    assert.equal(msg.mode, 'true');
+    assert.match(msg.text, /structured Gateway event stream/i, 'Transcript no-link message is truthful for a Gateway tab');
+    assert.doesNotMatch(msg.text, /is not linked to a chat yet/);
+    assert.equal(msg.btn, 'Open Live event stream');
+    await page.evaluate(() => document.querySelector('#threads .th-empty button').click());
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length > 10);
+    const live = await page.evaluate(() => ({
+      user: document.querySelectorAll('#threads .th-msg.user').length,
+      peer: document.querySelectorAll('#threads .th-msg.peer').length,
+      mode: document.querySelector('#threadnav .tchip.mode[data-mode="live"]').getAttribute('aria-pressed'),
+    }));
+    assert.equal(live.mode, 'true');
+    assert.equal(live.user, 1);
+    assert.equal(live.peer, 2);
+  });
+});
+
+test('composer is fenced to the displayed leaf: a switch during send leaves the text unsent', async t => {
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events: FIXTURE.events });
+      return basePayload({
+        reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf14',
+        speaker: 'Leaf 14: brandnew', viewedSessionId: 'leaf14',
+        leaf: { sessionId: 'leaf14', number: 14, name: 'brandnew', label: 'Leaf 14: brandnew', isRoot: false },
+        startOffset: 10, endOffset: 80, hasOlder: false,
+        events: [{ id: 'fence-other#0', role: 'user', kind: 'text', text: 'other leaf turn', ts: '2027-01-01T23:10:00Z' }],
+      });
+    },
+  }, async ({ page, host }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length > 10);
+    await page.evaluate(() => {
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'should not send to another leaf';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#threads .th-live-boundary span');
+      return !!b && /Leaf 14: brandnew/.test(b.textContent || '');
+    }, null, { timeout: 8000 });
+    await page.waitForTimeout(250);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      boundary: (document.querySelector('#threads .th-live-boundary span') || {}).textContent || '',
+    }));
+    assert.equal(out.text, 'should not send to another leaf', 'the composer keeps the unsent text');
+    assert.deepEqual(out.ids, ['fence-other#0'], 'reset rendered the new leaf stream');
+    assert.match(out.boundary, /Now viewing Leaf 14: brandnew/);
+    const inputs = host.messages.filter(m => m && (m.t === 'i' || m.t === 'r'));
+    assert.equal(inputs.length, 0, 'no terminal input reached the session across the leaf switch');
+  });
+});
+
+test('composer fails closed on unresolved Gateway stream, serializes double submit, and re-verifies after paste', async t => {
+  // 1) unresolved Gateway stream blocks sends and keeps the draft.
+  await withLivePage(t, {
+    handler: m => ({ ok: false, code: 'unresolved-leaf', detail: 'selected leaf has no readable transcript' }),
+  }, async ({ page, host }) => {
+    await page.waitForFunction(() => /unresolved-leaf/.test((document.querySelector('#threadnav .tstat') || {}).textContent || ''));
+    await page.evaluate(() => {
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'do not send unresolved';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({ text: document.querySelector('#threadinput').value, tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '' }));
+    assert.equal(state.text, 'do not send unresolved', 'draft kept when Gateway stream is unresolved');
+    assert.match(state.tstat, /unresolved-leaf/);
+    const inputs = host.messages.filter(m => m && (m.t === 'i' || m.t === 'r'));
+    assert.equal(inputs.length, 0, 'nothing reaches the terminal while the stream is unresolved');
+  });
+
+  // 2) double Submit in one tick sends once; second verification after paste catches a leaf switch.
+  const events = [{ id: 'serial-1#0', role: 'user', kind: 'text', text: 'serial base', ts: '2027-01-01T10:00:00Z' }];
+  let nonKey = 0;
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, endOffset: 2000, startOffset: 1000 });
+      nonKey += 1;
+      if (nonKey === 1) return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+      return basePayload({
+        reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf15', speaker: 'Leaf 15: other',
+        viewedSessionId: 'leaf15', leaf: { sessionId: 'leaf15', number: 15, name: 'other', label: 'Leaf 15: other', isRoot: false },
+        startOffset: 10, endOffset: 90, hasOlder: false,
+        events: [{ id: 'other-15#0', role: 'user', kind: 'text', text: 'other leaf', ts: '2027-01-01T23:20:00Z' }],
+      });
+    },
+  }, async ({ page, host }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Pastes = [];
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      try {
+        ws.send = data => {
+          const raw = String(data);
+          window.__har61Inputs.push(raw);
+          if (raw[0] === 'f') {
+            try {
+              const f = JSON.parse(raw.slice(1));
+              if (f && f.rid && !f.cancel) {
+                onLiveChatFenceAck('F' + JSON.stringify({
+                  t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+                }));
+              }
+            } catch (e) {}
+          }
+        };
+      } catch (e) {}
+      const ta = document.querySelector('#threadinput');
+      ta.value = 'single serialized send';
+      const form = document.querySelector('#composer');
+      form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => /Leaf 15: other/.test((document.querySelector('#threads .th-live-boundary span') || {}).textContent || ''), null, { timeout: 8000 });
+    await page.waitForTimeout(300);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'single serialized send', 'draft remains when post-paste verification rejects');
+    assert.equal(out.inputs.filter(d => d === 'isingle serialized send').length, 1, 'double submit pasted exactly once');
+    const fences = out.inputs.filter(d => d.startsWith('f'));
+    assert.equal(fences.length, 1, 'one host fence accompanies the paste; none for a rejected Enter');
+    assert.equal(JSON.parse(fences[0].slice(1)).key, FIXTURE.streamKey, 'fence carries the verified stream key');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'Enter is never sent after the leaf changed during paste');
+    assert.ok(!out.disabled, 'send button is re-enabled after the in-flight lock clears');
+  });
+});
+
+test('composer keeps draft and sends no Enter on rejected host fence or leaf switch after paste', async t => {
+  const events = [{ id: 'origin-1#0', role: 'user', kind: 'text', text: 'origin leaf', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: false, code: 'livechat-fence',
+              detail: 'active leaf changed', key: f.key, leaf: f.leaf,
+            }));
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'host rejects this paste';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'host rejects this paste', 'draft remains when the host rejects the paste fence');
+    assert.equal(out.inputs.filter(d => d.startsWith('f')).length, 1, 'fence sent with paste');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter after rejected host acknowledgement');
+    assert.ok(!out.disabled, 'button re-enabled after rejection');
+  });
+
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            // Simulate a live poll delivering a leaf switch A->B right after paste, before Enter.
+            const e = window.__muxLiveChatDebug.state['tab-2bf8'];
+            e.streamKey = 'root|leaf15'; e.viewedSessionId = 'leaf15'; e.speaker = 'Leaf 15: other';
+            e.resetGen = (e.resetGen || 0) + 1;
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+            }));
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'must not enter leaf B';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'must not enter leaf B', 'draft stays when original leaf identity changed after paste');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter into the new leaf');
+    assert.equal(out.inputs.filter(d => d.startsWith('f')).length, 1, 'second verification/fence not sent for a different leaf');
+    assert.ok(!out.disabled, 'button re-enabled after origin mismatch');
+  });
+});
+
+test('structured Gateway composer never enqueues input when the live socket is unavailable', async t => {
+  const events = [{ id: 'queue-1#0', role: 'user', kind: 'text', text: 'queue base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 3 }); } catch (e) {}
+      try { ws.send = data => { window.__har61Inputs.push(String(data)); }; } catch (e) {}
+      document.querySelector('#threadinput').value = 'never queue me';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'never queue me', 'draft kept when live socket is unavailable');
+    assert.deepEqual(out.inputs, [], 'no socket frame (fence or input) sent while offline; paste is never attempted so nothing can be queued');
+    assert.ok(!out.disabled, 'button re-enabled after fail-closed');
+  });
+
+  // A paste that lands in the reconnect queue (status queued) is rejected after the fence is cancelled:
+  // queued plaintext would outlive the one-shot fence and could flush into another leaf on reconnect.
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+            }));
+          }
+        }
+      };
+      term.paste = () => { if (inputSendProbe.sink) inputSendProbe.sink.push('queued'); };
+      document.querySelector('#threadinput').value = 'queued paste rejected';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'queued paste rejected', 'draft kept when paste status is queued');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter after queued paste rejection');
+    assert.ok(out.inputs.filter(d => d.startsWith('f')).length >= 1, 'fence sent before paste');
+    assert.ok(!out.disabled, 'button re-enabled after queued status rejection');
+  });
+});
+
+test('structured composer race with socket close never enters the real reconnect queue and flushes nothing', async t => {
+  const events = [{ id: 'queue-real#0', role: 'user', kind: 'text', text: 'queue real base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+    initScript: () => {
+      let n = 0;
+      window.__har61Signed = [];
+      window.muxPrincipalAuth = {
+        signInput: async (req) => ({ signature: 'sig-' + (++n), req }),
+        transport: {
+          sendSigned: async (frame) => { window.__har61Signed.push(frame); },
+          openChannel: async () => ({ channelId: 'ch-' + (++n), accept: { ok: true } }),
+          requestAttachReplay: async () => ({ ok: true }),
+        },
+        verifyAccept: async () => true,
+        verifyAttachReplay: async () => true,
+      };
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    const connectedChannel = await page.evaluate(async () => {
+      const rec = await inputQueue.reconnect('tab-2bf8');
+      return { live: inputQueue.isLive(), flushed: rec.flushed, pending: inputQueue.pendingCount() };
+    });
+    assert.ok(connectedChannel.live, 'test continuity channel opened through its real reconnect path');
+    assert.equal(connectedChannel.flushed, 0);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      window.__har61Reads = 0;
+      // Open for the structured-live guard, no-queue guard and fence guard; closed at the actual send.
+      Object.defineProperty(ws, 'readyState', { configurable: true, get: () => (++window.__har61Reads <= 3 ? 1 : 3) });
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+            }));
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'race must not queue';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(600);
+    const mid = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      inputs: window.__har61Inputs,
+      queued: inputQueue.stats().queued,
+      pending: inputQueue.pendingCount(),
+      signed: window.__har61Signed.slice(),
+    }));
+    assert.equal(mid.text, 'race must not queue', 'draft kept when socket closes at paste');
+    assert.equal(mid.queued, 0, 'composer never calls the real reconnect queue capture');
+    assert.equal(mid.pending, 0, 'no plaintext bytes buffered');
+    assert.deepEqual(mid.signed, [], 'no signed input delivered directly on a live fake channel');
+    assert.equal(mid.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter on the raced draft');
+    // Exercise a real continuity reconnect/flush: with nothing captured it must flush zero bytes.
+    const reconnected = await page.evaluate(async () => {
+      inputQueue.disconnect('test socket close');
+      const res = await inputQueue.reconnect('tab-2bf8');
+      return { flushed: res.flushed, remaining: res.remaining, signed: window.__har61Signed.slice(), pending: inputQueue.pendingCount() };
+    });
+    assert.equal(reconnected.flushed, 0, 'reconnect flushes no composer bytes');
+    assert.equal(reconnected.pending, 0);
+    assert.deepEqual(reconnected.signed, [], 'no buffered text or CR was signed and replayed');
+  });
+});
+
+test('structured composer awaits an async send disposition before judging Enter', async t => {
+  const events = [{ id: 'async-send#0', role: 'user', kind: 'text', text: 'async base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61AsyncInputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      try {
+        ws.send = data => {
+          const raw = String(data);
+          window.__har61AsyncInputs.push(raw);
+          if (raw[0] === 'f') {
+            try {
+              const f = JSON.parse(raw.slice(1));
+              if (f && f.rid && !f.cancel) {
+                onLiveChatFenceAck('F' + JSON.stringify({
+                  t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+                }));
+              }
+            } catch (e) {}
+            return Promise.resolve();
+          }
+          if (raw[0] === 'i') return Promise.resolve();
+          return Promise.resolve();
+        };
+      } catch (e) {}
+      document.querySelector('#threadinput').value = 'async disposition';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => document.querySelector('#threadinput').value === '' &&
+      window.__har61AsyncInputs.some(d => d.includes('\r')), null, { timeout: 6000 });
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      inputs: window.__har61AsyncInputs,
+    }));
+    assert.equal(out.text, '', 'draft clears only after the awaited Enter disposition is sent');
+    assert.ok(out.inputs.some(d => d === 'iasync disposition'), 'text was sent');
+    assert.ok(out.inputs.some(d => d === 'i\r'), 'awaited Enter was delivered and fenced');
+    const fences = out.inputs.filter(d => d.startsWith('f')).map(d => JSON.parse(d.slice(1)));
+    assert.equal(fences.filter(f => f.cancel).length, 0, 'no fence was cancelled by a pending Promise comparison');
+  });
+});
+
+test('composer keeps a newer draft edited during a delayed Enter acknowledgement', async t => {
+  const events = [{ id: 'edit-1#0', role: 'user', kind: 'text', text: 'edit base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      window.__har61FenceSeq = 0;
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            window.__har61FenceSeq += 1;
+            const seq = window.__har61FenceSeq;
+            if (seq === 1) {
+              onLiveChatFenceAck('F' + JSON.stringify({
+                t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+              }));
+            } else {
+              setTimeout(() => {
+                const ta = document.querySelector('#threadinput');
+                ta.value = 'typed while waiting';
+              }, 120);
+              setTimeout(() => {
+                onLiveChatFenceAck('F' + JSON.stringify({
+                  t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+                }));
+              }, 420);
+            }
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'original submitted draft';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(900);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 1, 'Enter was sent for the submitted revision');
+    assert.equal(out.inputs.filter(d => d.startsWith('f')).length, 2, 'fences for paste and Enter');
+    assert.equal(out.text, 'typed while waiting', 'newer draft edited during delayed Enter ack is not cleared');
+    assert.ok(!out.disabled, 'composer unlocks after Enter ack');
+  });
+});
+
+test('live poll replaces a streamed event revision under the same id instead of duplicating it', async t => {
+  let rev = 0;
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) {
+        return basePayload({ reset: true, resetReason: 'initial', events: [
+          { id: 'msg_rev#text:0', role: 'assistant', kind: 'text', text: 'Hello', ts: '2027-01-01T10:00:00Z' },
+        ], startOffset: 1000, endOffset: 1500 });
+      }
+      rev += 1;
+      return basePayload({ events: [
+        { id: 'msg_rev#text:0', role: 'assistant', kind: 'text',
+          text: rev === 1 ? 'Hello world' : 'Hello world!', ts: '2027-01-01T10:00:00Z' },
+      ], startOffset: 1000, endOffset: 1500 + rev });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /Hello world/.test(document.querySelector('#threads').innerText), null, { timeout: 8000 });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /Hello world!/.test(document.querySelector('#threads').innerText), null, { timeout: 8000 });
+    const out = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      texts: [...document.querySelectorAll('#threads .th-msg .th-body')].map(n => n.textContent.trim()),
+    }));
+    assert.deepEqual(out.ids, ['msg_rev#text:0'], 'revision updates the one existing bubble, no duplicate id');
+    assert.equal(out.texts.length, 1);
+    assert.equal(out.texts[0], 'Hello world!');
+  });
+});
+
+test('concurrent live poll does not cancel load-earlier, and reset clears stale unseen/scroll state', async t => {
+  const initial = Array.from({ length: 12 }, (_, i) => ({
+    id: `gen-base-${i}#0`, role: i % 2 ? 'assistant' : 'user', kind: 'text', text: `base ${i} ` + 'y'.repeat(80),
+  }));
+  const earlier = [{ id: 'gen-earlier#0', role: 'user', kind: 'text', text: 'earlier page event' }];
+  const added = { id: 'gen-added#0', role: 'assistant', kind: 'text', text: 'added during load earlier' };
+  let phase = 'initial';
+  await withLivePage(t, {
+    viewport: { width: 1280, height: 620 },
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', startOffset: 1000, endOffset: 2000, hasOlder: true, events: initial });
+      if (m.before === 1000) {
+        return new Promise(resolve => setTimeout(() => resolve(basePayload({
+          startOffset: 500, endOffset: 1000, hasOlder: false, hasNewer: true, events: earlier,
+        })), 450));
+      }
+      if (phase === 'append') return basePayload({ startOffset: 2000, endOffset: 2500, hasNewer: false, events: [added] });
+      if (phase === 'append2') return basePayload({ startOffset: 2500, endOffset: 2600, hasNewer: false, events: [{ id: 'gen-added2#0', role: 'assistant', kind: 'text', text: 'second tail for unseen pill' }] });
+      if (phase === 'reset') return basePayload({
+        reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf14', speaker: 'Leaf 14: brandnew',
+        viewedSessionId: 'leaf14', leaf: { sessionId: 'leaf14', number: 14, name: 'brandnew', label: 'Leaf 14: brandnew', isRoot: false },
+        startOffset: 10, endOffset: 90, hasOlder: false,
+        events: [{ id: 'leaf14-only#0', role: 'user', kind: 'text', text: 'leaf 14 only', ts: '2027-01-01T23:30:00Z' }],
+      });
+      return basePayload({ startOffset: 2000, endOffset: 2000, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => document.querySelectorAll('#threads .th-msg[data-id]').length === 12);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+      document.querySelector('#threads .tchip.older').click();
+    });
+    phase = 'append';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="gen-earlier#0"]') && !!document.querySelector('#threads [data-id="gen-added#0"]'), null, { timeout: 8000 });
+    const merged = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      olderBtn: !!document.querySelector('#threads .tchip.older'),
+      loading: (window.__muxLiveChatDebug.state['tab-2bf8'] || {}).loadingOlder,
+    }));
+    assert.equal(merged.ids[0], 'gen-earlier#0', 'earlier page prepended despite concurrent poll');
+    assert.equal(merged.ids[merged.ids.length - 1], 'gen-added#0');
+    assert.equal(new Set(merged.ids).size, merged.ids.length);
+    assert.equal(merged.loading, false, 'loadingOlder clears even across concurrent append');
+
+    // Scroll to the top, get an unseen jump pill, then reset the stream: no stale pill or scroll offset.
+    await page.evaluate(() => { document.querySelector('#threads').scrollTop = 0; });
+    phase = 'append2';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-updated'), null, { timeout: 5000 });
+    phase = 'reset';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => !!document.querySelector('#threads [data-id="leaf14-only#0"]'), null, { timeout: 5000 });
+    const reset = await page.evaluate(() => {
+      const h = document.querySelector('#threads');
+      const e = window.__muxLiveChatDebug.state['tab-2bf8'];
+      return {
+        ids: [...h.querySelectorAll('.th-msg[data-id]')].map(n => n.dataset.id),
+        pill: !!h.querySelector('.th-updated'), unseen: e.unseen || 0,
+        atBottom: h.scrollHeight - h.scrollTop - h.clientHeight < 80,
+        boundary: (h.querySelector('.th-live-boundary span') || {}).textContent || '',
+      };
+    });
+    assert.deepEqual(reset.ids, ['leaf14-only#0']);
+    assert.equal(reset.pill, false, 'stale jump pill removed on reset');
+    assert.equal(reset.unseen, 0, 'unseen counter reset with the stream');
+    assert.equal(reset.atBottom, true, 'reset snaps to the new leaf live tail');
+    assert.match(reset.boundary, /Now viewing Leaf 14: brandnew/);
+  });
+});
+
+test('live status shows in the header and awaiting-approval offers a terminal banner (no prose picker)', async t => {
+  let status = 'awaiting-approval';
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', liveStatus: status, events: FIXTURE.events });
+      return basePayload({ liveStatus: status, startOffset: 1000, endOffset: 2000, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .lc-approval'));
+    const waiting = await page.evaluate(() => ({
+      tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+      banner: (document.querySelector('#threads .lc-approval') || {}).textContent || '',
+      btn: ((document.querySelector('#threads .lc-approval button') || {}).textContent || ''),
+      tuiOn: document.querySelector('#tuiControls').classList.contains('on'),
+    }));
+    assert.match(waiting.tstat, /awaiting-approval/);
+    assert.match(waiting.banner, /Waiting for approval in terminal/);
+    assert.equal(waiting.btn, 'Open terminal');
+    assert.equal(waiting.tuiOn, false, 'no interactive picker derived from prose in livechat mode');
+    status = 'running';
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /running/.test((document.querySelector('#threadnav .tstat') || {}).textContent || ''));
+    const running = await page.evaluate(() => ({
+      banner: !!document.querySelector('#threads .lc-approval'),
+      tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+    }));
+    assert.equal(running.banner, false, 'approval banner clears when status changes');
+    assert.match(running.tstat, /Live events · Leaf 13: babyboy · 20 · running/);
+  });
+});
