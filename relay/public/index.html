@@ -5909,21 +5909,24 @@ function refillReanchor(){
 function keyboardInset(vv){
   if(!vv || !(vv.height>0)) return 0;
   const vs=vv.scale>0 ? vv.scale : 1;
-  const kbActive=document.documentElement.classList.contains('kb-open');
+  const vh=vv.height*vs;
   const layoutH=document.documentElement.clientHeight||0;
   // A SAMPLE IS KEYBOARD-PRESENTING when the visible height (in layout px) is more than the 140px threshold
   // below the LAYOUT viewport height - documentElement.clientHeight, which the OS keyboard does not shrink
-  // (measured 695 while the keyboard was up on the 14 Pro) - or the viewport is panned, or a presentation is
-  // already active. A genuine window resize shrinks clientHeight together with innerHeight, so it is not
-  // mistaken for a keyboard. While presenting, the baseline is the resting layout height, never a
-  // keyboard-shrunk innerHeight: iOS 26.5 shrinks innerHeight by the pan (446 = 699 - 253), iOS 26.4.2
-  // reports it shrunk to the visible height (358) even unpanned - on the first unpanned keyboard resize,
-  // right after a re-anchor reset, and on a reload with the keyboard still up.
-  const presenting=viewportPanned(vv) || kbActive || (layoutH>0 && vv.height*vs + 140 < layoutH);
-  const base=(presenting && _vvBaseH>0 && _vvBaseW===(window.innerWidth||0))
-    ? Math.max(window.innerHeight||0, _vvBaseH)   // a presentation that shrinks innerHeight must not read as no keyboard
+  // (measured 695 while the keyboard was up on the 14 Pro) - or the viewport is panned. A genuine window
+  // resize shrinks clientHeight together with innerHeight, so it is not mistaken for a keyboard, and the
+  // kb-open latch must not keep presenting true against that new layout height. While presenting, the
+  // baseline includes layoutH so a mid-keyboard rotation (innerWidth changes, sameW fails) still measures
+  // against the layout viewport instead of a shrunk innerHeight; _vvBaseH stays gated on sameW so a portrait
+  // baseline never leaks into landscape. iOS 26.5 shrinks innerHeight by the pan (446 = 699 - 253), iOS
+  // 26.4.2 reports it shrunk to the visible height (358) even unpanned - on the first unpanned keyboard
+  // resize, right after a re-anchor reset, and on a reload with the keyboard still up.
+  const presenting=viewportPanned(vv) || (layoutH>0 && vh + 140 < layoutH);
+  const sameW=_vvBaseH>0 && _vvBaseW===(window.innerWidth||0);
+  const base=presenting
+    ? Math.max(window.innerHeight||0, layoutH, sameW ? _vvBaseH : 0)
     : (window.innerHeight||0);
-  return Math.max(0, Math.round(base - vv.height*vs));
+  return Math.max(0, Math.round(base - vh));
 }
 function updateKeyboardInset(){
   const vv=window.visualViewport;
@@ -6078,7 +6081,12 @@ if (window.visualViewport){
 // re-focuses the prompt bar). Check once more 320ms after the prompt bar - or the Threads composer - takes
 // focus, so a delayed pan is re-anchored too. The same reanchorWanted() gates apply, so a desktop focus or
 // another section costs one no-op check.
-$('#sheettext') && $('#sheettext').addEventListener('focus', ()=>{ setTimeout(reanchorVisualViewport, 320); });
+$('#sheettext') && $('#sheettext').addEventListener('focus', ()=>{
+  // Moving focus from the terminal helper to the Type prompt bar is the safe moment to flush a deferred
+  // terminal shell-height write: the iOS blur hazard is gone, so write now and drop the pending timer.
+  if(_shellDeferTimer) updateKeyboardInset();
+  setTimeout(reanchorVisualViewport, 320);
+});
 $('#threadinput') && $('#threadinput').addEventListener('focus', ()=>{ setTimeout(reanchorVisualViewport, 320); });
 new ResizeObserver(()=>scheduleViewportFit(0)).observe($('#term'));
 window.addEventListener('orientationchange', ()=>setTimeout(applyViewport,250));

@@ -492,8 +492,9 @@ async function setKbSpy(page, opts = {}) {
   }, { failReset: !!opts.failReset });
 }
 async function setViewport(page, step) {
-  await page.evaluate(({ innerHeight, height, offsetTop, scale, scrollY, clientHeight }) => {
+  await page.evaluate(({ innerWidth, innerHeight, height, offsetTop, scale, scrollY, clientHeight }) => {
     const vv = window.visualViewport;
+    if (innerWidth !== undefined) Object.defineProperty(window, 'innerWidth', { value: innerWidth, configurable: true });
     Object.defineProperty(vv, 'height', { value: height, configurable: true });
     Object.defineProperty(vv, 'offsetTop', { value: offsetTop, configurable: true });
     Object.defineProperty(vv, 'scale', { value: scale === undefined ? 1 : scale, configurable: true });
@@ -501,7 +502,7 @@ async function setViewport(page, step) {
     if (scrollY !== undefined) Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
     if (clientHeight !== undefined) Object.defineProperty(document.documentElement, 'clientHeight', { value: clientHeight, configurable: true });
     vv.dispatchEvent(new Event('resize'));
-  }, { innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale, scrollY: step.scrollY, clientHeight: step.clientHeight });
+  }, { innerWidth: step.innerWidth, innerHeight: step.innerHeight, height: step.height, offsetTop: step.offsetTop, scale: step.scale, scrollY: step.scrollY, clientHeight: step.clientHeight });
 }
 const kbState = page => page.evaluate(() => {
   const t = document.getElementById('sheettext');
@@ -811,16 +812,38 @@ test('the first unpanned keyboard sample with a shrunk innerHeight still reads a
 test('a reload with the keyboard still up does not drop kb-open (iOS 26.4.2)', async t => {
   const ctx = await boot(t); if (!ctx) return;
   const { page } = ctx;
-  await setKbSpy(page);
-  await page.evaluate(() => setMobileView('threads'));
-  // Emulate the page-script start of a reload done while the OS keyboard is still up: innerHeight is already
-  // shrunk to 358 while the layout viewport (clientHeight) reads 695, so the initial baseline is 695 and
-  // kb-open has not been set yet (the measured 14 Pro hole: the shrunk innerHeight poisoned the baseline).
-  await page.evaluate(() => {
-    document.documentElement.classList.remove('kb-open');
-    Object.defineProperty(document.documentElement, 'clientHeight', { value: 695, configurable: true });
-    _vvBaseH = 695;
+  // Emulate the page-script start of a reload done while the OS keyboard is still up: innerHeight and
+  // the visual viewport are already shrunk to 358 while the layout viewport (clientHeight) reads 695, so
+  // the boot initializer must run against the larger clientHeight rather than learning 358. The injection
+  // is installed before the reload so the page's own initializer is exercised end to end.
+  await page.addInitScript(() => {
+    window.__simClientH = 695;
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
+    Object.defineProperty(Element.prototype, 'clientHeight', {
+      configurable: true,
+      get() {
+        return this === document.documentElement ? window.__simClientH : desc.get.call(this);
+      },
+    });
+    Object.defineProperty(window, 'innerHeight', { value: 358, writable: true, configurable: true });
+    if (window.visualViewport) {
+      Object.defineProperty(window.visualViewport, 'height', { value: 358, configurable: true });
+      Object.defineProperty(window.visualViewport, 'offsetTop', { value: 0, configurable: true });
+    }
   });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => typeof updateKeyboardInset === 'function'
+    && document.getElementById('app') && document.getElementById('app').style.height);
+  await page.waitForTimeout(120);
+  const booted = await page.evaluate(() => ({
+    base: _vvBaseH,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+  }));
+  assert.equal(booted.base, 695, 'the boot initializer takes the larger of shrunk innerHeight and clientHeight');
+  assert.equal(booted.kbOpen, true, 'a reload with the keyboard still up reads the keyboard as open');
+  assert.equal(booted.appH, '358px', 'the shell is sized to the visible height');
+  // A later unpanned sample while the keyboard is still up must not learn 358 as the resting layout height.
   await setViewport(page, { innerHeight: 358, height: 358, offsetTop: 0 });
   await page.waitForTimeout(150);
   const st = await page.evaluate(() => ({
@@ -830,10 +853,187 @@ test('a reload with the keyboard still up does not drop kb-open (iOS 26.4.2)', a
   assert.equal(st.kbOpen, true, 'a reload with the keyboard still up reads the keyboard as open');
   assert.equal(st.appH, '358px', 'the shell is sized to the visible height');
   // Dismissal at the 695 layout height -> kb-open off.
-  await setViewport(page, { innerHeight: 695, height: 695, offsetTop: 0 });
+  await setViewport(page, { innerHeight: 695, height: 695, offsetTop: 0, clientHeight: 695 });
   await page.waitForTimeout(120);
   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('kb-open')), false,
     'a real dismissal turns kb-open off');
+});
+
+test('mid-keyboard rotation keeps kb-open from layoutH and never learns the shrunk height (iOS 26.4.2)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => setMobileView('threads'));
+  await setViewport(page, { innerWidth: 390, innerHeight: 695, height: 695, offsetTop: 0, clientHeight: 695 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('kb-open')), false,
+    'the resting portrait sample is not a keyboard');
+  await setViewport(page, { innerWidth: 390, innerHeight: 358, height: 358, offsetTop: 0, clientHeight: 695 });
+  await page.waitForTimeout(120);
+  let st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    base: _vvBaseH,
+  }));
+  assert.equal(st.kbOpen, true, 'the keyboard is up in portrait');
+  assert.equal(st.appH, '358px', 'the shell is sized to the visible portrait height');
+  assert.equal(st.base, 695, 'the resting portrait baseline is the layout height');
+  // Rotate while the keyboard is still up: innerWidth changes (sameW fails), layoutH becomes 390 while
+  // innerHeight is shrunk to 160. The baseline must still come from layoutH, not the shrunk innerHeight.
+  await setViewport(page, { innerWidth: 844, innerHeight: 160, height: 160, offsetTop: 0, clientHeight: 390 });
+  await page.waitForTimeout(150);
+  st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    base: _vvBaseH,
+  }));
+  assert.equal(st.kbOpen, true, 'rotating mid-keyboard keeps kb-open engaged');
+  assert.equal(st.appH, '160px', 'the shell is sized to the visible landscape height');
+  assert.notEqual(st.base, 160, 'the keyboard-shrunk landscape innerHeight must not be learned as the baseline');
+  // A repeat landscape sample with the keyboard still up must not poison the baseline either.
+  await setViewport(page, { innerWidth: 844, innerHeight: 160, height: 160, offsetTop: 0, clientHeight: 390 });
+  await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => _vvBaseH), 695, 'the landscape keyboard sample leaves the baseline untouched');
+  // Dismiss in landscape -> kb-open off and the new landscape layout height becomes the baseline.
+  await setViewport(page, { innerWidth: 844, innerHeight: 390, height: 390, offsetTop: 0, clientHeight: 390 });
+  await page.waitForTimeout(120);
+  st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    base: _vvBaseH,
+    baseW: _vvBaseW,
+  }));
+  assert.equal(st.kbOpen, false, 'dismissal in landscape turns kb-open off');
+  assert.equal(st.appH, '390px', 'the shell returns to the landscape visible height');
+  assert.equal(st.base, 390, 'the landscape resting height is learned after dismissal');
+  assert.equal(st.baseW, 844, 'the landscape width is learned after dismissal');
+});
+
+test('rotation that also dismisses the keyboard does not latch the old portrait baseline', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await page.evaluate(() => setMobileView('threads'));
+  await setViewport(page, { innerWidth: 390, innerHeight: 695, height: 695, offsetTop: 0, clientHeight: 695 });
+  await page.waitForTimeout(120);
+  await setViewport(page, { innerWidth: 390, innerHeight: 358, height: 358, offsetTop: 0, clientHeight: 695 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('kb-open')), true,
+    'the portrait keyboard is open before rotating');
+  // Rotate to landscape with no keyboard: layout 390, innerHeight/vv.height 390. The portrait baseline 695
+  // must be gated out by the changed width instead of reading a 305px keyboard at a 390px layout.
+  await setViewport(page, { innerWidth: 844, innerHeight: 390, height: 390, offsetTop: 0, clientHeight: 390 });
+  await page.waitForTimeout(120);
+  const st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    base: _vvBaseH,
+    baseW: _vvBaseW,
+  }));
+  assert.equal(st.kbOpen, false, 'a rotation that dismisses the keyboard turns kb-open off');
+  assert.equal(st.appH, '390px', 'the landscape layout height sizes the shell');
+  assert.equal(st.base, 390, 'the landscape resting height is learned');
+  assert.equal(st.baseW, 844, 'the landscape width is learned');
+});
+
+test('a constant-width vertical layout shrink >140px clears the kb-open latch (HAR-58)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await setViewport(page, { innerWidth: 390, innerHeight: 844, height: 844, offsetTop: 0, clientHeight: 844 });
+  await page.waitForTimeout(120);
+  await setViewport(page, { innerWidth: 390, innerHeight: 504, height: 504, offsetTop: 0, clientHeight: 844 });
+  await page.waitForTimeout(120);
+  let st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+  }));
+  assert.equal(st.kbOpen, true, 'the keyboard latches kb-open before the layout shrink');
+  assert.equal(st.appH, '504px', 'the shell is sized to the keyboard-shrunk viewport');
+  // Genuine constant-width vertical layout shrink (Split View / multi-window / docked DevTools): both the
+  // layout viewport (clientHeight) and innerHeight shrink to 500 with an unpanned, equal visual viewport.
+  await setViewport(page, { innerWidth: 390, innerHeight: 500, height: 500, offsetTop: 0, clientHeight: 500 });
+  await page.waitForTimeout(220);
+  st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    base: _vvBaseH,
+  }));
+  assert.equal(st.kbOpen, false, 'a genuine layout shrink clears the stale kb-open latch');
+  assert.equal(st.appH, '500px', 'the shell follows the new layout height');
+  assert.equal(st.base, 500, 'the new layout height becomes the resting baseline');
+  // A real keyboard at the new 500px layout height must still be detected against that fresh baseline.
+  await setViewport(page, { innerWidth: 390, innerHeight: 500, height: 260, offsetTop: 0, clientHeight: 500 });
+  await page.waitForTimeout(220);
+  st = await page.evaluate(() => ({
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+    appH: document.getElementById('app').style.height,
+    base: _vvBaseH,
+  }));
+  assert.equal(st.kbOpen, true, 'a real keyboard at the new layout height still opens kb-open');
+  assert.equal(st.appH, '260px', 'the shell takes the new visible keyboard height');
+  assert.equal(st.base, 500, 'the fresh baseline stays the new layout height');
+});
+
+test('a pending terminal height write flushes synchronously when the Type prompt bar takes focus (HAR-58)', async t => {
+  const ctx = await boot(t); if (!ctx) return;
+  const { page } = ctx;
+  await setKbSpy(page);
+  await setViewport(page, { innerHeight: 699, height: 699, offsetTop: 0, clientHeight: 699 });
+  await page.waitForTimeout(120);
+  await page.evaluate(() => document.querySelector('#term .xterm-helper-textarea').focus());
+  assert.equal(await helperFocused(page), true, 'the terminal prompt holds focus');
+  const res = await page.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 385, configurable: true });
+    Object.defineProperty(vv, 'offsetTop', { value: 0, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 699, configurable: true });
+    Object.defineProperty(document.documentElement, 'clientHeight', { value: 699, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    const before = {
+      appH: document.getElementById('app').style.height,
+      timer: !!_shellDeferTimer,
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+    };
+    document.getElementById('sheetbtn').click();
+    const after = {
+      appH: document.getElementById('app').style.height,
+      timer: !!_shellDeferTimer,
+      pending: _shellDeferHeight,
+      focused: document.activeElement && document.activeElement.id,
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+    };
+    Object.defineProperty(vv, 'height', { value: 410, configurable: true });
+    vv.dispatchEvent(new Event('resize'));
+    const follow = {
+      appH: document.getElementById('app').style.height,
+      timer: !!_shellDeferTimer,
+      pending: _shellDeferHeight,
+      focused: document.activeElement && document.activeElement.id,
+      kbOpen: document.documentElement.classList.contains('kb-open'),
+    };
+    return { before, after, follow };
+  });
+  assert.equal(res.before.appH, '699px', 'the terminal-focused height write is deferred');
+  assert.equal(res.before.timer, true, 'a deferred shell-height write is pending');
+  assert.equal(res.before.kbOpen, true, 'kb-open engages synchronously on the resize');
+  assert.equal(res.after.appH, '385px', 'moving focus to Type writes the pending height synchronously');
+  assert.equal(res.after.timer, false, 'the Type focus transition clears the pending timer');
+  assert.equal(res.after.pending, '', 'the Type focus transition clears the pending height');
+  assert.equal(res.after.focused, 'sheettext', 'the Type prompt bar holds focus');
+  assert.equal(res.after.kbOpen, true, 'kb-open stays on');
+  assert.equal(res.follow.appH, '410px', 'a later geometry sample writes synchronously through the sheet focus');
+  assert.equal(res.follow.focused, 'sheettext', 'the prompt bar keeps focus');
+  assert.equal(res.follow.kbOpen, true, 'kb-open stays on');
+  await page.waitForTimeout(240);
+  const settled = await page.evaluate(() => ({
+    appH: document.getElementById('app').style.height,
+    focused: document.activeElement && document.activeElement.id,
+    kbOpen: document.documentElement.classList.contains('kb-open'),
+  }));
+  assert.equal(settled.appH, '410px', 'no stale deferred 385px write lands after the settle');
+  assert.equal(settled.focused, 'sheettext', 'the prompt bar keeps focus past the settle');
+  assert.equal(settled.kbOpen, true, 'kb-open stays on past the settle');
 });
 
 test('a keyboard rise on the terminal prompt defers the shell height write (HAR-53 r6)', async t => {
