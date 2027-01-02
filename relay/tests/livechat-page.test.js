@@ -49,6 +49,12 @@ function basePayload(over = {}) {
   };
 }
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
 async function safeFreePort() {
   // Chromium refuses its documented unsafe ports (e.g. 6697 IRC); an ephemeral pick can land there.
   const unsafe = p => p < 1024 || p === 2049 || p === 3659 || p === 4045 || p === 5060 || p === 5061
@@ -98,10 +104,12 @@ async function withLivePage(t, opts, fn) {
     harness.fixedPort = await safeFreePort();
     harness.env.ALLOWED_WS_ORIGINS = `http://127.0.0.1:${harness.fixedPort}`;
     await harness.start();
-    host = await harness.connectHost([
-      { name: SESSION, sessionId: '', alive: true, created: Date.now(), cols: 209, rows: 51,
-        owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude' },
-    ], { caps: [...HOST_CAPS, 'livechat'] });
+    const sessionNames = Array.isArray(opts.sessionNames) && opts.sessionNames.length ? opts.sessionNames : [SESSION];
+    const startSession = opts.startSession || sessionNames[0];
+    host = await harness.connectHost(sessionNames.map(name => ({
+      name, sessionId: '', alive: true, created: Date.now(), cols: 209, rows: 51,
+      owner: 'muxtee', gridOwner: 'local', hasCommand: true, shellOnly: false, ready: true, tool: 'claude',
+    })), { caps: [...HOST_CAPS, 'livechat'] });
     const requests = [];
     host.ws.on('message', raw => {
       let m;
@@ -122,9 +130,9 @@ async function withLivePage(t, opts, fn) {
     page.on('pageerror', e => pageErrors.push(e.message));
     const apiHits = [];
     page.on('request', req => { try { if (req.url().includes('/api/')) apiHits.push(new URL(req.url()).pathname); } catch {} });
-    await page.goto(`http://127.0.0.1:${harness.port}/?s=${SESSION}`, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(name => window._sessions && window._sessions.some(s => s.name === name), SESSION);
-    await page.evaluate(name => connect(name), SESSION);
+    await page.goto(`http://127.0.0.1:${harness.port}/?s=${encodeURIComponent(startSession)}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(name => window._sessions && window._sessions.some(s => s.name === name), startSession);
+    await page.evaluate(name => connect(name), startSession);
     await page.waitForFunction(() => !!document.querySelector('#term .xterm-helper-textarea'));
     await page.waitForFunction(() => typeof ws !== 'undefined' && ws && ws.readyState === 1, null, { timeout: 5000 });
     await page.waitForTimeout(350);
@@ -1569,3 +1577,413 @@ for (const variant of ['whitespace', 'earlier-command']) {
     });
   });
 }
+
+// HAR-25a / HAR-78: attachment lifecycle, session/leaf replace, stale fences, draft guard, Retry.
+const OTHER_SESSION = 'tab-other';
+
+test('HAR-78: session and leaf switches replace the active attachment, show a boundary, cancel fences, close the file dialog and stop old polling', async t => {
+  let aKeyed = 0;
+  const handlerRequests = [];
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      handlerRequests.push({ s: m.s, key: m.key, before: m.before });
+      if (m.s === SESSION) {
+        if (!m.key) {
+          return basePayload({ tab: SESSION, events: [
+            { id: 'a-leaf1#0', role: 'user', kind: 'text', text: 'leaf one prompt', ts: '2027-01-01T23:00:00Z' },
+          ] });
+        }
+        aKeyed += 1;
+        if (aKeyed === 1) {
+          return basePayload({
+            tab: SESSION, reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf2',
+            speaker: 'Leaf 14: two', viewedSessionId: 'leaf2',
+            leaf: { sessionId: 'leaf2', number: 14, name: 'two', label: 'Leaf 14: two', isRoot: false },
+            startOffset: 10, endOffset: 200, hasOlder: false, hasNewer: true,
+            events: [{ id: 'a-leaf2#0', role: 'user', kind: 'text', text: 'leaf two prompt', ts: '2027-01-01T23:01:00Z' }],
+          });
+        }
+        return basePayload({
+          tab: SESSION, streamKey: 'root|leaf2', speaker: 'Leaf 14: two', viewedSessionId: 'leaf2',
+          leaf: { sessionId: 'leaf2', number: 14, name: 'two', label: 'Leaf 14: two', isRoot: false },
+          startOffset: 10, endOffset: 200, hasOlder: false, hasNewer: false, events: [],
+        });
+      }
+      return basePayload({
+        tab: OTHER_SESSION, streamKey: 'other|leafB', speaker: 'Leaf 30: otherleaf', viewedSessionId: 'leafB',
+        leaf: { sessionId: 'leafB', number: 30, name: 'otherleaf', label: 'Leaf 30: otherleaf', isRoot: false },
+        startOffset: 5, endOffset: 60, events: [
+          { id: 'b-leafB#0', role: 'user', kind: 'text', text: 'other session prompt', ts: '2027-01-01T23:02:00Z' },
+        ],
+      });
+    },
+  }, async ({ page, requests }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="a-leaf1#0"]'));
+    await page.evaluate(() => openDialog('#uploaddlg'));
+    assert.equal(await page.evaluate(() => document.querySelector('#uploaddlg').open), true);
+    await page.evaluate(() => { window.__har78FenceP = beginLiveChatFence('tab-2bf8', liveChatState['tab-2bf8']).promise; });
+    assert.equal(await page.evaluate(() => liveChatFenceWaiters.size), 1);
+
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#threads .th-live-boundary span');
+      return !!b && /Leaf 14: two/.test(b.textContent || '');
+    }, null, { timeout: 8000 });
+    const leafView = await page.evaluate(async () => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      boundary: (document.querySelector('#threads .th-live-boundary span') || {}).textContent || '',
+      tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+      uploadOpen: document.querySelector('#uploaddlg').open,
+      fence: await window.__har78FenceP,
+      waiters: liveChatFenceWaiters.size,
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      attachGen: liveChatState['tab-2bf8'].attachGen,
+    }));
+    assert.deepEqual(leafView.ids, ['a-leaf2#0'], 'old leaf events are replaced');
+    assert.match(leafView.boundary, /Now viewing Leaf 14: two/);
+    assert.match(leafView.tstat, /Live events · Leaf 14: two/);
+    assert.equal(leafView.uploadOpen, false, 'file dialog closes on leaf switch');
+    assert.equal(leafView.fence.code, 'cancelled', 'pending fence waiter is cancelled on leaf replace');
+    assert.equal(leafView.waiters, 0);
+    assert.deepEqual(leafView.stateKeys, [SESSION], 'only the active attachment state is retained');
+    assert.ok(leafView.attachGen >= 2);
+
+    // Session switch to B drops A's attachment state, closes the file dialog, and only one session remains.
+    await page.evaluate(() => openDialog('#uploaddlg'));
+    await page.evaluate(other => connect(other), OTHER_SESSION);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="b-leafB#0"]'), null, { timeout: 8000 });
+    const bAfter = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      uploadOpen: document.querySelector('#uploaddlg').open,
+      tstat: (document.querySelector('#threadnav .tstat') || {}).textContent || '',
+    }));
+    assert.deepEqual(bAfter.ids, ['b-leafB#0'], 'leaf2 events are gone after session switch');
+    assert.deepEqual(bAfter.stateKeys, [OTHER_SESSION], 'prior session attachment dropped');
+    assert.equal(bAfter.uploadOpen, false, 'file dialog closes on session switch');
+    assert.match(bAfter.tstat, /Leaf 30: otherleaf/);
+
+    const aCountAfterSwitch = handlerRequests.filter(x => x.s === SESSION).length;
+    const ignored = await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    assert.equal(ignored, null, 'polling a dropped session attachment does nothing');
+    await page.waitForTimeout(350);
+    assert.equal(handlerRequests.filter(x => x.s === SESSION).length, aCountAfterSwitch, 'old attachment timers stopped after session switch');
+
+    // Returning to A starts a fresh attachment: neither leaf2 nor session B state leaks back.
+    await page.evaluate(name => connect(name), SESSION);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="a-leaf1#0"]'), null, { timeout: 8000 });
+    const back = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      events: window.__muxLiveChatDebug.state['tab-2bf8'].events.map(e => e.id),
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      boundary: (document.querySelector('#threads .th-live-boundary span') || {}).textContent || '',
+    }));
+    assert.deepEqual(back.events, ['a-leaf1#0']);
+    assert.deepEqual(back.ids, ['a-leaf1#0']);
+    assert.deepEqual(back.stateKeys, [SESSION]);
+    assert.equal(back.boundary, '', 'fresh session load does not show a stale boundary');
+    assert.ok(requests.some(m => m.s === SESSION && m.key === undefined), 'fresh session load fetched the attachment again');
+  });
+});
+
+test('HAR-78: late poll and paging responses from a replaced leaf cannot poison the new leaf or clear its locks', async t => {
+  let oldPollD = null, newPollD = null, oldOlderD = null, newOlderD = null;
+  const leaf2 = basePayload({
+    tab: SESSION, streamKey: 'root|leaf2', speaker: 'Leaf 14: two', viewedSessionId: 'leaf2',
+    leaf: { sessionId: 'leaf2', number: 14, name: 'two', label: 'Leaf 14: two', isRoot: false },
+    fileId: 'gen-1', startOffset: 800, endOffset: 900, startAnchor: 'sa2', endAnchor: 'ea2',
+    hasOlder: true, events: [{ id: 'b1', role: 'user', kind: 'text', text: 'leaf two' }],
+  });
+  const leaf3 = basePayload({
+    tab: SESSION, streamKey: 'root|leaf3', speaker: 'Leaf 3: three', viewedSessionId: 'leaf3',
+    leaf: { sessionId: 'leaf3', number: 3, name: 'three', label: 'Leaf 3: three', isRoot: false },
+    fileId: 'gen-1', startOffset: 300, endOffset: 500, startAnchor: 'sa3', endAnchor: 'ea3',
+    hasOlder: true, events: [{ id: 'c1', role: 'user', kind: 'text', text: 'leaf three' }],
+  });
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key && m.before === undefined) {
+        return basePayload({
+          tab: SESSION, startOffset: 1000, endOffset: 2000, startAnchor: 'sa1', endAnchor: 'ea1',
+          hasOlder: true, events: [{ id: 'a1', role: 'user', kind: 'text', text: 'leaf one' }],
+        });
+      }
+      if (m.before !== undefined) {
+        if (!oldOlderD) { oldOlderD = deferred(); return oldOlderD.promise; }
+        if (!newOlderD) { newOlderD = deferred(); return newOlderD.promise; }
+        return basePayload({ tab: SESSION, events: [] });
+      }
+      if (!oldPollD) { oldPollD = deferred(); return oldPollD.promise; }
+      if (!newPollD) { newPollD = deferred(); return newPollD.promise; }
+      return basePayload({ tab: SESSION, events: [] });
+    },
+  }, async ({ page, requests }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="a1"]'));
+
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await waitFor(() => !!oldPollD, 'old poll pending', 5000);
+
+    // Replace leaf1 with leaf2 while leaf1's poll is still in flight.
+    await page.evaluate(payload => window.__muxLiveChatDebug.controller.applyTail('tab-2bf8', payload), leaf2);
+    await page.evaluate(() => renderThreads(true));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="b1"]'));
+
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await waitFor(() => !!newPollD, 'new poll pending', 5000);
+    assert.equal(await page.evaluate(() => liveChatState['tab-2bf8'].inflight), true);
+
+    // Old poll resolves late with an error status; the new poll keeps its lock and the new leaf stays clean.
+    oldPollD.resolve({ ok: false, code: 'stale-session', detail: 'old leaf failure' });
+    await page.waitForTimeout(150);
+    const pollState = await page.evaluate(() => ({
+      inflight: liveChatState['tab-2bf8'].inflight,
+      lastError: liveChatState['tab-2bf8'].lastError,
+      code: liveChatState['tab-2bf8'].code,
+      status: liveChatState['tab-2bf8'].status,
+      events: liveChatState['tab-2bf8'].events.map(e => e.id),
+    }));
+    assert.equal(pollState.inflight, true, 'late old poll must not clear the new inflight lock');
+    assert.equal(pollState.lastError, '');
+    assert.equal(pollState.code, '');
+    assert.equal(pollState.status, 'ready');
+    assert.deepEqual(pollState.events, ['b1']);
+
+    newPollD.resolve(basePayload({
+      tab: SESSION, streamKey: 'root|leaf2', speaker: 'Leaf 14: two', viewedSessionId: 'leaf2',
+      leaf: { sessionId: 'leaf2', number: 14, name: 'two', label: 'Leaf 14: two', isRoot: false },
+      fileId: 'gen-1', startOffset: 800, endOffset: 950, startAnchor: 'sa2', endAnchor: 'ea2b',
+      hasOlder: true, events: [],
+    }));
+    await page.waitForFunction(() => !liveChatState['tab-2bf8'].inflight);
+
+    // Paging on leaf2 is in flight when leaf3 replaces it.
+    await page.evaluate(() => window.__muxLiveChatDebug.earlier('tab-2bf8'));
+    await waitFor(() => !!oldOlderD, 'old paging pending', 5000);
+    await page.evaluate(payload => window.__muxLiveChatDebug.controller.applyTail('tab-2bf8', payload), leaf3);
+    await page.evaluate(() => renderThreads(true));
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="c1"]'));
+
+    await page.evaluate(() => window.__muxLiveChatDebug.earlier('tab-2bf8'));
+    await waitFor(() => !!newOlderD, 'new paging pending', 5000);
+    assert.equal(await page.evaluate(() => liveChatState['tab-2bf8'].loadingOlder), true);
+
+    // Old paging resolves late with an error; the new leaf's lock/error state is untouched.
+    oldOlderD.resolve({ ok: false, code: 'network', detail: 'old older failure' });
+    await page.waitForTimeout(150);
+    const olderState = await page.evaluate(() => ({
+      loadingOlder: liveChatState['tab-2bf8'].loadingOlder,
+      olderError: liveChatState['tab-2bf8'].olderError,
+      events: liveChatState['tab-2bf8'].events.map(e => e.id),
+    }));
+    assert.equal(olderState.loadingOlder, true, 'late old paging error must not clear the new lock');
+    assert.equal(olderState.olderError, '');
+    assert.deepEqual(olderState.events, ['c1']);
+
+    newOlderD.resolve(basePayload({
+      tab: SESSION, streamKey: 'root|leaf3', speaker: 'Leaf 3: three', viewedSessionId: 'leaf3',
+      leaf: { sessionId: 'leaf3', number: 3, name: 'three', label: 'Leaf 3: three', isRoot: false },
+      fileId: 'gen-1', startOffset: 100, endOffset: 500, startAnchor: 'sa-old', endAnchor: 'ea3',
+      hasOlder: false, events: [{ id: 'old', role: 'assistant', kind: 'text', text: 'older page event' }],
+    }));
+    await page.waitForFunction(() => liveChatState['tab-2bf8'].events.some(e => e.id === 'old')
+      && !liveChatState['tab-2bf8'].loadingOlder);
+    const final = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      olderError: liveChatState['tab-2bf8'].olderError,
+    }));
+    assert.deepEqual(final.ids, ['old', 'c1']);
+    assert.equal(final.olderError, '');
+    assert.ok(requests.length >= 4);
+  });
+});
+
+test('HAR-78: draft typed on Leaf A is blocked and flagged after switching to Leaf B; Clear removes it; session switch also flags it', async t => {
+  let phase = 0;
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      if (!m.key) {
+        if (m.s === OTHER_SESSION) {
+          return basePayload({
+            tab: OTHER_SESSION, streamKey: 'other|otherleaf', speaker: 'Leaf 30: otherleaf', viewedSessionId: 'leafOther',
+            leaf: { sessionId: 'leafOther', number: 30, name: 'otherleaf', label: 'Leaf 30: otherleaf', isRoot: false },
+            startOffset: 5, endOffset: 50, events: [{ id: 'other#0', role: 'user', kind: 'text', text: 'other turn' }],
+          });
+        }
+        return basePayload({ tab: SESSION, events: [{ id: 'leaf-a#0', role: 'user', kind: 'text', text: 'leaf A turn' }] });
+      }
+      phase += 1;
+      if (phase === 1) {
+        return basePayload({
+          tab: m.s, reset: true, resetReason: 'leaf-changed', streamKey: 'root|leafB',
+          speaker: 'Leaf 14: B', viewedSessionId: 'leafB',
+          leaf: { sessionId: 'leafB', number: 14, name: 'B', label: 'Leaf 14: B', isRoot: false },
+          startOffset: 10, endOffset: 90, hasOlder: false,
+          events: [{ id: 'leaf-b#0', role: 'user', kind: 'text', text: 'leaf B turn' }],
+        });
+      }
+      return basePayload({
+        tab: m.s, streamKey: 'root|leafB', speaker: 'Leaf 14: B', viewedSessionId: 'leafB',
+        leaf: { sessionId: 'leafB', number: 14, name: 'B', label: 'Leaf 14: B', isRoot: false },
+        startOffset: 10, endOffset: 90, events: [],
+      });
+    },
+  }, async ({ page, host, requests }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="leaf-a#0"]'));
+
+    await page.focus('#threadinput');
+    await page.locator('#threadinput').fill('draft for leaf A');
+    const origin = await page.evaluate(() => window.__muxLiveChatDebug.draftOrigin());
+    assert.ok(origin && /Leaf 13: babyboy/.test(origin.label), 'draft origin recorded from Leaf A');
+    await page.evaluate(() => openDialog('#uploaddlg'));
+    assert.equal(await page.evaluate(() => document.querySelector('#uploaddlg').open), true);
+
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#threads .th-live-boundary span');
+      return !!b && /Leaf 14: B/.test(b.textContent || '');
+    }, null, { timeout: 8000 });
+    const afterSwitch = await page.evaluate(() => ({
+      noticeHidden: document.querySelector('#draftnotice').hidden,
+      noticeText: document.querySelector('#draftnotice').textContent || '',
+      draft: document.querySelector('#threadinput').value,
+      uploadOpen: document.querySelector('#uploaddlg').open,
+    }));
+    assert.equal(afterSwitch.uploadOpen, false, 'file dialog closes on leaf switch');
+    assert.equal(afterSwitch.noticeHidden, false, 'cross-leaf draft notice is visible');
+    assert.match(afterSwitch.noticeText, /Draft started on Leaf 13: babyboy/);
+    assert.match(afterSwitch.noticeText, /now viewing Leaf 14: B/);
+    assert.equal(afterSwitch.draft, 'draft for leaf A');
+
+    const reqBefore = requests.length;
+    await page.evaluate(() => {
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(350);
+    const blocked = await page.evaluate(() => ({
+      draft: document.querySelector('#threadinput').value,
+      noticeHidden: document.querySelector('#draftnotice').hidden,
+      noticeText: document.querySelector('#draftnotice').textContent || '',
+    }));
+    assert.equal(blocked.draft, 'draft for leaf A', 'draft is kept after blocked send');
+    assert.equal(blocked.noticeHidden, false);
+    assert.match(blocked.noticeText, /Review or clear it before sending/);
+    assert.equal(requests.length, reqBefore, 'mismatched draft never reaches the fence preflight');
+    const sent = host.messages.filter(m => m && (m.t === 'i' || m.t === 'fence' || (m.__binary && m.kind === 'i')));
+    assert.equal(sent.length, 0, 'no input or fence reached the host for the mismatched draft');
+
+    await page.evaluate(() => document.querySelector('#draftnotice button.clear').click());
+    const cleared = await page.evaluate(() => ({
+      draft: document.querySelector('#threadinput').value,
+      noticeHidden: document.querySelector('#draftnotice').hidden,
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+    }));
+    assert.equal(cleared.draft, '');
+    assert.equal(cleared.noticeHidden, true);
+    assert.equal(cleared.origin, null);
+
+    // A new draft typed on Leaf B is also flagged when the session changes.
+    await page.focus('#threadinput');
+    await page.locator('#threadinput').fill('draft for leaf B');
+    await page.evaluate(other => connect(other), OTHER_SESSION);
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#draftnotice');
+      return n && !n.hidden && /otherleaf/.test(n.textContent || '');
+    }, null, { timeout: 8000 });
+    const sessionNotice = await page.evaluate(() => ({
+      text: document.querySelector('#draftnotice').textContent || '',
+      draft: document.querySelector('#threadinput').value,
+      uploadOpen: document.querySelector('#uploaddlg').open,
+    }));
+    assert.match(sessionNotice.text, /Draft started on Leaf 14: B/);
+    assert.match(sessionNotice.text, /now viewing Leaf 30: otherleaf/);
+    assert.equal(sessionNotice.draft, 'draft for leaf B');
+    assert.equal(sessionNotice.uploadOpen, false);
+
+    await page.evaluate(() => document.querySelector('#draftnotice button.confirm').click());
+    const confirmed = await page.evaluate(() => ({
+      hidden: document.querySelector('#draftnotice').hidden,
+      draft: document.querySelector('#threadinput').value,
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+    }));
+    assert.equal(confirmed.hidden, true, 'Confirm hides the mismatch notice');
+    assert.equal(confirmed.draft, 'draft for leaf B', 'Confirm keeps the text');
+    assert.match(confirmed.origin.label, /Leaf 30: otherleaf/, 'Confirm re-anchors the draft to the current leaf');
+  });
+});
+
+test('HAR-78: unavailable state exposes a Retry chip and recovers without waiting for the backoff', async t => {
+  let loads = 0;
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) {
+        loads += 1;
+        if (loads === 1) return { ok: false, code: 'unavailable', detail: 'transient stream failure' };
+        return basePayload({
+          tab: SESSION, events: [{ id: 'recovered#0', role: 'user', kind: 'text', text: 'retry recovered' }],
+        });
+      }
+      return basePayload({ tab: SESSION, events: [] });
+    },
+  }, async ({ page, requests }) => {
+    await page.waitForFunction(() => !!document.querySelector('#threadnav .tchip.retry')
+      && /unavailable/.test((document.querySelector('#threadnav .tstat') || {}).textContent || ''), null, { timeout: 8000 });
+    const before = requests.length;
+    assert.equal(before, 1);
+    await page.evaluate(() => document.querySelector('#threadnav .tchip.retry').click());
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="recovered#0"]'), null, { timeout: 8000 });
+    const after = await page.evaluate(() => ({
+      retry: !!document.querySelector('#threadnav .tchip.retry'),
+      refresh: !!document.querySelector('#threadnav .tchip.refresh'),
+      status: liveChatState['tab-2bf8'].status,
+    }));
+    assert.equal(requests.length, 2, 'Retry issues a fresh load immediately');
+    assert.equal(after.status, 'ready');
+    assert.equal(after.retry, false, 'Retry chip is gone after recovery');
+    assert.equal(after.refresh, true, 'Refresh chip replaces Retry when the stream is ready');
+  });
+});
+
+test('HAR-78: same-session reconnect clears the unavailable backoff and reconciles immediately on ws.onopen', async t => {
+  let loads = 0;
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) {
+        loads += 1;
+        return basePayload({
+          tab: SESSION, streamKey: 'root|reconnect', speaker: 'Leaf 13: reconnect', viewedSessionId: 'leaf1',
+          leaf: { sessionId: 'leaf1', number: 13, name: 'reconnect', label: 'Leaf 13: reconnect', isRoot: false },
+          events: [{ id: `reconnect-${loads}#0`, role: 'user', kind: 'text', text: 'reconnect payload' }],
+        });
+      }
+      return basePayload({ tab: SESSION, events: [] });
+    },
+  }, async ({ page, requests }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="reconnect-1#0"]'));
+    await page.evaluate(() => {
+      const e = liveChatState['tab-2bf8'];
+      e.status = 'unavailable';
+      e.code = 'unavailable';
+      e.detail = 'transient';
+      e.attemptedAt = Date.now();
+      renderThreads(true);
+    });
+    await page.waitForFunction(() => !!document.querySelector('#threadnav .tchip.retry'), null, { timeout: 5000 });
+    const before = requests.length;
+    const t0 = Date.now();
+    await page.evaluate(() => connect('tab-2bf8', true));
+    await waitFor(() => requests.length > before, 'reconnect livechat request issued immediately', 3500);
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 4500, `reconnect bypassed the 5s load backoff (${elapsed}ms)`);
+    const last = requests[requests.length - 1];
+    assert.equal(last.s, SESSION);
+    assert.equal(last.key, undefined, 'unavailable reconnect forces a fresh load');
+    await page.waitForFunction(() => liveChatState['tab-2bf8'] && liveChatState['tab-2bf8'].status === 'ready', null, { timeout: 8000 });
+    assert.ok(loads >= 2);
+  });
+});
