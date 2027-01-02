@@ -2934,6 +2934,12 @@ function draftOriginMismatch(){
   if(draftOrigin.leafId && draftOrigin.leafId!==nowId.leafId) return 'leaf';
   return '';
 }
+function draftCanConfirmCurrent(){
+  const e=liveChatState[current];
+  if(!e || e.status!=='ready') return false;
+  const id=draftOriginIdentity(current);
+  return !!(id.streamKey || id.leafId);
+}
 function syncDraftNotice(){
   const notice=$('#draftnotice'); if(!notice) return;
   const mismatch=draftOriginMismatch();
@@ -2945,9 +2951,13 @@ function syncDraftNotice(){
   const currentName=draftOriginName(currentId) || 'this leaf';
   text.textContent='Draft started on '+originName+' — now viewing '+currentName+'. Review or clear it before sending.';
   notice.appendChild(text);
+  const confirmable=draftCanConfirmCurrent();
   const confirm=document.createElement('button');
   confirm.type='button'; confirm.className='tchip confirm'; confirm.textContent='Confirm for '+currentName;
-  confirm.title='Treat this draft as written for '+currentName;
+  confirm.disabled=!confirmable;
+  confirm.title=confirmable
+    ? 'Treat this draft as written for '+currentName
+    : 'Wait for the active leaf to resolve before confirming this draft';
   confirm.onclick=()=>confirmDraftForCurrentLeaf();
   const clear=document.createElement('button');
   clear.type='button'; clear.className='tchip clear'; clear.textContent='Clear draft';
@@ -2965,7 +2975,13 @@ function hideDraftNotice(){
   notice.hidden=true; notice.textContent='';
 }
 function confirmDraftForCurrentLeaf(){
-  draftOrigin=draftOriginIdentity(current);
+  const e=liveChatState[current];
+  const id=draftOriginIdentity(current);
+  if(!e || e.status!=='ready' || !(id.streamKey || id.leafId)){
+    flash('Wait for the active leaf to resolve before confirming this draft');
+    return;
+  }
+  draftOrigin=id;
   syncDraftNotice();
   const ta=$('#threadinput'); if(ta) ta.focus();
 }
@@ -3134,20 +3150,25 @@ async function fenceLiveChatBeforeSend(name){
   }
   const startKey=e.streamKey;
   const startReset=e.resetGen||0;
+  const startAttachGen=e.attachGen||0;
+  const stale=()=> liveChatState[name]!==e || current!==name || !liveChatActive(name)
+    || (liveChatController && liveChatController.activeSession()!==name)
+    || (e.attachGen||0)!==startAttachGen || (e.resetGen||0)!==startReset || e.streamKey!==startKey;
   if(e.inflight && e.inflightPromise){ try{ await e.inflightPromise; }catch(err){} }
   if(liveChatLegacySendAllowed(e)) return true;
+  if(stale()){ flash('Active leaf changed — review before sending'); return false; }
   if(e.status!=='ready'){ flash('Live stream unavailable — not sent'); return false; }
-  if((e.resetGen||0)!==startReset || e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
   let d;
   try{ d=await liveChatFetch(name, {key:e.streamKey, gen:e.fileId, sig:e.endAnchor, after:e.endOffset}); }
   catch(err){ d=null; }
-  if((e.resetGen||0)!==startReset || e.streamKey!==startKey){ flash('Active leaf changed — review before sending'); return false; }
+  if(stale()){ flash('Active leaf changed — review before sending'); return false; }
   if(!d || !d.ok){ flash('Could not confirm the active leaf — not sent'); return false; }
   if(d.reset){
     const prevKey=e.streamKey;
     const info=liveChatController
       ? liveChatController.applyTail(name, d)
       : (function(){ const old=e.streamKey; const r={identityChanged:!!(old && d.streamKey && old!==d.streamKey), prevKey:old}; return r; })();
+    if(info && info.missing){ flash('Active leaf changed — review before sending'); return false; }
     if(!info.identityChanged && (d.resetReason==='file-changed' || d.resetReason==='rewritten')) e.boundaryLabel='Archive changed — live stream restarted';
     else if(!info.identityChanged && d.resetReason==='truncated') e.boundaryLabel='Live stream restarted';
     liveChatRenderSig='';
@@ -3958,7 +3979,9 @@ async function sendThreadMessage(){
       draftOrigin=null;
       hideDraftNotice();
     } else {
-      draftOrigin=ta.value.trim()?draftOriginIdentity(current):null;
+      // Never re-anchor unsent text to whatever attachment happens to be current at settlement: preserve
+      // its original provenance so a session/leaf switch during the ack keeps the mismatch guard up.
+      if(!ta.value.trim()) draftOrigin=null;
       syncDraftNotice();
     }
     markActive();

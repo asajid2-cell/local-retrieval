@@ -1916,6 +1916,211 @@ test('HAR-78: draft typed on Leaf A is blocked and flagged after switching to Le
   });
 });
 
+test('HAR-78: delayed fence preflight reset after a session switch cannot reactivate the abandoned session', async t => {
+  let preflightD = null;
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      if (m.s === OTHER_SESSION && !m.key) {
+        return basePayload({
+          tab: OTHER_SESSION, streamKey: 'other|leafB', speaker: 'Leaf 30: otherleaf', viewedSessionId: 'leafB',
+          leaf: { sessionId: 'leafB', number: 30, name: 'otherleaf', label: 'Leaf 30: otherleaf', isRoot: false },
+          startOffset: 5, endOffset: 50, events: [{ id: 'b#0', role: 'user', kind: 'text', text: 'other session' }],
+        });
+      }
+      if (m.s === SESSION && !m.key) {
+        return basePayload({ tab: SESSION, events: [{ id: 'a#0', role: 'user', kind: 'text', text: 'current session' }] });
+      }
+      if (m.s === SESSION && m.key && !preflightD) {
+        preflightD = deferred();
+        return preflightD.promise;
+      }
+      return basePayload({ tab: m.s, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="a#0"]'));
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => { window.__stalePreflight = fenceLiveChatBeforeSend('tab-2bf8'); });
+    await waitFor(() => !!preflightD, 'preflight fetch pending', 5000);
+
+    await page.evaluate(other => connect(other), OTHER_SESSION);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="b#0"]'), null, { timeout: 8000 });
+    const before = await page.evaluate(() => ({
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      gen: liveChatState['tab-other'].attachGen,
+      events: liveChatState['tab-other'].events.map(e => e.id),
+    }));
+    preflightD.resolve(basePayload({
+      tab: SESSION, reset: true, resetReason: 'leaf-changed', streamKey: 'root|staleA2',
+      speaker: 'Leaf 2: stale', viewedSessionId: 'leafA2',
+      leaf: { sessionId: 'leafA2', number: 2, name: 'stale', label: 'Leaf 2: stale', isRoot: false },
+      startOffset: 700, endOffset: 800, events: [{ id: 'stale#0', role: 'user', kind: 'text', text: 'stale reset' }],
+    }));
+    const result = await page.evaluate(() => window.__stalePreflight);
+    await page.waitForTimeout(250);
+    const after = await page.evaluate(() => ({
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      gen: liveChatState['tab-other'].attachGen,
+      events: liveChatState['tab-other'].events.map(e => e.id),
+      dom: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+    }));
+    assert.equal(result, false, 'stale preflight is refused');
+    assert.deepEqual(after.stateKeys, [OTHER_SESSION], 'abandoned session is not reactivated');
+    assert.equal(after.gen, before.gen, 'current session generation is unaffected');
+    assert.deepEqual(after.events, ['b#0']);
+    assert.deepEqual(after.dom, ['b#0']);
+  });
+});
+
+test('HAR-78: confirming a draft requires the resolved current leaf, not an empty loading destination', async t => {
+  let otherD = null;
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      if (m.s === OTHER_SESSION && !m.key) {
+        if (!otherD) { otherD = deferred(); return otherD.promise; }
+        return basePayload({ tab: OTHER_SESSION, events: [] });
+      }
+      if (m.s === SESSION && !m.key) {
+        return basePayload({ tab: SESSION, events: [{ id: 'draft#0', role: 'user', kind: 'text', text: 'base' }] });
+      }
+      return basePayload({ tab: m.s, events: [] });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.focus('#threadinput');
+    await page.locator('#threadinput').fill('draft waiting on destination');
+    await page.evaluate(other => connect(other), OTHER_SESSION);
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#draftnotice');
+      return n && !n.hidden && /tab-other/.test(n.textContent || '');
+    }, null, { timeout: 5000 });
+    const pending = await page.evaluate(() => ({
+      disabled: document.querySelector('#draftnotice button.confirm').disabled,
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+      status: liveChatState['tab-other'].status,
+    }));
+    assert.ok(pending.status === 'loading' || pending.status === 'idle', 'destination has not resolved yet');
+    assert.equal(pending.disabled, true, 'Confirm is disabled until the destination leaf resolves');
+    await page.evaluate(() => confirmDraftForCurrentLeaf());
+    const stillPending = await page.evaluate(() => ({
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+      hidden: document.querySelector('#draftnotice').hidden,
+    }));
+    assert.equal(stillPending.origin.session, SESSION, 'unresolved confirmation must not create an empty-leaf origin');
+    assert.equal(stillPending.hidden, false);
+    await waitFor(() => !!otherD, 'other session live load requested', 5000);
+
+    otherD.resolve(basePayload({
+      tab: OTHER_SESSION, streamKey: 'other|leafO', speaker: 'Leaf 30: otherleaf', viewedSessionId: 'leafO',
+      leaf: { sessionId: 'leafO', number: 30, name: 'otherleaf', label: 'Leaf 30: otherleaf', isRoot: false },
+      startOffset: 5, endOffset: 50, events: [{ id: 'o#0', role: 'user', kind: 'text', text: 'other' }],
+    }));
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#draftnotice');
+      const c = n && n.querySelector('button.confirm');
+      return n && !n.hidden && /otherleaf/.test(n.textContent || '') && c && !c.disabled;
+    }, null, { timeout: 8000 });
+    await page.evaluate(() => document.querySelector('#draftnotice button.confirm').click());
+    const confirmed = await page.evaluate(() => ({
+      hidden: document.querySelector('#draftnotice').hidden,
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+      draft: document.querySelector('#threadinput').value,
+    }));
+    assert.equal(confirmed.hidden, true);
+    assert.match(confirmed.origin.label, /Leaf 30: otherleaf/);
+    assert.equal(confirmed.draft, 'draft waiting on destination');
+  });
+});
+
+test('HAR-78: a draft edited while awaiting the receipt keeps its original origin across a session switch', async t => {
+  await withLivePage(t, {
+    sessionNames: [SESSION, OTHER_SESSION],
+    handler: m => {
+      if (m.s === SESSION && !m.key) {
+        return basePayload({ tab: SESSION, events: [{ id: 'origin#0', role: 'user', kind: 'text', text: 'leaf A base' }] });
+      }
+      if (m.s === OTHER_SESSION && !m.key) {
+        return basePayload({
+          tab: OTHER_SESSION, streamKey: 'other|leafO', speaker: 'Leaf 30: otherleaf', viewedSessionId: 'leafO',
+          leaf: { sessionId: 'leafO', number: 30, name: 'otherleaf', label: 'Leaf 30: otherleaf', isRoot: false },
+          startOffset: 5, endOffset: 50, events: [{ id: 'o#0', role: 'user', kind: 'text', text: 'other base' }],
+        });
+      }
+      return basePayload({ tab: m.s, events: [], startOffset: 1000, endOffset: 2000, startAnchor: 'sa-1', endAnchor: 'ea-1' });
+    },
+  }, async ({ page, host }) => {
+    await waitRendered(page);
+    await page.waitForFunction(() => !!document.querySelector('#threads .th-msg[data-id="origin#0"]'));
+    await page.focus('#threadinput');
+    await page.locator('#threadinput').fill('original A draft');
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+      window.__har78Inputs = [];
+      window.__har78FenceSeq = 0;
+      window.__har78EnterFence = null;
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har78Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            window.__har78FenceSeq += 1;
+            if (window.__har78FenceSeq === 1) {
+              onLiveChatFenceAck('F' + JSON.stringify({
+                t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+              }));
+            } else if (window.__har78FenceSeq === 2) {
+              window.__har78EnterFence = f;
+            }
+          }
+          return;
+        }
+        if (raw === 'i\r' && window.__har78EnterFence) {
+          const f = window.__har78EnterFence;
+          window.__har78EnterFence = null;
+          const ta = document.querySelector('#threadinput');
+          ta.value = 'edited while awaiting Enter receipt';
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          onLiveChatFenceAck('F' + JSON.stringify({
+            t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+          }));
+          connect('tab-other');
+        }
+      };
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#draftnotice');
+      const ta = document.querySelector('#threadinput');
+      return ta && ta.value === 'edited while awaiting Enter receipt'
+        && n && !n.hidden && /otherleaf/.test(n.textContent || '')
+        && !!document.querySelector('#threads .th-msg[data-id="o#0"]');
+    }, null, { timeout: 10000 });
+    const out = await page.evaluate(() => ({
+      draft: document.querySelector('#threadinput').value,
+      origin: window.__muxLiveChatDebug.draftOrigin(),
+      noticeText: document.querySelector('#draftnotice').textContent || '',
+      noticeHidden: document.querySelector('#draftnotice').hidden,
+      stateKeys: Object.keys(window.__muxLiveChatDebug.state),
+      inputs: window.__har78Inputs,
+    }));
+    assert.equal(out.draft, 'edited while awaiting Enter receipt');
+    assert.equal(out.noticeHidden, false, 'the mismatch notice stays visible instead of being silently cleared');
+    assert.equal(out.origin.session, SESSION, 'unsent text keeps the original draft origin');
+    assert.match(out.origin.label, /Leaf 13: babyboy/);
+    assert.doesNotMatch(out.origin.label, /otherleaf/);
+    assert.match(out.noticeText, /Draft started on Leaf 13: babyboy/);
+    assert.match(out.noticeText, /now viewing Leaf 30: otherleaf/);
+    assert.deepEqual(out.stateKeys, [OTHER_SESSION]);
+    assert.equal(out.inputs.filter(x => x.includes('\r')).length, 1, 'exactly one Enter was dispatched');
+    assert.equal(host.messages.filter(m => m && m.t === 'i' && m.s === OTHER_SESSION).length, 0, 'no input reached the new session');
+  });
+});
+
 test('HAR-78: unavailable state exposes a Retry chip and recovers without waiting for the backoff', async t => {
   let loads = 0;
   await withLivePage(t, {

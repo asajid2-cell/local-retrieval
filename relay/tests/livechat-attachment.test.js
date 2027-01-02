@@ -364,6 +364,87 @@ test('load-earlier at the retention cap keeps the fetched older page visible unt
   assert.equal(e.events.length, 1000);
   assert.equal(e.events[0].id, 'e0');
   assert.equal(e.trimPending, false);
+  assert.equal(e.frontTrimmed, true);
+});
+
+test('front-trimmed retention rebases paging from a fresh tail and restores discarded events (including startOffset 0)', async () => {
+  for (const initialStart of [0, 1000]) {
+    const { controller, fetchKit } = makeController();
+    controller.activate('A');
+    const e = controller.entry('A');
+    const initial = Array.from({ length: 1000 }, (_, i) => ({ id: 'a' + i, role: 'user', text: 'x' }));
+    controller.load('A');
+    fetchKit.calls[0].resolve(base({
+      events: initial, startOffset: initialStart, endOffset: initialStart + 1000,
+      startAnchor: 'sa-init', endAnchor: 'ea-init', hasOlder: initialStart > 0,
+    }));
+    await e.loadPromise;
+    assert.equal(e.events.length, 1000);
+
+    // A tail append at the bottom drops a0..a4 and marks the front as trimmed; the old cursor is stale.
+    controller.poll('A');
+    const pollPromise = e.inflightPromise;
+    const fresh = [{ id: 'p0', role: 'user', text: 'y' }, { id: 'p1', role: 'user', text: 'y' },
+      { id: 'p2', role: 'user', text: 'y' }, { id: 'p3', role: 'user', text: 'y' }, { id: 'p4', role: 'user', text: 'y' }];
+    fetchKit.calls[1].resolve(base({ events: fresh, endOffset: initialStart + 1005, endAnchor: 'ea2' }));
+    await pollPromise;
+    assert.equal(e.frontTrimmed, true);
+    assert.equal(e.events.length, 1000);
+    assert.equal(e.ids.has('a0'), false);
+    assert.equal(e.startOffset, initialStart, 'stale cursor remains until rebase');
+
+    // Load earlier must first rebase from a fresh tail (no before cursor), then page before the new cursor.
+    const firstEarlier = controller.loadEarlier('A');
+    const firstPromise = e.olderPromise;
+    assert.equal(fetchKit.calls.length, 3);
+    assert.deepEqual({ ...fetchKit.calls[2].params }, {}, 'rebase asks for the fresh tail');
+    fetchKit.calls[2].resolve(base({
+      events: initial.slice(500).concat(fresh), startOffset: 500, endOffset: 1100,
+      startAnchor: 'sa-fresh', endAnchor: 'ea-fresh', hasOlder: true,
+    }));
+    await firstPromise;
+    assert.equal(fetchKit.calls.length, 4, 'rebased tail immediately pages before its known cursor');
+    assert.equal(fetchKit.calls[3].params.before, 500);
+    const secondPromise = e.olderPromise;
+    fetchKit.calls[3].resolve(base({
+      events: initial.slice(0, 500), startOffset: 0, endOffset: 500,
+      startAnchor: 'sa0', endAnchor: 'ea0', hasOlder: false,
+    }));
+    await secondPromise;
+    assert.deepEqual(Array.from(e.events.slice(0, 5), x => x.id), ['a0', 'a1', 'a2', 'a3', 'a4'],
+      'the discarded events are loadable again after the cursor rebase');
+    assert.equal(e.events.length, 1005);
+    assert.equal(e.startOffset, 0);
+    assert.equal(e.hasOlder, false);
+    assert.equal(e.trimPending, true, 'older page stays visible until the reader returns to the bottom');
+    assert.ok(firstEarlier === e);
+  }
+});
+
+test('applyTail never reactivates an abandoned session attachment', async () => {
+  const { controller, fetchKit } = makeController();
+  controller.activate('A');
+  controller.load('A');
+  fetchKit.calls[0].resolve(base({ events: [{ id: 'a1', role: 'user', text: 'A' }] }));
+  await controller.entry('A').loadPromise;
+  controller.activate('B');
+  const b = controller.entry('B');
+  controller.load('B');
+  const bLoad = fetchKit.calls[1];
+  const info = controller.applyTail('A', base({
+    reset: true, resetReason: 'leaf-changed', streamKey: 'root|leaf2', viewedSessionId: 'leaf2',
+    events: [{ id: 'stale', role: 'user', text: 'stale A2' }],
+  }));
+  assert.equal(info.missing, true);
+  assert.equal(info.identityChanged, false);
+  assert.deepEqual(Object.keys(controller.entries), ['B'], 'missing attachment must not be reactivated');
+  assert.equal(controller.activeSession(), 'B');
+  assert.equal(bLoad.signal.aborted, false, 'current session load must not be aborted');
+  assert.equal(b.status, 'loading');
+  assert.equal(b.events.length, 0);
+  fetchKit.calls[1].resolve(base({ events: [{ id: 'b1', role: 'user', text: 'B' }] }));
+  await b.loadPromise;
+  assert.deepEqual(Array.from(b.events, x => x.id), ['b1']);
 });
 
 test('same-session reconnect reconciles immediately from saved cursor and bypasses load backoff', async () => {

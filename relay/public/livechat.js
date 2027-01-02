@@ -376,7 +376,7 @@
       fileSize: 0, fileId: '', startAnchor: '', endAnchor: '', liveStatus: '', detail: '', code: '',
       attemptedAt: 0, inflight: false, loadingOlder: false, olderError: '', unseen: 0,
       boundaryLabel: '', lastError: '', gen: 0, resetGen: 0, loadGen: 0,
-      attachGen: 0, loaded: false, trimPending: false,
+      attachGen: 0, loaded: false, trimPending: false, frontTrimmed: false,
       inflightPromise: null, loadPromise: null, olderPromise: null,
       inflightToken: null, olderToken: null, loadToken: null,
       _pollTimer: 0, _pollAbort: null, _loadAbort: null, _olderAbort: null,
@@ -424,6 +424,7 @@
     }
     entry.chars = Math.max(0, total);
     if (dropped) {
+      entry.frontTrimmed = true;
       if (opts.hasOlder) entry.hasOlder = true;
       if (typeof opts.onDrop === 'function') opts.onDrop(dropped);
     }
@@ -522,7 +523,7 @@
     entry.fileSize = Number(d.fileSize) || 0; entry.liveStatus = String(d.liveStatus || '');
     entry.detail = ''; entry.code = ''; entry.lastError = ''; entry.olderError = ''; entry.loadingOlder = false;
     entry.loadToken = null; entry.inflight = false; entry.inflightToken = null; entry.olderToken = null;
-    entry.unseen = 0; entry.trimPending = false;
+    entry.unseen = 0; entry.trimPending = false; entry.frontTrimmed = false;
     var initialDropped = trimEvents(entry, { hasOlder: false });
     if (initialDropped > 0) entry.hasOlder = true;
     entry.attemptedAt = typeof opts.now === 'function' ? opts.now() : Date.now();
@@ -734,7 +735,10 @@
       var hop = opts.hop || 0;
       var e = entries[name];
       if (!e || e.status !== 'ready' || e.loadingOlder) return e || null;
-      if (!(e.hasOlder && e.startOffset > 0)) return e;
+      // Front trimming discards oldest events, so the saved cursor no longer points at the retained
+      // front. Before paging again, rebase from a fresh tail and page earlier from its known cursor.
+      var needsRebase = !!e.frontTrimmed && !opts.rebased;
+      if (!needsRebase && !(e.hasOlder && e.startOffset > 0)) return e;
       var prevStart = Number(e.startOffset) || 0;
       var gen = e.attachGen || 0;
       var resetGen = e.resetGen || 0;
@@ -744,10 +748,34 @@
       var token = {};
       var ctl = makeAbort();
       e.loadingOlder = true; e.olderError = ''; e.olderToken = token; e._olderAbort = ctl;
-      var params = { key: e.streamKey, gen: e.fileId, sig: e.startAnchor, before: e.startOffset };
+      var params = needsRebase ? {} : { key: e.streamKey, gen: e.fileId, sig: e.startAnchor, before: e.startOffset };
       var p = startFetch(name, params, ctl).then(function (d) {
         if (entries[name] !== e || e.attachGen !== gen || (e.resetGen || 0) !== resetGen
           || String(e.streamKey || '') !== keyAt || e.olderToken !== token) return;
+        if (needsRebase) {
+          if (!isActive(name)) {
+            e.loadingOlder = false; e.olderToken = null; e._olderAbort = null;
+            return;
+          }
+          if (!d || !d.ok) {
+            e.loadingOlder = false; e.olderToken = null; e._olderAbort = null;
+            if (d && d.code === 'aborted') return;
+            e.olderError = (d && (d.detail || d.code)) || 'load failed';
+            notify(name, 'older');
+            return;
+          }
+          cancelEntryWork(e);
+          var baseInfo = applyTailToEntry(e, d, { now: now });
+          if (baseInfo.identityChanged) onReplace(name, baseInfo);
+          e.boundaryLabel = ''; e.sig = '';
+          notify(name, 'poll');
+          if (entries[name] === e && e.status === 'ready' && e.hasOlder && e.startOffset > 0) {
+            api.loadEarlier(name, { rebased: true, hop: 0 });
+          } else {
+            notify(name, 'older');
+          }
+          return;
+        }
         e.loadingOlder = false; e.olderToken = null; e._olderAbort = null;
         if (!isActive(name)) return;
         if (!d || !d.ok) {
@@ -780,7 +808,7 @@
         if (d.startAnchor !== undefined) e.startAnchor = String(d.startAnchor || '');
         if (e.events.length && e.startOffset === 0) e.hasOlder = false;
         if (!stalled && added === 0 && e.hasOlder && startNum < prevStart && hop < 1) {
-          api.loadEarlier(name, { hop: hop + 1 });
+          api.loadEarlier(name, { hop: hop + 1, rebased: !!opts.rebased });
           return;
         }
         notify(name, 'older');
@@ -850,7 +878,10 @@
       reconcile: reconcile,
       trimAtBottom: trimAtBottom,
       applyTail: function (name, d, opts) {
-        var e = entries[name] || activate(name);
+        var e = entries[name];
+        if (!e || activeSession !== name) {
+          return { identityChanged: false, missing: true, prevKey: '', prevViewed: '', nextKey: '', nextViewed: '', dropped: 0 };
+        }
         cancelEntryWork(e);
         var info = applyTailToEntry(e, d, { now: now });
         if (info.identityChanged) onReplace(name, info);
