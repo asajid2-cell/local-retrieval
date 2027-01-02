@@ -246,3 +246,38 @@ test('a detected WebGL blank is healed, and the heal is recorded', async t => {
       'a blanked WebGL surface must trigger a heal (a paint recovery or a DOM fallback), not sit blank');
   });
 });
+
+// HAR-77: the blank check used to copy the WHOLE WebGL canvas into a matching scratch 2d canvas and then
+// call getImageData 252 times (18x14 grid points) - a multi-megabyte readback at up to 1/s during output
+// plus every 2s watchdog tick, which is a real share of the phone's lag. The sampler now scales the
+// visible crop into a small fixed scratch with ONE drawImage and reads it with ONE getImageData.
+test('the WebGL blank check reads back one small downscaled crop, not the whole canvas', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: SESSION_NAME, alive: true, shellOnly: true, cols: 80, rows: 24 }, null, async ({ page }) => {
+    const r = await page.evaluate(() => {
+      let calls = 0, bytes = 0;
+      const proto = CanvasRenderingContext2D.prototype;
+      const orig = proto.getImageData;
+      proto.getImageData = function (...args) {
+        calls++;
+        const out = orig.apply(this, args);
+        if (out && out.data) bytes += out.data.length;
+        return out;
+      };
+      try {
+        const host = document.querySelector('#term');
+        const canvas = webglCanvas();
+        const verdict = webglCanvasHasVisiblePixels(canvas, host.getBoundingClientRect());
+        return { verdict, calls, bytes, canvasW: canvas.width, canvasH: canvas.height };
+      } finally {
+        proto.getImageData = orig;
+      }
+    });
+    assert.equal(r.verdict, true, 'a healthy painted surface still reads as painted');
+    assert.equal(r.calls, 1, `expected exactly one getImageData readback, saw ${r.calls}`);
+    assert.ok(r.bytes <= 160 * 110 * 4,
+      `readback must stay at the small scratch size, got ${r.bytes} bytes for a ${r.canvasW}x${r.canvasH} canvas`);
+    assert.ok(r.bytes < r.canvasW * r.canvasH * 4,
+      'the readback must be smaller than the full drawing buffer');
+  });
+});

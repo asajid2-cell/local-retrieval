@@ -125,6 +125,30 @@ class AckTest(unittest.TestCase):
         self.assertEqual((s.cols, s.rows), (120, 30))
         self.assertTrue(any(kind == "gridAck" for kind, _n, _f in s.frames.items))
 
+    def test_the_ack_timeout_is_refused_inside_the_relays_grid_wait(self):
+        # The relay waits GRID_ACK_MS (6 s by default) for a commit, then reports "The PC did not
+        # confirm the grid" and drops the pin. muxd's refusal has to reach it well before that: the
+        # timeout is evaluated on the dedicated tick cadence now, so worst case is timeout + tick.
+        relay_wait_s = 6.0
+        self.assertLessEqual(muxd.GRID_TICK_INTERVAL_S, 1.0,
+                             "the grid sweep must not wait for the 5 s status pump")
+        self.assertLess(muxd.GRID_ACK_TIMEOUT_S + muxd.GRID_TICK_INTERVAL_S, relay_wait_s,
+                        "a non-acking tee is refused before the relay's own grid timer fires")
+
+    def test_the_dedicated_grid_tick_refuses_a_pending_request_and_announces_it(self):
+        s = make_stream()
+        muxd.sessions[s.name] = s
+        self.addCleanup(lambda: muxd.sessions.pop(s.name, None))
+        self.assertTrue(muxd.owner_request_grid(s, 100, 40, 1, "devA"))
+        at = s.grid_pending["at"]
+        changed = muxd.grid_tick_all(now=at + muxd.GRID_ACK_TIMEOUT_S + 0.05)
+        self.assertEqual(changed, [s], "the sweep reports the owner whose state changed")
+        self.assertIsNone(s.grid_pending)
+        reports = [f for kind, _n, f in s.frames.items if kind == "gridAck"]
+        self.assertTrue(reports and '"ok": false' in reports[-1], "the relay is told the tee never acked")
+        self.assertTrue(any(kind == "dead" for kind, _n, _f in s.frames.items),
+                        "the sweep asks for a session-list refresh so the relay sees the result")
+
 
 class PersistTest(unittest.TestCase):
     def test_t5_the_committed_geometry_is_what_the_manifest_records(self):

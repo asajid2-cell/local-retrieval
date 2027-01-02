@@ -610,7 +610,9 @@
        input to the fit search that produced it. */
     grid-area:term; align-self:start; z-index:3; min-width:0;
     padding:var(--sp2) var(--sp3); border-bottom:1px solid var(--line);
-    background:rgba(24,24,30,.95);
+    /* Opaque, not 95%: a translucent notice let the terminal's own top row (the app's title bar) ghost
+       through its background, reading as a stale title-bar fragment stuck behind the banner (HAR-77). */
+    background:var(--panel-2);
     color:var(--muted); font-size:12.5px; line-height:1.4;
   }
   .mobile-view-terminal #narrowgrid { display:flex; }
@@ -4079,11 +4081,10 @@ function healTerminalPaint(){
 function visibleBufferHasText(){
   try{ return /\S/.test(termVisibleText()); }catch(e){ return false; }
 }
-// Grid-sample the part of `canvas` that lies inside the host, reading through `ctx` - which is the canvas's
-// own 2d context, or a scratch canvas the caller copied a WebGL canvas into (see webglCanvasHasVisiblePixels).
-// Coordinates are computed in the canvas's own pixel space, so a scratch MUST be the same pixel size as the
-// canvas it copied. Returns true if any sampled pixel is visibly lit, false if every sampled pixel is dark,
-// null if the region cannot be judged.
+// Grid-sample the part of `canvas` that lies inside the host, reading through `ctx` - the canvas's own 2d
+// context. (The WebGL path no longer copies into this scratch: see webglCanvasHasVisiblePixels.) Coordinates
+// are computed in the canvas's own pixel space. Returns true if any sampled pixel is visibly lit, false if
+// every sampled pixel is dark, null if the region cannot be judged.
 function sampleCanvasGrid(ctx, canvas, hostRect){
   const r=canvas.getBoundingClientRect();
   const left=Math.max(r.left, hostRect.left), top=Math.max(r.top, hostRect.top);
@@ -4122,24 +4123,48 @@ function webglCanvas(){
   return null;
 }
 let webglSampleCanvas=null, webglSampleCtx=null;
-// A WebGL canvas has no 2d context, so getImageData cannot read it directly. Copy it 1:1 into a scratch 2d
-// canvas and sample THAT. The copy sees a frame only because the addon is constructed with
+const WEBGL_SAMPLE_W=160, WEBGL_SAMPLE_H=110;
+// A WebGL canvas has no 2d context, so getImageData cannot read it directly. Copy the VISIBLE crop into a
+// small scratch 2d canvas and sample THAT. The copy sees a frame only because the addon is constructed with
 // preserveDrawingBuffer:true - with the default the drawing buffer is cleared at composite and the copy is
 // black even while the screen is painted.
+//
+// ONE downscaled readback, not a pixel-by-pixel copy of the whole drawing buffer: an iPhone's WebGL canvas
+// is DPR 3 (about 1170x2000 device px), and copying it 1:1 and then calling getImageData 252 times was a
+// multi-megabyte GPU->CPU readback at up to 1/s while output flowed, plus every 2s watchdog tick - a real
+// share of the phone's "laggy" terminal. Scaling the visible crop into a fixed 160x110 scratch reads back
+// ~70 KB in one getImageData call; the scan is a flat walk over that buffer. Downscaling blends thin glyph
+// strokes, so the luminance floor is low; a cleared canvas is still exactly background and reads blank.
 function webglCanvasHasVisiblePixels(canvas, hostRect){
   const w=canvas.width|0, h=canvas.height|0;
   if(w<4 || h<4) return null;
+  const r=canvas.getBoundingClientRect();
+  if(!(r.width>0) || !(r.height>0)) return null;
+  const left=Math.max(r.left, hostRect.left), top=Math.max(r.top, hostRect.top);
+  const right=Math.min(r.right, hostRect.right), bottom=Math.min(r.bottom, hostRect.bottom);
+  if(right-left<4 || bottom-top<4) return null;
+  const sx=w/r.width, sy=h/r.height;
+  const srcX=Math.max(0, Math.min(w-1, (left-r.left)*sx));
+  const srcY=Math.max(0, Math.min(h-1, (top-r.top)*sy));
+  const srcW=Math.max(1, Math.min(w-srcX, (right-left)*sx));
+  const srcH=Math.max(1, Math.min(h-srcY, (bottom-top)*sy));
   if(!webglSampleCanvas){
     webglSampleCanvas=document.createElement('canvas');
     webglSampleCtx=webglSampleCanvas.getContext('2d', { willReadFrequently:true });
   }
   if(!webglSampleCtx) return null;
-  if(webglSampleCanvas.width!==w || webglSampleCanvas.height!==h){ webglSampleCanvas.width=w; webglSampleCanvas.height=h; }
+  if(webglSampleCanvas.width!==WEBGL_SAMPLE_W || webglSampleCanvas.height!==WEBGL_SAMPLE_H){
+    webglSampleCanvas.width=WEBGL_SAMPLE_W; webglSampleCanvas.height=WEBGL_SAMPLE_H;
+  }
   try{
-    webglSampleCtx.clearRect(0, 0, w, h);
-    webglSampleCtx.drawImage(canvas, 0, 0);
+    webglSampleCtx.clearRect(0, 0, WEBGL_SAMPLE_W, WEBGL_SAMPLE_H);
+    webglSampleCtx.drawImage(canvas, srcX, srcY, srcW, srcH, 0, 0, WEBGL_SAMPLE_W, WEBGL_SAMPLE_H);
   }catch(e){ return null; }
-  return sampleCanvasGrid(webglSampleCtx, canvas, hostRect);
+  let d; try{ d=webglSampleCtx.getImageData(0, 0, WEBGL_SAMPLE_W, WEBGL_SAMPLE_H).data; }catch(e){ return null; }
+  for(let k=0; k<d.length; k+=4){
+    if(d[k+3] > 0 && (d[k] > 16 || d[k+1] > 16 || d[k+2] > 16)) return true;
+  }
+  return false;
 }
 function domRowsHaveVisibleText(host, hostRect){
   if(usingWebglRenderer()) return null;               // no DOM rows to read under WebGL; not "blank", just unjudgeable
@@ -4323,14 +4348,17 @@ function healWebglBlank(reason){
   }); });
 }
 let staleWidthLastActedAt=0, staleWidthLastKey='';
-function verifyTerminalPaint(reason){
+function verifyTerminalPaint(reason, force){
   try{
+    // A hidden page has no surface to judge: sampling a backgrounded canvas is wasted GPU readback on
+    // iOS Safari (the tab is frozen anyway). Transitions that reveal the page call schedulePaintHeal.
+    if(document.hidden) return;
     if(usingWebglRenderer()){
-      // The WebGL blank check copies the whole canvas to read it; run it at most once a second so a fast
-      // typing burst does not pay a full-canvas readback on every post-write verify. The 2s watchdog and
-      // every state transition still reach it.
+      // The WebGL blank check does a downscaled readback (see webglCanvasHasVisiblePixels); run it at most
+      // once a second so a fast typing burst does not pay that readback on every post-write verify. The 2s
+      // watchdog and every state transition (schedulePaintHeal passes force) still reach it.
       const now=Date.now();
-      if(now-lastWebglBlankCheckAt>=1000){
+      if(force || now-lastWebglBlankCheckAt>=1000){
         lastWebglBlankCheckAt=now;
         if(terminalPaintLooksBlank()){ healWebglBlank(reason); return; }
       }
@@ -4363,7 +4391,7 @@ function schedulePaintHeal(delay=60){
     // one record that says "this surface really was broken" was never written. The refresh still follows
     // unconditionally: it is the heal for the classes a repaint can repair, and it costs one refresh of the
     // visible rows.
-    requestAnimationFrame(()=>{ verifyTerminalPaint('scheduled'); healTerminalPaint(); requestAnimationFrame(()=>{ healTerminalPaint(); }); });
+    requestAnimationFrame(()=>{ verifyTerminalPaint('scheduled', true); healTerminalPaint(); requestAnimationFrame(()=>{ healTerminalPaint(); }); });
   }, delay);
 }
 // VERIFY-ONLY, for the output path. The write burst just painted its own rows, so an unconditional
@@ -5521,6 +5549,11 @@ function fitTabOwnedGrid(){
     syncRendererGeometry();
     applyPan();
     scheduleTerminalSurfaceAlign();
+    // The font change to the readable floor is a state change the renderer may not repaint on its own
+    // (the black terminal under the wide-tab banner reported on iOS, HAR-77). Schedule the paint verify +
+    // heal directly: healTerminalSurface would also scheduleViewportFit, whose report re-enters this same
+    // branch and loops the viewport measure forever.
+    schedulePaintHeal(60);
     showNarrowGridNotice(verdict);
     return;
   }
@@ -8148,6 +8181,15 @@ function closeRefusal(ev){
   if(ev && ev.code===1013) return reason || 'session unavailable';
   return '';
 }
+// A relay close that is a TRANSIENT link state, not a verdict about the session. The PC mux host link
+// flaps (relay restart, PC muxd stalled) and the relay refuses the attach with 1013 "PC mux host offline"
+// until it returns. closeRefusal used to turn that into stopAttach - no reconnect, terminal stays on the
+// empty screen until a manual reload - which is the "sometimes the terminal fails to load" report on the
+// phone. Reconnecting with the normal backoff resolves it the moment the PC link is back.
+function transientAttachRefusal(ev){
+  if(!ev || ev.code!==1013) return false;
+  return /PC mux host offline/i.test(String(ev.reason || ''));
+}
 function scheduleReconnect(name){
   clearReconnect();
   if (document.visibilityState!=='visible') return;
@@ -8291,7 +8333,7 @@ function connect(name, isRetry){
       if(inputQueue) inputQueue.disconnect('socket closed');   // burn the channel; buffered plaintext stays here
       if(fresh()) setHandoff(null);   // no live socket means no current handoff notice
       if(fresh() && !intentional){
-        const refused = closeRefusal(ev);
+        const refused = transientAttachRefusal(ev) ? '' : closeRefusal(ev);
         if(refused){ stopAttach(name, refused); return; }
         // 1012 SERVICE_RESTART: the relay is draining for a deploy, not failing. It IS coming back in
         // about a second, so skip the backoff walk entirely - shortest fuse, and say why out loud so a
