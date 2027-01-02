@@ -121,18 +121,41 @@ public class Win32InputTranslatorTests
     {
         var remote = new Win32InputTranslator();
         remote.Feed(Encoding.UTF8.GetBytes("\x1b["), fromRemote: true);
+        Assert.IsTrue(remote.HasRemotePending);
         Assert.AreEqual(Win32InputTranslator.RemoteHoldMs, remote.PendingTimeoutMs);
+        Assert.AreEqual("\x1b[", Concat(remote.FlushRemotePending()));
 
         var local = new Win32InputTranslator();
         local.Feed(Encoding.UTF8.GetBytes("\x1b[65;30;"), fromRemote: false);
+        Assert.IsTrue(local.HasLocalPending);
         Assert.AreEqual(Win32InputTranslator.LocalHoldMs, local.PendingTimeoutMs);
-        // If a remote fragment joins a locally started prefix, the fast remote timing wins.
-        local.Feed(Encoding.UTF8.GetBytes("97"), fromRemote: true);
-        Assert.IsTrue(local.HasPending, "the sequence is still waiting for its terminator");
-        Assert.AreEqual(Win32InputTranslator.RemoteHoldMs, local.PendingTimeoutMs);
-        var rest = local.Feed(Encoding.UTF8.GetBytes(";1;0;1_"), fromRemote: true);
-        Assert.IsFalse(local.HasPending);
-        Assert.AreEqual("a", Concat(rest));
+    }
+
+    [TestMethod]
+    public void MixedSource_BytesNeverContinueOrTerminateTheOtherChannelsWin32Fragment()
+    {
+        // A local key can be split across reads while a relay frame arrives in between. The remote
+        // byte must be delivered as itself and must not terminate the local CSI or be swallowed into it;
+        // the later local continuation must still decode the physical key.
+        var t = new Win32InputTranslator();
+        Assert.AreEqual(0, t.Feed(Encoding.UTF8.GetBytes("\x1b[65;30;"), fromRemote: false).Count);
+        Assert.IsTrue(t.HasLocalPending);
+
+        var remoteMid = t.Feed(Encoding.UTF8.GetBytes("x"), fromRemote: true);
+        Assert.AreEqual("x", Concat(remoteMid));
+        Assert.IsTrue(t.HasLocalPending, "the remote byte must not touch the local win32 fragment");
+
+        var localEnd = t.Feed(Encoding.UTF8.GetBytes("97;1;0;1_"), fromRemote: false);
+        Assert.AreEqual("a", Concat(localEnd));
+        Assert.IsFalse(t.HasLocalPending);
+
+        // Reverse interleaving: local input while a remote partial is pending must not continue it.
+        var t2 = new Win32InputTranslator();
+        Assert.AreEqual(0, t2.Feed(Encoding.UTF8.GetBytes("\x1b["), fromRemote: true).Count);
+        var localMid = t2.Feed(Encoding.UTF8.GetBytes("a"), fromRemote: false);
+        Assert.AreEqual("a", Concat(localMid));
+        Assert.IsTrue(t2.HasRemotePending, "the local byte must not continue the remote CSI");
+        Assert.AreEqual("\x1b[", Concat(t2.FlushRemotePending()));
     }
 
     [TestMethod]

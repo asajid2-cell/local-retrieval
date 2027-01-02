@@ -520,38 +520,43 @@ internal sealed class TeeEngine : IDisposable
         // is owed once that prefix is actually written, not when it was first seen. Keep the item (not
         // just the rid) so the link's per-connection receipt token travels with the deferred ack.
         var deferred = new List<InputItem>();
-        long pendingSince = 0;
+        // The translator has separate local and remote channels; each pending channel keeps its own
+        // idle and absolute deadlines so one source's activity cannot extend or corrupt the other's.
+        long localSince = 0, localIdle = 0, remoteSince = 0, remoteIdle = 0;
         try
         {
             while (true)
             {
-                int timeout;
-                if (!translator.HasPending)
+                long now = Environment.TickCount64;
+                bool flushLocal = translator.HasLocalPending &&
+                    (now - localIdle >= Win32InputTranslator.LocalHoldMs || now - localSince >= MaxPendingHoldMs);
+                bool flushRemote = translator.HasRemotePending &&
+                    (now - remoteIdle >= Win32InputTranslator.RemoteHoldMs || now - remoteSince >= MaxPendingHoldMs);
+                if (flushLocal)
                 {
-                    timeout = Timeout.Infinite;
+                    WritePending(translator.FlushLocalPending());
+                    localSince = 0;
                 }
-                else
+                if (flushRemote)
                 {
-                    int remaining = MaxPendingHoldMs - (int)(Environment.TickCount64 - pendingSince);
-                    if (remaining <= 0)
-                    {
-                        WritePending(translator);
-                        NotifyDeferred(deferred, true);
-                        pendingSince = 0;
-                        continue;
-                    }
-                    timeout = Math.Min(translator.PendingTimeoutMs, Math.Max(1, remaining));
+                    WritePending(translator.FlushRemotePending());
+                    NotifyDeferred(deferred, true);
+                    remoteSince = 0;
+                }
+                if (flushLocal || flushRemote) continue;
+
+                int timeout = Timeout.Infinite;
+                if (translator.HasLocalPending)
+                    timeout = Remaining(now, localIdle, localSince, Win32InputTranslator.LocalHoldMs);
+                if (translator.HasRemotePending)
+                {
+                    int remoteWait = Remaining(now, remoteIdle, remoteSince, Win32InputTranslator.RemoteHoldMs);
+                    timeout = timeout == Timeout.Infinite ? remoteWait : Math.Min(timeout, remoteWait);
                 }
 
                 if (!_input.TryTake(out var item, timeout))
                 {
                     if (_input.IsCompleted) break;
-                    if (translator.HasPending)
-                    {
-                        WritePending(translator);
-                        NotifyDeferred(deferred, true);
-                        pendingSince = 0;
-                    }
                     continue;
                 }
 
@@ -567,29 +572,37 @@ internal sealed class TeeEngine : IDisposable
                     throw;
                 }
 
-                if (translator.HasPending)
+                now = Environment.TickCount64;
+                if (item.FromRemote)
                 {
-                    if (pendingSince == 0) pendingSince = Environment.TickCount64;
-                    if (item.Rid is not null) deferred.Add(item);
-                    if (Environment.TickCount64 - pendingSince >= MaxPendingHoldMs)
+                    if (translator.HasRemotePending)
                     {
-                        WritePending(translator);
-                        NotifyDeferred(deferred, true);
-                        pendingSince = 0;
+                        if (remoteSince == 0) remoteSince = now;
+                        remoteIdle = now;
+                        if (item.Rid is not null) deferred.Add(item);
                     }
+                    else
+                    {
+                        // The ack means "these bytes reached the child", which is the only claim muxd's
+                        // write_confirmed can honestly make. Answering at enqueue time would let a
+                        // remote sender believe a keystroke landed when the child was already gone.
+                        NotifyDeferred(deferred, true);
+                        _input.NotifyWritten(item.Rid, true, item.ReceiptToken);
+                        remoteSince = 0;
+                    }
+                }
+                else if (translator.HasLocalPending)
+                {
+                    if (localSince == 0) localSince = now;
+                    localIdle = now;
                 }
                 else
                 {
-                    // The ack means "these bytes reached the child", which is the only claim muxd's
-                    // write_confirmed can honestly make. Answering at enqueue time would let a remote
-                    // sender believe a keystroke landed when the child had already gone away.
-                    NotifyDeferred(deferred, true);
-                    _input.NotifyWritten(item.Rid, true, item.ReceiptToken);
-                    pendingSince = 0;
+                    localSince = 0;
                 }
             }
 
-            if (translator.HasPending) WritePending(translator);
+            WritePending(translator.FlushPending());
             NotifyDeferred(deferred, true);
         }
         catch (Exception ex)
@@ -599,9 +612,19 @@ internal sealed class TeeEngine : IDisposable
         }
     }
 
-    private void WritePending(Win32InputTranslator translator)
+    // Milliseconds left before a pending channel must flush: the smaller of its idle hold and the
+    // absolute deadline, clamped to at least 1 so the loop wakes and flushes it.
+    private static int Remaining(long now, long idleAt, long since, int idleMs)
     {
-        foreach (var chunk in translator.FlushPending())
+        long idle = idleMs - (now - idleAt);
+        long absolute = MaxPendingHoldMs - (now - since);
+        long left = Math.Min(idle, absolute);
+        return left <= 0 ? 1 : (int)Math.Min(left, int.MaxValue);
+    }
+
+    private void WritePending(List<byte[]> chunks)
+    {
+        foreach (var chunk in chunks)
             if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
     }
 
