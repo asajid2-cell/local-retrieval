@@ -161,7 +161,13 @@ test('the renderer sync repairs a stale canvas, is a no-op when correct, and coa
   assert.equal(canvas.height, 2091);
   assert.equal(canvas.style.width, '376px', 'and the CSS box stays the layout size');
   assert.ok(calls.some(c => c[0] === 'redraw'), 'a resized canvas is cleared, so it is redrawn');
+  const resizeIdx = calls.findIndex(c => c[0] === 49 && c[1] === 41);
+  const redrawIdx = calls.findIndex(c => c[0] === 'redraw');
+  assert.ok(resizeIdx < redrawIdx, 'redraw must run AFTER handleResize so handleResize cannot wipe the freshly drawn canvas');
+  const countAfterRepair = calls.length;
   assert.equal(sandbox.sync(), false, 'a second call inside the same instant is coalesced');
-  // A canvas that already matches needs no repair - the sync is idempotent, not a repaint on every heal.
+  // A canvas that already matches needs no repair - the sync is idempotent and MUST NOT call handleResize
+  // (WebglRenderer.handleResize unconditionally reassigns canvas.width/height, clearing the bitmap black).
   assert.equal(sandbox.sync(true), false, 'an already-correct canvas is left alone');
+  assert.equal(calls.length, countAfterRepair, 'an already-correct canvas must not call handleResize or redraw');
 });

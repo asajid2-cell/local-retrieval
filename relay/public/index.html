@@ -4079,20 +4079,32 @@ function syncRendererGeometry(force){
     // and it is the cheapest of the three repairs tried (the other two are the same thing plus a full
     // atlas re-warm).
     const wantW = dims.device.canvas.width, wantH = dims.device.canvas.height;
+    const wantCssW = dims.css.canvas.width + 'px', wantCssH = dims.css.canvas.height + 'px';
     const cv = r._canvas;
-    let wrote = false;
-    if(cv && wantW > 0 && wantH > 0 && (cv.width !== wantW || cv.height !== wantH)){
-      cv.width = wantW; cv.height = wantH;
-      cv.style.width = dims.css.canvas.width + 'px';
-      cv.style.height = dims.css.canvas.height + 'px';
-      wrote = true;
-    }
-    // A resized canvas is a CLEARED canvas (the spec resets the bitmap), so it must be redrawn in the same
-    // turn or the pane goes blank until the next output arrives.
-    if(wrote){ try{ r._requestRedrawViewport ? r._requestRedrawViewport() : term.refresh(0, term.rows-1); }catch(e){} }
-    // Keep the addon's own cached geometry honest for the paths that call handleResize later.
+    const needCanvas = !!(cv && wantW > 0 && wantH > 0 && (
+      cv.width !== wantW || cv.height !== wantH
+      || (cv.style && (cv.style.width !== wantCssW || cv.style.height !== wantCssH))
+    ));
+    if(!needCanvas) return false;
+    // Update the addon's cached geometry FIRST. WebglRenderer.handleResize() unconditionally assigns
+    // canvas.width/height (clearing the WebGL drawing buffer) and clears _model WITHOUT calling
+    // _fullRefresh(). Calling it unconditionally on an already-correct canvas wiped the terminal black
+    // 280ms after every attach/resize, leaving only the blinking cursor row painted.
     if(typeof r.handleResize === 'function'){ try{ r.handleResize(term.cols, term.rows); }catch(e){} }
-    return wrote;
+    if(cv.width !== wantW || cv.height !== wantH){
+      cv.width = wantW; cv.height = wantH;
+    }
+    if(cv.style){
+      cv.style.width = wantCssW;
+      cv.style.height = wantCssH;
+    }
+    // A resized canvas is a CLEARED canvas (the spec resets the bitmap), so redraw EVERY row AFTER
+    // handleResize and any backing-store write — never before.
+    try{
+      if(typeof term.refresh === 'function') term.refresh(0, Math.max(0, term.rows - 1));
+      if(typeof r._requestRedrawViewport === 'function') r._requestRedrawViewport();
+    }catch(e){}
+    return true;
   }catch(e){ return false; }
 }
 // A GRID COMMIT LANDS IN PIECES. term.resize, the char-size re-measure and the renderer's own resize each
@@ -5381,6 +5393,7 @@ function onControl(s){
   // back to today's size-based classifier. A relay that sends it has told us the answer even when false.
   soleTerminal = Object.prototype.hasOwnProperty.call(m,'attachedLocal') ? !m.attachedLocal : !(sizeLocal || sizeTabOwned);
   soleTerminalKnown = true;
+  const geomChanged = term.cols!==m.cols || term.rows!==m.rows;
   if(term.cols!==m.cols || term.rows!==m.rows){
     try{ preserveTermViewport(()=>term.resize(m.cols, m.rows)); hardenHelperTextarea(); installMobileInputDelta(); }catch(e){}
     // term.resize re-derives the renderer at the new grid; ask it once more at the size it now holds, and
@@ -5400,7 +5413,6 @@ function onControl(s){
   // or ownership moved (a take/release changes who paints whom). Re-asserting the same grid used to run
   // two full refreshes plus a forced-layout fit for EVERY connected viewer on EVERY 'd', so a second
   // device felt the first device's geometry churn. A no-op frame now costs nothing.
-  const geomChanged = term.cols!==m.cols || term.rows!==m.rows;
   const ownChanged = prevOwner!==sizeGridOwner || prevPinned!==sizePinned || prevTabOwned!==sizeTabOwned;
   const firstFrame = !_paintReady;
   if(firstFrame) _paintReady = true;

@@ -246,3 +246,40 @@ test('a detected WebGL blank is healed, and the heal is recorded', async t => {
       'a blanked WebGL surface must trigger a heal (a paint recovery or a DOM fallback), not sit blank');
   });
 });
+
+test('WebGL rows stay painted after attach and settle (scheduleRendererRepair does not wipe canvas black)', async t => {
+  if (skipWithoutChromium(t)) return;
+  // Regression for syncRendererGeometry calling WebglRenderer.handleResize() unconditionally 280ms after
+  // every attach/resize without a subsequent refresh, which cleared rows 0..N-1 to black while leaving only
+  // the blinking cursor row painted.
+  await withBrowserRelay({ name: SESSION_NAME, alive: true, shellOnly: true, cols: 80, rows: 24 }, null, async ({ page }) => {
+    // Wait past scheduleRendererRepair's 280ms settle timer, then also invoke syncRendererGeometry(true) directly.
+    await new Promise(r => setTimeout(r, 450));
+    const lit = await page.evaluate(() => {
+      syncRendererGeometry(true);
+      const canvas = webglCanvas();
+      if (!canvas || !canvas.width || !canvas.height) return null;
+      const tmp = document.createElement('canvas');
+      tmp.width = canvas.width; tmp.height = canvas.height;
+      const ctx = tmp.getContext('2d');
+      ctx.drawImage(canvas, 0, 0);
+      const d = ctx.getImageData(0, 0, tmp.width, tmp.height).data;
+      const cellH = Math.max(1, Math.floor(canvas.height / Math.max(1, term.rows)));
+      const perRow = [];
+      for (let row = 0; row < 2; row++) {
+        let count = 0;
+        for (let y = row * cellH; y < Math.min(tmp.height, (row + 1) * cellH); y++) {
+          for (let x = 0; x < Math.min(tmp.width, 400); x++) {
+            const k = (y * tmp.width + x) * 4;
+            if (d[k] > 20 || d[k + 1] > 20 || d[k + 2] > 20) count++;
+          }
+        }
+        perRow.push(count);
+      }
+      return perRow;
+    });
+    assert.ok(Array.isArray(lit), 'WebGL canvas must be readable');
+    assert.ok(lit[0] > 40, `row 0 ("renderer probe line one") must remain painted on WebGL canvas, saw ${lit[0]} lit pixels`);
+    assert.ok(lit[1] > 40, `row 1 ("renderer probe line two") must remain painted on WebGL canvas, saw ${lit[1]} lit pixels`);
+  });
+});
