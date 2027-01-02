@@ -32,8 +32,8 @@ test('relay tracker: push/pop/set stack and exact prefix reconstruction', () => 
   assert.equal(k.sequence(), '', 'no kitty sequence ever seen -> no prefix');
   k.ingest('x\x1b[>1u');
   assert.deepEqual(k.state(), { stack: [0], flags: 1, dirty: true });
-  assert.equal(k.sequence(), '\x1b[=0u\x1b[>1u',
-    'base flags are SET without an extra push; one push rebuilds depth 1');
+  assert.equal(k.sequence(), '\x1b[<999u\x1b[=0u\x1b[>1u',
+    'reset any old client stack, then SET base flags without an extra push and rebuild depth 1');
   k.ingest('\x1b[<u\x1b[>1u');             // Gateway reassert pair stays depth 1
   assert.deepEqual(k.state().stack, [0]);
   assert.equal(k.state().flags, 1);
@@ -44,15 +44,15 @@ test('relay tracker: push/pop/set stack and exact prefix reconstruction', () => 
   const base = screenModel.createKittyTracker();
   base.ingest('\x1b[=1u\x1b[>4u');
   assert.deepEqual(base.state(), { stack: [1], flags: 4, dirty: true });
-  assert.equal(base.sequence(), '\x1b[=1u\x1b[>4u');
+  assert.equal(base.sequence(), '\x1b[<999u\x1b[=1u\x1b[>4u');
   base.ingest('\x1b[<u');
   assert.deepEqual(base.state(), { stack: [], flags: 1, dirty: true });
-  assert.equal(base.sequence(), '\x1b[=1u');
+  assert.equal(base.sequence(), '\x1b[<999u\x1b[=1u');
   // Nested pushes.
   const nested = screenModel.createKittyTracker();
   nested.ingest('\x1b[>2u\x1b[>17u');
   assert.deepEqual(nested.state(), { stack: [0, 2], flags: 17, dirty: true });
-  assert.equal(nested.sequence(), '\x1b[=0u\x1b[>2u\x1b[>17u');
+  assert.equal(nested.sequence(), '\x1b[<999u\x1b[=0u\x1b[>2u\x1b[>17u');
   // Split chunk, and the carried tail is not re-applied.
   const split = screenModel.createKittyTracker();
   split.ingest('abc\x1b[>');
@@ -86,11 +86,37 @@ test('relay tracker prefix reconstructs the same client state and pop sequence',
   }
 });
 
+test('a repair prefix replaces an existing viewer stack before restoring; pops then match', () => {
+  const guard = makeGuard();
+  const tracker = screenModel.createKittyTracker();
+  let t = 1000;
+  // Initial state both saw: saved flag 1 under current flags 4.
+  tracker.ingest('\x1b[=1u\x1b[>4u');
+  guard.ingestOutput('\x1b[=1u\x1b[>4u', t++);
+  assert.deepEqual(tracker.state(), { stack: [1], flags: 4, dirty: true });
+  assert.equal(guard.kittyKeyboard(), 4);
+  // Meanwhile the pane pops to empty then sets flags 4; the viewer missed those messages (repair case).
+  tracker.ingest('\x1b[<u\x1b[<u\x1b[=4u');
+  assert.deepEqual(tracker.state(), { stack: [], flags: 4, dirty: true });
+  const repair = tracker.sequence();
+  assert.equal(repair, '\x1b[<999u\x1b[=4u',
+    'a repair to an empty stack with nonzero flags must reset the old saved stack first');
+  guard.ingestOutput(repair, t++);
+  assert.equal(guard.kittyKeyboard(), 4);
+  // Pop through exhaustion on both: the old saved 1 must not reappear, and both end at 0.
+  for (let i = 0; i < 3; i++) {
+    guard.ingestOutput('\x1b[<u', t++);
+    tracker.ingest('\x1b[<u');
+    assert.equal(guard.kittyKeyboard(), tracker.state().flags, `pop ${i + 1} after repair diverged`);
+  }
+  assert.equal(guard.kittyKeyboard(), 0);
+});
+
 test('screenModel.kittySequence is updated by feed and seed and cleared on dispose', () => {
   const name = 'har54-kitty-model';
   try {
     screenModel.feed(name, 80, 24, Buffer.from('x\x1b[>1uy', 'utf8'));
-    assert.equal(screenModel.kittySequence(name), '\x1b[=0u\x1b[>1u');
+    assert.equal(screenModel.kittySequence(name), '\x1b[<999u\x1b[=0u\x1b[>1u');
     screenModel.dispose(name);
     assert.equal(screenModel.kittySequence(name), '\x1b[<999u',
       'a disposed model that had kitty state must clear a stale viewer stack, not send nothing');
@@ -99,7 +125,7 @@ test('screenModel.kittySequence is updated by feed and seed and cleared on dispo
     if (screenModel.available()) {
       const status = screenModel.seed(name, 80, 24, Buffer.from('\x1b[>1uHELLO\r\n', 'utf8'), () => {});
       assert.notEqual(status, 'failed');
-      assert.equal(screenModel.kittySequence(name), '\x1b[=0u\x1b[>1u',
+      assert.equal(screenModel.kittySequence(name), '\x1b[<999u\x1b[=0u\x1b[>1u',
         'the seed bytes (an earlier scrollback reply with the kitty push) must be tracked');
     }
   } finally {

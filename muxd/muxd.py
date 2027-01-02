@@ -3406,10 +3406,14 @@ class TerminalReplayState:
             out.append(b"\x1b[?25" + (b"h" if cursor_visible else b"l"))
         for mode in private_modes:
             out.append(f"\x1b[?{mode}h".encode("ascii"))
-        # Rebuild the exact Kitty stack in the viewer. The saved stack's bottom entry is the flags
-        # value that was current before the first push: set it with CSI = without pushing (a push would
-        # add an artificial zero entry below it), then push every following saved entry, then the
-        # current flags. Depth and every pop target then match exactly.
+        # Rebuild the exact Kitty stack in the viewer. A repair/repaint can land on a client that already
+        # holds an older stack, so FIRST reset past the bottom of that stack (a pop beyond depth clears it
+        # per the protocol); otherwise an old saved entry could survive under the rebuilt state and a
+        # later pop would restore the wrong flags. The saved stack's bottom entry is the flags value that
+        # was current before the first push: set it with CSI = without pushing (a push would add an
+        # artificial zero entry below it), then push every following saved entry, then the current flags.
+        if kitty_stack or kitty_flags:
+            out.append(b"\x1b[<999u")
         if kitty_stack:
             out.append(f"\x1b[={kitty_stack[0]}u".encode("ascii"))
             for saved in kitty_stack[1:]:

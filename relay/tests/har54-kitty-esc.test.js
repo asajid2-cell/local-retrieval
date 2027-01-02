@@ -167,9 +167,9 @@ test('reset() clears Kitty state on reconnect AND session switch; the replay pre
   assert.equal(guard.inputAllowed(), true, 'same-session re-attach must still keep the mouse modes');
   assert.equal(guard.escSequence(), PLAIN_ESC, 'Kitty state must not survive an attach unverified');
 
-  // The muxd/relay prefix for a Gateway pane sets the base saved flags (0) without pushing, then pushes
-  // the current flags (1): exactly depth 1, so a single pop returns to 0.
-  guard.ingestOutput('\x1b[=0u\x1b[>1u', 1100);
+  // The muxd/relay prefix for a Gateway pane resets any saved stack, sets the base flags (0) without
+  // pushing, then pushes the current flags (1): exactly depth 1, so a single pop returns to 0.
+  guard.ingestOutput('\x1b[<999u\x1b[=0u\x1b[>1u', 1100);
   assert.equal(guard.escSequence(), KITTY_ESC, 'the replay prefix must rebuild the Kitty stack');
   guard.ingestOutput('\x1b[<u', 1101);
   assert.equal(guard.escSequence(), PLAIN_ESC, 'prefix built an extra stack entry: one pop should be zero');
@@ -178,6 +178,19 @@ test('reset() clears Kitty state on reconnect AND session switch; the replay pre
   guard.reset(false);
   assert.equal(guard.escSequence(), PLAIN_ESC);
   assert.equal(guard.inputAllowed(), false);
+});
+
+test('a repaint prefix clears a previously connected viewer stack before restoring the new state', () => {
+  const guard = makeGuard();
+  // A viewer that previously had a saved flag 1 below its current flags.
+  guard.ingestOutput('\x1b[=1u\x1b[>4u', 1000);
+  assert.equal(guard.kittyKeyboard(), 4);
+  // An authoritative repair now says: empty stack, flags 4. Without the reset, the stale saved 1 would
+  // survive under it and the next pop would restore 1 (CSI-u Esc) instead of 0.
+  guard.ingestOutput('\x1b[<999u\x1b[=4u', 1001);
+  assert.equal(guard.escSequence(), PLAIN_ESC);
+  guard.ingestOutput('\x1b[<u', 1002);
+  assert.equal(guard.kittyKeyboard(), 0, 'stale saved stack survived under the repaint state');
 });
 
 test('mouse leak-latch reset does not erase the Kitty keyboard state', () => {

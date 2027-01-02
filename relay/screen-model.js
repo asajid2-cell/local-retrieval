@@ -127,18 +127,22 @@ function createKittyTracker() {
     }
     tail = scan.slice(Math.max(0, n - KITTY_TAIL_MAX));
   }
-  // The prefix a fresh client must consume to hold exactly this stack/flags: set the base saved flags
-  // without pushing (=), then push each later saved entry and the current flags (pushes only).
+  // The prefix a client must consume to hold exactly this stack/flags. A repair/repaint can target a
+  // viewer that already holds a stack, so ALWAYS reset past its bottom first (pop beyond depth clears it
+  // per the protocol); otherwise an old saved entry could survive below the rebuilt state and a later pop
+  // would restore the wrong flags. Then set the base saved flags without pushing (=), and push each later
+  // saved entry plus the current flags. Never-seen kitty returns '' so kitty-less snapshots stay untouched.
   function sequence() {
+    if (!dirty) return '';
+    let out = '\x1b[<999u';
     if (stack.length) {
-      let out = '\x1b[=' + stack[0] + 'u';
+      out += '\x1b[=' + stack[0] + 'u';
       for (let i = 1; i < stack.length; i++) out += '\x1b[>' + stack[i] + 'u';
       out += '\x1b[>' + flags + 'u';
-      return out;
+    } else if (flags) {
+      out += '\x1b[=' + flags + 'u';
     }
-    if (flags) return '\x1b[=' + flags + 'u';
-    if (dirty) return '\x1b[<999u';   // state was enabled then popped: clear any stale viewer stack
-    return '';
+    return out;
   }
   return { ingest, sequence, state: () => ({ stack: stack.slice(), flags, dirty }) };
 }

@@ -238,8 +238,8 @@ test('a snapshot attach carries Kitty keyboard state that lived only in the seed
   await new Promise(r => setTimeout(r, 80));
 
   const firstAll = Buffer.concat(firstWire).toString('latin1');
-  assert.match(firstAll, /\x1b\[=0u\x1b\[>1u/, 'first snapshot must paint the kitty stack');
-  assert.ok(firstAll.indexOf('\x1b[=0u\x1b[>1u') < firstAll.indexOf('KITTY_SCREEN_LINE'),
+  assert.match(firstAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/, 'first snapshot must paint the reset + kitty stack');
+  assert.ok(firstAll.indexOf('\x1b[<999u\x1b[=0u\x1b[>1u') < firstAll.indexOf('KITTY_SCREEN_LINE'),
     'kitty prefix precedes the serialized screen');
 
   // Live output after the seed carries no kitty bytes; a warm second attach must still learn the state.
@@ -251,8 +251,8 @@ test('a snapshot attach carries Kitty keyboard state that lived only in the seed
   const secondPainted = waitForWsText(second, /KITTY_SCREEN_LINE/, 'second viewer painted from warm snapshot');
   assert.match(await secondPainted, /KITTY_SCREEN_LINE/);
   const secondAll = Buffer.concat(secondWire).toString('latin1');
-  assert.match(secondAll, /\x1b\[=0u\x1b\[>1u/,
-    'warm snapshot must still carry kitty state from the model, not from live output');
+  assert.match(secondAll, /\x1b\[<999u\x1b\[=0u\x1b\[>1u/,
+    'warm snapshot must still carry the reset + kitty state from the model, not from live output');
   first.close();
   second.close();
   screenModel.dispose('sm-kitty');
