@@ -71,6 +71,7 @@ public class Win32InputTranslatorTests
             ("\x1b[65;30;97;1;2;1_", "\x1b" + "a"),    // Alt+a
             ("\x1b[13;28;13;1;16;1_", "\r"),          // Shift+Enter (stock terminals send CR)
             ("\x1b[32;57;32;1;8;1_", "\0"),           // Ctrl+Space (stock terminal NUL)
+            ("\x1b[32;57;32;1;8;3_", "\0\0\0"),       // Ctrl+Space repeated
         };
         foreach (var c in cases)
             Assert.AreEqual(c.Expected, Concat(FeedAll(c.Seq)), c.Seq);
@@ -98,22 +99,40 @@ public class Win32InputTranslatorTests
     }
 
     [TestMethod]
-    public void OversizedCsi_FlushesBoundedSplitAndNeverLeaksWin32Terminator()
+    public void OversizedCsi_IsDiscardedWithoutFlushingRawEscapePrefix()
     {
         var t = new Win32InputTranslator();
-        var chunks = new List<byte[]>();
-        chunks.AddRange(t.Feed(Encoding.UTF8.GetBytes("\x1b[")));
-        chunks.AddRange(t.Feed(Encoding.UTF8.GetBytes(new string('1', 300))));
-        Assert.IsFalse(t.HasPending, "an over-long prefix must not stay held forever");
-        Assert.IsTrue(chunks.Count >= 2, string.Join(",", chunks.Select(c => c.Length)));
-        Assert.AreEqual("\x1b[", Encoding.UTF8.GetString(chunks[0]));
-        var rest = chunks.Skip(1).SelectMany(c => c).ToArray();
-        Assert.AreEqual(300, rest.Length);
-        Assert.IsTrue(rest.All(b => b == (byte)'1'), "parameter bytes must arrive as text after the split");
+        Assert.AreEqual(0, t.Feed(Encoding.UTF8.GetBytes("\x1b[")).Count);
+        var overflow = t.Feed(Encoding.UTF8.GetBytes(new string('1', 300)));
+        Assert.AreEqual(0, overflow.Count,
+            "an over-long sequence must not flush ESC[ + params that a pipe could coalesce with a later _");
+        Assert.IsTrue(t.HasPending, "discard state still consumes the malformed sequence body");
+        // A late terminator is consumed by discard and never reaches the inner ConPTY.
+        Assert.AreEqual(0, t.Feed(Encoding.UTF8.GetBytes("_")).Count);
+        Assert.AreEqual("ok", Concat(t.Feed(Encoding.UTF8.GetBytes("ok"))));
+    }
 
-        // A late terminator is now plain text, not a win32 sequence for the inner ConPTY.
-        var tail = t.Feed(Encoding.UTF8.GetBytes("_"));
-        Assert.AreEqual("_", Concat(tail));
+    [TestMethod]
+    public void C0AndDelInsideCsi_CannotSmuggleAWin32Terminator()
+    {
+        foreach (var seq in new[] { "\x1b[\x7f_", "\x1b[27;1;27;1;0;1\x7f_", "\x1b[0\x00_" })
+        {
+            var chunks = FeedAll(seq);
+            Assert.AreEqual("", Concat(chunks), "smuggled win32 sequence survived: " + Convert.ToHexString(Encoding.UTF8.GetBytes(seq)));
+        }
+    }
+
+    [TestMethod]
+    public void SurrogatePair_DecodesToUtf8_andUnpairedSurrogatesAreDropped()
+    {
+        // WT sends U+1F600 as two win32 key events carrying the high then low UTF-16 surrogate.
+        var chunks = FeedAll("\x1b[0;0;55357;1;0;1_", "\x1b[0;0;56832;1;0;1_");
+        Assert.AreEqual("\U0001F600", Concat(chunks));
+
+        // An unpaired high surrogate is dropped when the next key is ordinary text.
+        Assert.AreEqual("a", Concat(FeedAll("\x1b[0;0;55357;1;0;1_", "\x1b[65;30;97;1;0;1_")));
+        // A lone low surrogate is dropped.
+        Assert.AreEqual("", Concat(FeedAll("\x1b[0;0;56832;1;0;1_")));
     }
 
     [TestMethod]
@@ -123,7 +142,7 @@ public class Win32InputTranslatorTests
         remote.Feed(Encoding.UTF8.GetBytes("\x1b["), fromRemote: true);
         Assert.IsTrue(remote.HasRemotePending);
         Assert.AreEqual(Win32InputTranslator.RemoteHoldMs, remote.PendingTimeoutMs);
-        Assert.AreEqual("\x1b[", Concat(remote.FlushRemotePending()));
+        Assert.AreEqual("", Concat(remote.FlushRemotePending()));
 
         var local = new Win32InputTranslator();
         local.Feed(Encoding.UTF8.GetBytes("\x1b[65;30;"), fromRemote: false);
@@ -155,7 +174,7 @@ public class Win32InputTranslatorTests
         var localMid = t2.Feed(Encoding.UTF8.GetBytes("a"), fromRemote: false);
         Assert.AreEqual("a", Concat(localMid));
         Assert.IsTrue(t2.HasRemotePending, "the local byte must not continue the remote CSI");
-        Assert.AreEqual("\x1b[", Concat(t2.FlushRemotePending()));
+        Assert.AreEqual("", Concat(t2.FlushRemotePending()));
     }
 
     [TestMethod]
@@ -183,18 +202,15 @@ public class Win32InputTranslatorTests
     }
 
     [TestMethod]
-    public void IncompleteLongCsi_FlushesShortPrefixThenRest()
+    public void IncompleteCsi_IsDroppedOnFlush_NoRawPrefixReachesTheInnerParser()
     {
-        // The inner ConPTY only flushes a short trailing ESC prefix at end-of-string; splitting the
-        // incomplete sequence lets the bytes reach the child promptly and prevents a late completion
-        // from forming a win32-input-mode sequence inside the parser.
+        // Emitting ESC [ would arm the inner ConPTY's CSI parser across reads, so a later '_' could
+        // complete a win32-input-mode sequence and latch permanently. An incomplete CSI is dropped.
         var t = new Win32InputTranslator();
         Assert.AreEqual(0, t.Feed(Encoding.UTF8.GetBytes("\x1b[1;2")).Count);
         var flushed = t.FlushPending();
-        Assert.AreEqual(2, flushed.Count);
-        Assert.AreEqual("\x1b[", Encoding.UTF8.GetString(flushed[0]));
-        Assert.AreEqual("1;2", Encoding.UTF8.GetString(flushed[1]));
-        Assert.AreEqual("\x1b[1;2", Concat(flushed));
+        Assert.AreEqual(0, Concat(flushed).Length);
+        Assert.IsFalse(t.HasPending);
     }
 
     [TestMethod]

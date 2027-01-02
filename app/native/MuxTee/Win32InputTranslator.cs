@@ -30,13 +30,16 @@ internal sealed class Win32InputTranslator
     // endless parameter stream cannot grow memory or hold receipt acks forever.
     public const int MaxPendingBytes = 256;
 
-    private enum State { Ground, Esc, Csi }
+    private enum State { Ground, Esc, Csi, CsiDiscard }
 
     private sealed class Channel
     {
         public State State = State.Ground;
         public readonly List<byte> Pending = new();
         public readonly List<byte> Run = new();
+        // A high surrogate from one win32 key event waits here for the next key event's low surrogate
+        // so a non-BMP character is UTF-8 encoded once instead of as two replacement characters.
+        public char PendingHigh = '\0';
     }
 
     private readonly Channel _local = new();
@@ -96,6 +99,7 @@ internal sealed class Win32InputTranslator
                 }
                 else
                 {
+                    c.PendingHigh = '\0';   // stale unpaired high surrogate is dropped
                     c.Run.Add(b);
                 }
                 continue;
@@ -120,6 +124,7 @@ internal sealed class Win32InputTranslator
                 else
                 {
                     // Two-byte escape (Alt+key) is not a CSI; keep it whole in one write.
+                    c.PendingHigh = '\0';
                     c.Run.AddRange(c.Pending);
                     c.Pending.Clear();
                     c.Run.Add(b);
@@ -128,15 +133,59 @@ internal sealed class Win32InputTranslator
                 continue;
             }
 
-            // State.Csi: accumulate parameter and intermediate bytes until a final byte.
+            if (c.State == State.CsiDiscard)
+            {
+                // Over-long sequence was dropped; consume its body so nothing can reach the inner
+                // ConPTY. A final byte, CAN/SUB, or ESC ends it; ESC is reprocessed as a fresh start.
+                if (b == Esc)
+                {
+                    c.State = State.Ground;
+                    i--;
+                }
+                else if (b == 0x18 || b == 0x1a || (b >= 0x40 && b <= 0x7e))
+                {
+                    c.State = State.Ground;
+                }
+                else if (b >= 0x80)
+                {
+                    c.State = State.Ground;
+                    i--;
+                }
+                continue;
+            }
+
+            // State.Csi: accumulate parameter, intermediate, and in-sequence C0/DEL bytes until a final
+            // byte. VT parsers ignore C0 controls (except CAN/SUB/ESC) and DEL without leaving CSI, so
+            // dropping out of CSI there would let a later '_' complete a smuggled win32 sequence.
+            bool c0 = b <= 0x1f || b == 0x7f;
+            if (c0)
+            {
+                if (b == 0x18 || b == 0x1a || b == Esc)
+                {
+                    c.Run.AddRange(c.Pending);
+                    c.Pending.Clear();
+                    c.State = State.Ground;
+                    if (b == Esc) i--;
+                    continue;
+                }
+                if (c.Pending.Count >= MaxPendingBytes)
+                {
+                    c.Pending.Clear();
+                    c.State = State.CsiDiscard;
+                    continue;
+                }
+                c.Pending.Add(b);
+                continue;
+            }
+
             bool param = b >= 0x30 && b <= 0x3f;
             bool intermediate = b >= 0x20 && b <= 0x2f;
             if (param || intermediate)
             {
                 if (c.Pending.Count >= MaxPendingBytes)
                 {
-                    FlushOverflow(output, c);
-                    i--;
+                    c.Pending.Clear();
+                    c.State = State.CsiDiscard;
                     continue;
                 }
                 c.Pending.Add(b);
@@ -150,8 +199,7 @@ internal sealed class Win32InputTranslator
                 {
                     // Never let a win32-input-mode sequence reach the inner ConPTY, valid or not.
                     FlushRun(output, c);
-                    var text = Translate(c.Pending);
-                    if (text.Length > 0) output.Add(Utf.EncodeChunk(text));
+                    EmitTranslated(output, c, Translate(c.Pending));
                 }
                 else
                 {
@@ -163,7 +211,8 @@ internal sealed class Win32InputTranslator
                 continue;
             }
 
-            // Byte outside CSI grammar: close the malformed sequence as-is, then reprocess this byte.
+            // Byte outside CSI grammar (e.g. >= 0x80): close the malformed sequence as-is, then
+            // reprocess this byte.
             c.Run.AddRange(c.Pending);
             c.Pending.Clear();
             c.State = State.Ground;
@@ -174,29 +223,11 @@ internal sealed class Win32InputTranslator
         return output;
     }
 
-    // Bounded framing: an over-long held CSI prefix is never kept growing. Emit the short "ESC [" as its
-    // own write (the inner ConPTY flushes that at end-of-string) and move the remaining bytes into the
-    // text run, so any later terminator arrives as plain text and cannot complete a win32 sequence.
-    private void FlushOverflow(List<byte[]> output, Channel c)
-    {
-        FlushRun(output, c);
-        if (c.Pending.Count >= 2 && c.Pending[0] == Esc && c.Pending[1] == (byte)'[')
-        {
-            output.Add(new[] { Esc, (byte)'[' });
-            c.Run.AddRange(c.Pending.GetRange(2, c.Pending.Count - 2));
-        }
-        else
-        {
-            c.Run.AddRange(c.Pending);
-        }
-        c.Pending.Clear();
-        c.State = State.Ground;
-    }
-
-    // Called after a short quiet period (or at shutdown) to release a held ESC/CSI prefix. A prefix
-    // longer than `ESC [` is split into `ESC [` and the rest: the inner ConPTY flushes the short prefix
-    // immediately, and the remaining bytes land as text, so a late continuation can never complete a
-    // win32-input-mode sequence inside it. The child still receives the same bytes, in order.
+    // Called after a short quiet period (or at shutdown) to release a held ESC/CSI prefix. A lone ESC
+    // is delivered as its own write. An incomplete CSI ("ESC [" plus params/intermediates) is DROPPED:
+    // writing ESC [ to the inner pipe would arm its CSI parser across reads, so a later '_' would complete
+    // a win32-input-mode sequence and permanently latch it; a partial CSI cannot be handed to the child
+    // safely through that parser.
     public List<byte[]> FlushLocalPending() => FlushChannel(_local);
     public List<byte[]> FlushRemotePending() => FlushChannel(_remote);
 
@@ -212,23 +243,17 @@ internal sealed class Win32InputTranslator
     {
         var output = new List<byte[]>();
         FlushRun(output, c);
+        c.PendingHigh = '\0';
         if (c.State == State.Ground) return output;
 
         var bytes = c.Pending.ToArray();
         c.Pending.Clear();
         c.State = State.Ground;
 
-        if (bytes.Length > 2 && bytes[0] == Esc && bytes[1] == (byte)'[')
-        {
-            output.Add(new[] { bytes[0], bytes[1] });
-            var rest = new byte[bytes.Length - 2];
-            Array.Copy(bytes, 2, rest, 0, rest.Length);
-            output.Add(rest);
-        }
-        else if (bytes.Length > 0)
-        {
+        if (bytes.Length >= 2 && bytes[0] == Esc && bytes[1] == (byte)'[')
+            return output;
+        if (bytes.Length > 0)
             output.Add(bytes);
-        }
         return output;
     }
 
@@ -237,6 +262,33 @@ internal sealed class Win32InputTranslator
         if (c.Run.Count == 0) return;
         output.Add(c.Run.ToArray());
         c.Run.Clear();
+    }
+
+    // Encode a translated key. WT sends a non-BMP character as two win32 sequences (high surrogate
+    // then low surrogate), so pair them before UTF-8 encoding; a stale unpaired surrogate is dropped
+    // rather than turning into U+FFFD replacement bytes.
+    private static void EmitTranslated(List<byte[]> output, Channel c, string text)
+    {
+        if (text.Length == 1)
+        {
+            char ch = text[0];
+            if (char.IsHighSurrogate(ch))
+            {
+                c.PendingHigh = ch;
+                return;
+            }
+            if (char.IsLowSurrogate(ch))
+            {
+                if (c.PendingHigh != '\0')
+                {
+                    output.Add(Utf.EncodeChunk(new string(new[] { c.PendingHigh, ch })));
+                    c.PendingHigh = '\0';
+                }
+                return;
+            }
+        }
+        c.PendingHigh = '\0';
+        if (text.Length > 0) output.Add(Utf.EncodeChunk(text));
     }
 
     // `sequence` is `ESC [ params _`. Translate the six fields the same way T2 translates a console
@@ -299,7 +351,12 @@ internal sealed class Win32InputTranslator
         if (vk == 0x20 && ch == ' ' && ctrl != 0
             && (ctrl & (KeyTranslator.LEFT_CTRL_PRESSED | KeyTranslator.RIGHT_CTRL_PRESSED)) != 0
             && (ctrl & (KeyTranslator.LEFT_ALT_PRESSED | KeyTranslator.RIGHT_ALT_PRESSED)) == 0)
-            return "\0";
+        {
+            if (repeat <= 1) return "\0";
+            var nul = new StringBuilder((int)repeat);
+            for (uint r = 0; r < repeat; r++) nul.Append('\0');
+            return nul.ToString();
+        }
 
         var text = KeyTranslator.ForKeyDown((ushort)vk, ch, ctrl);
         if (text.Length == 0) return string.Empty;

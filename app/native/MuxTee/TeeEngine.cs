@@ -512,6 +512,10 @@ internal sealed class TeeEngine : IDisposable
     // before it is flushed as ordinary input. Remote partials flush fast (reviewer requirement); local
     // fragments wait a little longer; the absolute deadline bounds both under a continuous byte stream.
     private const int MaxPendingHoldMs = 250;
+    // A split ESC / "ESC [" write is separated from its continuation by a short pause so the inner
+    // ConPTY's reader sees the short prefix as its own read and flushes it; back-to-back byte-pipe
+    // writes can otherwise coalesce into one read and defeat the split.
+    private const int SplitWritePaceMs = 3;
 
     private void InputWriterLoop()
     {
@@ -562,8 +566,7 @@ internal sealed class TeeEngine : IDisposable
 
                 try
                 {
-                    foreach (var chunk in translator.Feed(item.Data, item.FromRemote))
-                        if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
+                    WritePending(translator.Feed(item.Data, item.FromRemote));
                 }
                 catch
                 {
@@ -624,8 +627,13 @@ internal sealed class TeeEngine : IDisposable
 
     private void WritePending(List<byte[]> chunks)
     {
-        foreach (var chunk in chunks)
+        for (int i = 0; i < chunks.Count; i++)
+        {
+            var chunk = chunks[i];
             if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
+            if (i + 1 < chunks.Count && chunk.Length <= 2 && chunk.Length > 0 && chunk[0] == 0x1b)
+                System.Threading.Thread.Sleep(SplitWritePaceMs);
+        }
     }
 
     private void NotifyDeferred(List<InputItem> items, bool ok)

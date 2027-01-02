@@ -415,10 +415,26 @@ while True:
             Assert.IsTrue(WaitForLine("CH 78", 3000),
                 "the next link byte did not arrive cleanly after ESC: " + Snippet(ReadLog()));
 
-            // A remote partial CSI must still arrive promptly after the fix (it is flushed, not held).
-            link.SendInput(Encoding.UTF8.GetBytes("\x1b["));
-            Assert.IsTrue(WaitForLine("CH 5b", 3000),
-                "remote partial ESC [ did not arrive after a win32-input-mode key: " + Snippet(ReadLog()));
+            // A remote incomplete CSI is dropped on timeout (writing ESC[ would arm the inner ConPTY's
+            // CSI parser so a later '_' could complete a win32-input-mode sequence and latch). A
+            // prefixed partial then '_' must not latch: the '_' arrives as text and the next lone ESC
+            // still reaches the child promptly.
+            var escBefore = CountOf(ReadLog(), "CH 1b");
+            link.SendInput(Encoding.UTF8.GetBytes("y\x1b[1;2"));
+            Assert.IsTrue(WaitForLine("CH 79", 3000),
+                "the byte before a partial CSI did not arrive: " + Snippet(ReadLog()));
+            link.SendInput(Encoding.UTF8.GetBytes("_"));
+            Assert.IsTrue(WaitForLine("CH 5f", 3000),
+                "the text after a dropped partial CSI did not arrive: " + Snippet(ReadLog()));
+            link.SendInput(new byte[] { 0x1b });
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool secondEsc = false;
+            while (sw.ElapsedMilliseconds < 3000)
+            {
+                if (CountOf(ReadLog(), "CH 1b") >= escBefore + 1) { secondEsc = true; break; }
+                System.Threading.Thread.Sleep(25);
+            }
+            Assert.IsTrue(secondEsc, "a later lone ESC was held after a prefixed partial CSI: " + Snippet(ReadLog()));
         }
         finally
         {

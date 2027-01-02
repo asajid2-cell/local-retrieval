@@ -44,7 +44,8 @@ internal sealed class InputQueue
 
     public bool Enqueue(byte[] chunk) => EnqueueCore(chunk, null, 0, false);
 
-    // `rid` is the sender's receipt id. A local keystroke passes null and owes nobody an answer.
+    // `rid` is the sender's receipt id. These rid-bearing overloads are the relay path and always mark
+    // the item remote; local console keys use Enqueue(byte[]) and never owe an answer.
     public bool Enqueue(byte[] chunk, string? rid) => EnqueueCore(chunk, rid, 0, true);
 
     public bool Enqueue(byte[] chunk, string? rid, long receiptToken)
