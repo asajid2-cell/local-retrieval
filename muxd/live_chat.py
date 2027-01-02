@@ -1199,6 +1199,8 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
         return {"events": [], "startOffset": 0, "endOffset": 0, "hasOlder": False, "reset": True}
     raw_start = max(0, size - max_bytes)
     skipped = None
+    partial_gap = None
+    partial_msg = None
     start = _line_start_at_or_before(path, raw_start)
     if start is None:
         # The line containing raw_start is larger than the bounded backward scan. Start at raw_start,
@@ -1217,13 +1219,33 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
         end_offset = start + consumed
     else:
         # Grow back to the start of an assistant streaming message run so coalescing never sees only
-        # a suffix of one message at a page edge.
-        run_start = _assistant_run_start_before(path, start, size=size)
-        if run_start < start:
-            start = run_start
+        # a suffix of one message at a page edge. If the run start is beyond the bounded walk-back,
+        # drop the unverifiable leading suffix and show an explicit gap: never present it as a full message.
+        partial_start = start
+        if start > 0:
+            run_start = _validated_assistant_run_start(path, start, size=size)
+            if run_start is not None and run_start < start:
+                start = run_start
+            elif run_start is None:
+                first_line, _n = _read_line_at(path, partial_start, size)
+                info = _assistant_record_info(first_line) if first_line is not None else None
+                if info:
+                    partial_msg = info[1]
         chunk = _read_at(path, start, size - start)
         entries, consumed = _split_complete_lines(chunk, start)
         end_offset = start + consumed
+        if partial_msg:
+            drop = 0
+            while drop < len(entries):
+                info = _assistant_record_info(entries[drop][1])
+                if not info or info[1] != partial_msg:
+                    break
+                drop += 1
+            if drop:
+                drop_to = entries[drop][0] if drop < len(entries) else end_offset
+                partial_gap = (_gap_event(partial_start, drop_to - partial_start, "partial/message"),
+                               partial_start, drop_to)
+                entries = entries[drop:]
     deferred_start = _should_defer_trailing_run(entries)
     progressive = []
     if deferred_start is not None:
@@ -1247,6 +1269,8 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
     if skipped:
         normalized.insert(0, (_gap_event(skipped[0], skipped[1] - skipped[0], "partial/oversized"),
                               skipped[0], skipped[1]))
+    if partial_gap:
+        normalized.insert(0, partial_gap)
     all_entries = normalized + progressive
     all_entries.sort(key=lambda row: (row[1], row[2]))
     all_entries = _trim_events_by_line(all_entries, max_events, keep_tail=True)
@@ -1329,6 +1353,28 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
     size = int(size)
     if after < 0 or after > size:
         return None  # caller resets to a fresh tail
+    snaps = _ASSIST_RUNS.get((str(stream_key), str(file_id or "")))
+    state = snaps.get(int(after)) if snaps else None
+    if after > 0:
+        first_line, _next_line = _read_line_at(path, after, size)
+        first_info = _assistant_record_info(first_line) if first_line is not None else None
+        state_valid = bool(state is not None and first_info and first_info[1] == state.get("message_id"))
+        if not state_valid and first_info:
+            run_start = _validated_assistant_run_start(path, after, size=size)
+            if run_start is not None and run_start < after:
+                # A continuation cursor without its checkpoint: rebuild from the validated start of this
+                # run instead of normalizing a suffix as if it were the complete message.
+                rebuilt = _read_after(path, stream_key, run_start, max_bytes=max_bytes,
+                                       max_events=max_events, size=size, file_id=file_id)
+                if rebuilt is not None:
+                    rebuilt["recoveredFromRunStart"] = int(run_start)
+                    return rebuilt
+                return None
+            if run_start is None:
+                # The line is an assistant record but its run start is outside the bounded walk-back
+                # (or the line itself is unreadable): refuse to present a suffix as a complete event.
+                return None
+            # run_start == after: a new assistant run, not a continuation.
     pos = after
     raw_entries = []
     gap_tuples = []
@@ -1384,8 +1430,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
     hit_cap = (pos - after) >= hard_cap
     tool_names = _TOOL_NAMES.setdefault(stream_key, {})
     progressive = []
-    snaps = _ASSIST_RUNS.get((str(stream_key), str(file_id or "")))
-    state = snaps.get(int(after)) if snaps else None
+    run_key = (str(stream_key), str(file_id or ""))
     if state is not None and raw_entries:
         info0 = _assistant_record_info(raw_entries[0][1])
         if (info0 and info0[1] == state.get("message_id")
@@ -1413,7 +1458,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
             raw_entries = raw_entries[j:]
             if not complete and not raw_entries:
                 builder["next_offset"] = consumed_end
-                _store_run_checkpoint(snaps, consumed_end, builder)
+                _store_run_checkpoint(run_key, consumed_end, builder)
     deferred_start = None
     if raw_entries:
         deferred_start = _should_defer_trailing_run(raw_entries)
@@ -1441,8 +1486,7 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                         _assistant_builder_events(builder, tool_names), deferred_start, pos
                     )
                     progressive.extend((ev, deferred_start, pos) for ev in events)
-                    snaps2 = _assist_checkpoints(stream_key, file_id)
-                    _store_run_checkpoint(snaps2, pos, builder)
+                    _store_run_checkpoint(run_key, pos, builder)
                     raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
                     deferred_start = None
                 else:
@@ -1546,6 +1590,59 @@ def _assistant_run_start_before(path, start, max_back=MAX_RUN_BACK_BYTES, size=N
     return current
 
 
+def _previous_line_start(path, line_start, limit=MAX_LINE_SCAN_BYTES):
+    """Start of the line immediately before `line_start` (which must be a line start), or None when
+    that previous line exceeds the bounded backward scan."""
+    if line_start <= 0:
+        return None
+    end = int(line_start) - 1  # the newline terminating the previous line
+    lower = max(0, end - limit)
+    scan = end
+    while scan > lower:
+        base = max(lower, scan - 65536)
+        data = _read_at(path, base, scan - base)
+        idx = data.rfind(b"\n")
+        if idx >= 0:
+            return base + idx + 1
+        scan = base
+    if lower == 0:
+        return 0
+    return None
+
+
+def _validated_assistant_run_start(path, start, max_back=None, size=None):
+    """Walk back to the first record of the assistant message containing `start`, or None when that
+    boundary is beyond max_back (or a line cannot be read). Never returns an unvalidated partial start."""
+    if start <= 0:
+        return None
+    if max_back is None:
+        max_back = MAX_RUN_BACK_BYTES
+    if size is None:
+        size = os.path.getsize(path)
+    size = int(size)
+    line, _next = _read_line_at(path, start, size)
+    info = _assistant_record_info(line) if line is not None else None
+    if not info:
+        return None
+    message_id = info[1]
+    current = int(start)
+    while current > 0:
+        prev_start = _previous_line_start(path, current)
+        if prev_start is None or prev_start >= current:
+            return None
+        if int(start) - prev_start > max_back:
+            return None
+        prev_line, _n = _read_line_at(path, prev_start, size)
+        if prev_line is None:
+            return None
+        info2 = _assistant_record_info(prev_line)
+        if info2 and info2[1] == message_id:
+            current = prev_start
+            continue
+        return current
+    return 0
+
+
 def _read_before(path, stream_key, before, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None):
     if size is None:
         size = os.path.getsize(path)
@@ -1620,36 +1717,94 @@ def _cursor_anchor(path, offset, size=None):
 _STREAM_SEEN = {}  # streamKey -> {fileId, size, mtime_ns} for same-size in-place rewrite detection
 _OVERSIZED_SKIP = {}  # (streamKey, fileId, lineStart) -> resumable scan cursor while skipping a huge line
 _ASSIST_RUNS = {}  # (streamKey, fileId) -> {nextOffset: immutable builder checkpoint}
+_ASSIST_RUN_BYTES = {}  # (streamKey, fileId) -> {nextOffset: retained bytes}
+_ASSIST_RUN_TOTAL_BYTES = 0
 MAX_RUN_CHECKPOINTS = 32
+MAX_RUN_CHECKPOINT_BYTES = 4 * 1024 * 1024   # retained bytes for one (stream,file) key
+MAX_RUN_RETAINED_BYTES = 16 * 1024 * 1024    # retained bytes across all keys
 
 
-def _assist_checkpoints(stream_key, file_id):
-    """Per-(stream,file) cursor->builder checkpoints. Never shared across streams or files and never
-    mutated in place, so a retried cursor or a second viewer can replay from its own prefix."""
-    key = (str(stream_key or ""), str(file_id or ""))
+def _checkpoint_size(snap):
+    try:
+        return len(json.dumps(snap, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "replace"))
+    except Exception:
+        try:
+            return len(str(snap).encode("utf-8", "replace"))
+        except Exception:
+            return 0
+
+
+def _drop_run_checkpoint(key, offset):
+    global _ASSIST_RUN_TOTAL_BYTES
     snaps = _ASSIST_RUNS.get(key)
-    if snaps is None:
-        if len(_ASSIST_RUNS) >= 256:
-            _ASSIST_RUNS.pop(next(iter(_ASSIST_RUNS)))
-        snaps = {}
-        _ASSIST_RUNS[key] = snaps
-    return snaps
+    if not snaps or offset not in snaps:
+        return
+    snaps.pop(offset, None)
+    sizes = _ASSIST_RUN_BYTES.get(key) or {}
+    old = int(sizes.pop(offset, 0) or 0)
+    _ASSIST_RUN_TOTAL_BYTES = max(0, _ASSIST_RUN_TOTAL_BYTES - old)
+    if not snaps:
+        _ASSIST_RUNS.pop(key, None)
+        _ASSIST_RUN_BYTES.pop(key, None)
+    elif not sizes:
+        _ASSIST_RUN_BYTES.pop(key, None)
 
 
-def _store_run_checkpoint(snaps, offset, builder):
-    while len(snaps) >= MAX_RUN_CHECKPOINTS:
-        snaps.pop(next(iter(snaps)))
+def _store_run_checkpoint(key, offset, builder):
+    """Store an immutable checkpoint bounded by count AND retained bytes, across keys.
+
+    Eviction never fabricates continuity: a missing checkpoint is handled by _read_after rebuilding
+    from a validated run start or returning an explicit reset/gap.
+    """
+    global _ASSIST_RUN_TOTAL_BYTES
+    key = (str(key[0] or ""), str(key[1] or ""))
     snap = copy.deepcopy(builder)
     snap.pop("tool_names", None)
     snap["next_offset"] = int(offset)
+    size = _checkpoint_size(snap)
+    if size <= 0 or size > MAX_RUN_CHECKPOINT_BYTES:
+        return None
+    snaps = _ASSIST_RUNS.setdefault(key, {})
+    sizes = _ASSIST_RUN_BYTES.setdefault(key, {})
+    if offset in snaps:
+        old = int(sizes.get(offset, 0) or 0)
+        _ASSIST_RUN_TOTAL_BYTES = max(0, _ASSIST_RUN_TOTAL_BYTES - old)
+        sizes.pop(offset, None)
     snaps[int(offset)] = snap
+    sizes[int(offset)] = size
+    _ASSIST_RUN_TOTAL_BYTES += size
+    while snaps and (len(snaps) > MAX_RUN_CHECKPOINTS or sum(sizes.values()) > MAX_RUN_CHECKPOINT_BYTES):
+        first = next(iter(snaps))
+        _drop_run_checkpoint(key, first)
+        snaps = _ASSIST_RUNS.get(key) or {}
+        sizes = _ASSIST_RUN_BYTES.get(key) or {}
+    while _ASSIST_RUN_TOTAL_BYTES > MAX_RUN_RETAINED_BYTES:
+        dropped = False
+        for k2, s2 in list(_ASSIST_RUNS.items()):
+            if s2:
+                _drop_run_checkpoint(k2, next(iter(s2)))
+                dropped = True
+                break
+        if not dropped:
+            break
     return snap
 
 
+def _clear_file_helpers(stream_key, file_id):
+    """Invalidate resumable skip/run state for one stream generation (not other viewers' files/leaves)."""
+    key = (str(stream_key or ""), str(file_id or ""))
+    for off in list((_ASSIST_RUNS.get(key) or {}).keys()):
+        _drop_run_checkpoint(key, off)
+    for sk in [k for k in _OVERSIZED_SKIP if k and k[0] == stream_key and k[1] == file_id]:
+        _OVERSIZED_SKIP.pop(sk, None)
+
+
 def _clear_stream_helpers(stream_key):
-    """Invalidate resumable skip/run state for a stream on any generation/rewrite reset."""
-    for key in [k for k in _ASSIST_RUNS if k and k[0] == stream_key]:
-        _ASSIST_RUNS.pop(key, None)
+    """Invalidate every resumable helper for a stream (kept for explicit rewrite/truncation resets)."""
+    for k in list(_ASSIST_RUNS.keys()):
+        if k and k[0] == stream_key:
+            for off in list(_ASSIST_RUNS[k].keys()):
+                _drop_run_checkpoint(k, off)
     for key in [k for k in _OVERSIZED_SKIP if k and k[0] == stream_key]:
         _OVERSIZED_SKIP.pop(key, None)
 
@@ -1722,8 +1877,13 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
     }
 
     def finish(page, reset, reason=""):
-        if reset and reason != "initial":
-            _clear_stream_helpers(stream_key)
+        if reset and reason not in ("initial", "leaf-changed"):
+            if reason == "file-changed" and client_gen:
+                # The client cursor belonged to the old file; never discard the destination file's
+                # checkpoints another viewer may be using right now.
+                _clear_file_helpers(stream_key, client_gen)
+            else:
+                _clear_file_helpers(stream_key, file_id)
         base.update(page)
         base["reset"] = bool(reset)
         if reset:
@@ -1772,7 +1932,10 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
 # ---- test aid ------------------------------------------------------------------------------------
 
 def reset_caches():
+    global _ASSIST_RUN_TOTAL_BYTES
     _TOOL_NAMES.clear()
     _STREAM_SEEN.clear()
     _OVERSIZED_SKIP.clear()
     _ASSIST_RUNS.clear()
+    _ASSIST_RUN_BYTES.clear()
+    _ASSIST_RUN_TOTAL_BYTES = 0

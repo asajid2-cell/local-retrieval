@@ -382,6 +382,69 @@ class ResolverAndHandleTests(unittest.TestCase):
         self.assertEqual([e["text"] for e in switched["events"]], ["root operator prompt"])
         self.assertEqual(switched["resetReason"] != "initial", True)
 
+    def test_leaf_changed_reset_from_other_viewer_keeps_destination_checkpoint(self):
+        first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(first["ok"])
+        leaf_key, leaf_gen = first["streamKey"], first["fileId"]
+        chunks = []
+        with open(self.leaf_path, "ab") as fh:
+            for i in range(160):
+                piece = ("L%03d-" % i) + "q" * 8000
+                chunks.append(piece)
+                rec = {"type": "assistant", "uuid": "u-leaf-big-" + str(i),
+                       "timestamp": "2027-01-02T00:00:00Z",
+                       "message": {"id": "msg_leaf_big", "role": "assistant",
+                                   "content": [{"type": "text", "text": piece}],
+                                   "stop_reason": None}}
+                fh.write((json.dumps(rec) + "\n").encode())
+        p_a1 = live_chat.handle_request("tab-2bf8", 11256,
+                                       {"key": leaf_key, "gen": leaf_gen, "sig": first["endAnchor"],
+                                        "after": first["endOffset"]},
+                                       config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(p_a1["ok"])
+        self.assertFalse(p_a1["reset"])
+        cursor_a = p_a1["endOffset"]
+        self.assertGreater(cursor_a, first["endOffset"])
+        self.assertLess(cursor_a, os.path.getsize(self.leaf_path))
+        self.assertTrue(live_chat._ASSIST_RUNS.get((leaf_key, leaf_gen)),
+                        "viewer A's progressive checkpoint was stored")
+        # Viewer B is on the root leaf, then switches to this leaf with a stale root cursor.
+        self._set_viewer(self.root_sid, updated="2027-01-02T00:00:01Z")
+        b_root = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(b_root["ok"])
+        self._set_viewer(self.leaf_sid, updated="2027-01-02T00:00:02Z")
+        b_switch = live_chat.handle_request(
+            "tab-2bf8", 11256,
+            {"key": b_root["streamKey"], "gen": b_root["fileId"], "sig": b_root["endAnchor"],
+             "after": b_root["endOffset"]},
+            config_home=self.cfg, descendants={self.gw_pid},
+        )
+        self.assertTrue(b_switch["ok"])
+        self.assertTrue(b_switch["reset"])
+        self.assertEqual(b_switch["resetReason"], "leaf-changed")
+        self.assertEqual(b_switch["streamKey"], leaf_key)
+        self.assertTrue(live_chat._ASSIST_RUNS.get((leaf_key, leaf_gen)),
+                        "leaf-changed reset from another viewer must not clear destination checkpoints")
+        # Viewer A continues seamlessly and gets the full coalesced text, not a suffix.
+        with open(self.leaf_path, "ab") as fh:
+            final = {"type": "assistant", "uuid": "u-leaf-big-final",
+                     "timestamp": "2027-01-02T00:01:00Z",
+                     "message": {"id": "msg_leaf_big", "role": "assistant",
+                                 "content": [{"type": "text", "text": "Lfinal"}],
+                                 "stop_reason": "end_turn"}}
+            chunks.append("Lfinal")
+            fh.write((json.dumps(final) + "\n").encode())
+        p_a2 = live_chat.handle_request("tab-2bf8", 11256,
+                                       {"key": leaf_key, "gen": leaf_gen, "sig": p_a1["endAnchor"],
+                                        "after": cursor_a},
+                                       config_home=self.cfg, descendants={self.gw_pid})
+        self.assertTrue(p_a2["ok"])
+        self.assertFalse(p_a2["reset"])
+        ev = [e for e in p_a2["events"] if e.get("id") == "msg:msg_leaf_big#text:0"]
+        self.assertTrue(ev)
+        self.assertEqual(ev[-1]["text"], live_chat._clean_text("".join(chunks)))
+        self.assertEqual(p_a2["endOffset"], os.path.getsize(self.leaf_path))
+
     def test_size_snapshot_ignores_concurrent_append_and_keeps_cursor_anchor(self):
         first = live_chat.handle_request("tab-2bf8", 11256, {}, config_home=self.cfg, descendants={self.gw_pid})
         self.assertTrue(first["ok"])
@@ -1080,6 +1143,166 @@ class StreamingRevisionTests(unittest.TestCase):
         finally:
             live_chat.MAX_RECORD_BYTES = old_record
             live_chat.MAX_LINE_SCAN_BYTES = old_scan
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+
+class CheckpointRecoveryTests(unittest.TestCase):
+    def _assistant(self, mid, text, stop=None):
+        return {"type": "assistant", "uuid": "u-" + mid + "-" + str(len(text)),
+                "timestamp": "2027-01-01T10:00:00Z",
+                "message": {"id": mid, "role": "assistant",
+                            "content": [{"type": "text", "text": text}],
+                            "stop_reason": stop}}
+
+    def test_restarted_mid_run_without_checkpoint_rebuilds_full_prefix_not_suffix(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            chunks = []
+            with open(path, "wb") as fh:
+                for i in range(80):
+                    piece = ("r%03d-" % i) + "x" * 900
+                    chunks.append(piece)
+                    fh.write((json.dumps(self._assistant("msg_rebuild_C", piece)) + "\n").encode())
+            p1 = live_chat._read_after(path, "rebuild|k", 0, max_bytes=5000, max_events=500, file_id="fA")
+            cursor1 = p1["endOffset"]
+            self.assertGreater(cursor1, 0)
+            self.assertLess(cursor1, os.path.getsize(path))
+            # Simulate a muxd restart/eviction losing every checkpoint while the cursor is mid-run.
+            live_chat._drop_run_checkpoint(("rebuild|k", "fA"), cursor1)
+            with open(path, "ab") as fh:
+                for i in range(80, 90):
+                    piece = ("r%03d-" % i) + "x" * 900
+                    chunks.append(piece)
+                    stop = "end_turn" if i == 89 else None
+                    fh.write((json.dumps(self._assistant("msg_rebuild_C", piece, stop)) + "\n").encode())
+            p2 = live_chat._read_after(path, "rebuild|k", cursor1, max_bytes=5000, max_events=500,
+                                       file_id="fA")
+            self.assertIsNotNone(p2)
+            self.assertEqual(p2.get("recoveredFromRunStart"), 0)
+            ev = [e for e in p2["events"] if e.get("id") == "msg:msg_rebuild_C#text:0"]
+            self.assertTrue(ev, "rebuilt revision emitted under the same stable id")
+            self.assertTrue(ev[-1]["text"].startswith("r000-"),
+                            "recovery starts at the validated run start, not at the suffix cursor")
+            self.assertFalse(ev[-1]["text"].startswith("r02"), "suffix was not mistaken for a full message")
+            full_text = live_chat._clean_text("".join(chunks))
+            latest = ev[-1]["text"]
+            cursor = p2["endOffset"]
+            for _ in range(20):
+                if latest == full_text:
+                    break
+                nxt = live_chat._read_after(path, "rebuild|k", cursor, max_bytes=5000, max_events=500,
+                                            file_id="fA")
+                self.assertIsNotNone(nxt)
+                evn = [e for e in nxt["events"] if e.get("id") == "msg:msg_rebuild_C#text:0"]
+                if evn:
+                    latest = evn[-1]["text"]
+                self.assertGreaterEqual(nxt["endOffset"], cursor)
+                cursor = nxt["endOffset"]
+            self.assertEqual(latest, full_text, "continuation after recovery reconstructs the complete run")
+        finally:
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_evicted_checkpoint_by_count_recovers_from_run_start(self):
+        live_chat.reset_caches()
+        old_max = live_chat.MAX_RUN_CHECKPOINTS
+        live_chat.MAX_RUN_CHECKPOINTS = 1
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            chunks = []
+            with open(path, "wb") as fh:
+                for i in range(160):
+                    piece = ("e%03d-" % i) + "y" * 800
+                    chunks.append(piece)
+                    fh.write((json.dumps(self._assistant("msg_evict_C", piece)) + "\n").encode())
+            p1 = live_chat._read_after(path, "evict|k", 0, max_bytes=5000, max_events=500, file_id="fE")
+            cursor1 = p1["endOffset"]
+            self.assertGreater(cursor1, 0)
+            self.assertLess(cursor1, os.path.getsize(path))
+            # Force another checkpoint at the next cursor; the count bound evicts cursor1's checkpoint.
+            p2 = live_chat._read_after(path, "evict|k", cursor1, max_bytes=5000, max_events=500, file_id="fE")
+            self.assertGreater(p2["endOffset"], cursor1)
+            self.assertNotIn(cursor1, live_chat._ASSIST_RUNS.get(("evict|k", "fE"), {}))
+            with open(path, "ab") as fh:
+                stop = self._assistant("msg_evict_C", "e160-final", "end_turn")
+                chunks.append("e160-final")
+                fh.write((json.dumps(stop) + "\n").encode())
+            # A lost response retried at the evicted cursor rebuilds from the validated start.
+            retried = live_chat._read_after(path, "evict|k", cursor1, max_bytes=300000, max_events=500,
+                                            file_id="fE")
+            self.assertEqual(retried.get("recoveredFromRunStart"), 0)
+            ev = [e for e in retried["events"] if e.get("id") == "msg:msg_evict_C#text:0"]
+            self.assertEqual(ev[-1]["text"], live_chat._clean_text("".join(chunks)))
+        finally:
+            live_chat.MAX_RUN_CHECKPOINTS = old_max
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_retained_checkpoint_bytes_are_bounded_and_oversized_snapshots_dropped(self):
+        live_chat.reset_caches()
+        old_key = live_chat.MAX_RUN_CHECKPOINT_BYTES
+        old_total = live_chat.MAX_RUN_RETAINED_BYTES
+        live_chat.MAX_RUN_CHECKPOINT_BYTES = 5000
+        live_chat.MAX_RUN_RETAINED_BYTES = 7000
+        try:
+            key = ("bytes|k", "fB")
+            builder = {"message_id": "msg_bytes", "ts": "", "think_segments": [],
+                       "text_segments": ["x" * 2000], "items": [], "tool_ordinal": 0}
+            for i in range(10):
+                live_chat._store_run_checkpoint(key, i * 100, builder)
+                self.assertLessEqual(live_chat._ASSIST_RUN_TOTAL_BYTES, live_chat.MAX_RUN_RETAINED_BYTES)
+                self.assertLessEqual(sum(live_chat._ASSIST_RUN_BYTES.get(key, {}).values()),
+                                     live_chat.MAX_RUN_CHECKPOINT_BYTES)
+            snaps = live_chat._ASSIST_RUNS.get(key, {})
+            self.assertGreater(len(snaps), 0)
+            self.assertLess(len(snaps), 10, "old checkpoints evicted under byte pressure")
+            kept = set(snaps.keys())
+            self.assertIn(900, kept, "newest checkpoint retained")
+            # A snapshot larger than the per-key budget is never retained.
+            huge = {"message_id": "msg_huge_bytes", "ts": "", "think_segments": [],
+                    "text_segments": ["z" * 6000], "items": [], "tool_ordinal": 0}
+            self.assertIsNone(live_chat._store_run_checkpoint(key, 999, huge))
+            self.assertNotIn(999, live_chat._ASSIST_RUNS.get(key, {}))
+        finally:
+            live_chat.MAX_RUN_CHECKPOINT_BYTES = old_key
+            live_chat.MAX_RUN_RETAINED_BYTES = old_total
+            live_chat.reset_caches()
+
+    def test_unvalidated_partial_run_is_gap_or_reset_never_a_complete_suffix(self):
+        live_chat.reset_caches()
+        old_back = live_chat.MAX_RUN_BACK_BYTES
+        live_chat.MAX_RUN_BACK_BYTES = 600
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            lines = []
+            with open(path, "wb") as fh:
+                for i in range(12):
+                    piece = ("p%02d-" % i) + "u" * 220
+                    rec = json.dumps(self._assistant("msg_partial_C", piece)) + "\n"
+                    lines.append((fh.tell(), rec.encode()))
+                    fh.write(rec.encode())
+            # Cursor at a mid-run record with no checkpoint and the run start beyond walk-back.
+            cursor_mid = lines[8][0]
+            self.assertIsNone(live_chat._read_after(path, "partial|k", cursor_mid, max_bytes=5000,
+                                                   max_events=500, file_id="fP"),
+                              "no suffix event is emitted when the run start cannot be validated")
+            # Tail that starts mid-run also shows a gap instead of a suffix assistant message.
+            tail = live_chat._read_tail(path, "partial|k", max_bytes=3000)
+            self.assertTrue(any(e.get("kind") == "gap" for e in tail["events"]),
+                            "unvalidatable leading suffix is reported as a gap: " + json.dumps(tail["events"])[:300])
+            self.assertFalse(any(e.get("id") == "msg:msg_partial_C#text:0" and e.get("role") == "assistant"
+                                 for e in tail["events"]),
+                             "suffix is not rendered as a complete assistant event")
+        finally:
+            live_chat.MAX_RUN_BACK_BYTES = old_back
             live_chat.reset_caches()
             try: os.remove(path)
             except OSError: pass
