@@ -371,7 +371,73 @@ if (TEST_MODE && TEST_PC_BASE) {
   });
 }
 
-app.use(express.static(__dirname + '/public', {
+// THE BUILD STAMP IN index.html IS THE ONE VERSION FOR EVERY LOCAL SCRIPT IT SERVES. The pages are
+// no-store, but a browser may still reuse a cached chats.js/picker.js/reader.js URL for hours after a
+// deploy. Versioning every local script URL with the current stamp turns a new deploy into a new URL,
+// so a warm tab cannot run an old module against a new page. All public HTML pages are pre-rendered
+// once at startup from this same stamp; vendored files stay untouched (pinned). Local CSS is not
+// versioned here (there are none outside vendor/ today; extend the same way if one is added).
+const PUBLIC_DIR = path.join(__dirname, 'public');
+function readPublicBuildStamp() {
+  const page = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+  const match = /window\.__muxBuild\s*=\s*'([^']+)'/.exec(page);
+  if (!match || !match[1]) throw new Error('relay/public/index.html must declare window.__muxBuild');
+  return match[1];
+}
+const PUBLIC_BUILD_STAMP = readPublicBuildStamp();
+function addVersionParam(src, version) {
+  if (!src || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) return src;
+  const hashIdx = src.indexOf('#');
+  const base = hashIdx === -1 ? src : src.slice(0, hashIdx);
+  const fragment = hashIdx === -1 ? '' : src.slice(hashIdx);
+  const queryIdx = base.indexOf('?');
+  const pathPart = queryIdx === -1 ? base : base.slice(0, queryIdx);
+  if (/(?:^|\/)vendor\//i.test(pathPart)) return src;
+  const query = queryIdx === -1 ? '' : base.slice(queryIdx + 1);
+  if (/(?:^|&)v=/.test(query)) return src;
+  const separator = queryIdx === -1 ? '?' : (base.endsWith('?') || base.endsWith('&') ? '' : '&');
+  return base + separator + 'v=' + version + fragment;
+}
+function versionLocalScriptUrls(html, stamp = PUBLIC_BUILD_STAMP) {
+  const version = encodeURIComponent(stamp);
+  // Walk real script elements only; HTML comments and inline script bodies (including document.write
+  // strings) are consumed as whole matches and never rewritten.
+  return html.replace(/<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, body) => {
+    if (attrs === undefined) return full;
+    const srcMatch = /(^|\s)(src\s*=\s*)(["'])([^"']+)\3/i.exec(attrs);
+    if (!srcMatch) return full;
+    const versioned = addVersionParam(srcMatch[4], version);
+    if (versioned === srcMatch[4]) return full;
+    const rebuiltSrc = `${srcMatch[1]}${srcMatch[2]}${srcMatch[3]}${versioned}${srcMatch[3]}`;
+    const attrsWithVersion = attrs.slice(0, srcMatch.index) + rebuiltSrc + attrs.slice(srcMatch.index + srcMatch[0].length);
+    return `<script${attrsWithVersion}>${body}</script>`;
+  });
+}
+function renderPublicHtmlPages(stamp) {
+  const pages = new Map();
+  const names = fs.readdirSync(PUBLIC_DIR).filter(name => name.endsWith('.html')).sort();
+  for (const name of names) {
+    const rendered = Buffer.from(versionLocalScriptUrls(fs.readFileSync(path.join(PUBLIC_DIR, name), 'utf8'), stamp), 'utf8');
+    pages.set('/' + name, rendered);
+    if (name === 'index.html') pages.set('/', rendered);
+  }
+  return pages;
+}
+const PUBLIC_HTML_PAGES = renderPublicHtmlPages(PUBLIC_BUILD_STAMP);
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const body = PUBLIC_HTML_PAGES.get(req.path || '/');
+  if (!body) return next();
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Length', String(body.length));
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  if (req.method === 'HEAD') return res.end();
+  res.end(body);
+});
+
+app.use(express.static(PUBLIC_DIR, {
   setHeaders(res, filePath) {
     const p = String(filePath || '');
     if (p.endsWith('.html')) {
@@ -382,10 +448,8 @@ app.use(express.static(__dirname + '/public', {
     }
     // THE PAGE AND ITS SCRIPTS ARE ONE BUILD OR THEY ARE BROKEN. threads.js is a segmenter the page was
     // written against: an old copy parses the app's carousel with the old rules, so a tap lands on the
-    // wrong leaf and the surface reads as if nothing was ever fixed. It was being served with a 4-hour
-    // max-age while index.html was no-store, so a phone held the previous segmenter for hours after a
-    // deploy - the one state where the page looks deployed and behaves old. Vendored third-party files
-    // are pinned by version and may stay cacheable; everything this repo edits must revalidate.
+    // wrong leaf and the surface reads as if nothing was ever fixed. Vendored third-party files are
+    // pinned by version and may stay cacheable; everything this repo edits must revalidate.
     if (!/[\\/]vendor[\\/]/.test(p)) res.setHeader('Cache-Control', 'no-cache, must-revalidate');
   }
 }));
