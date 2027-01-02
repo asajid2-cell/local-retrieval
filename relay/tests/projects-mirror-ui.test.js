@@ -86,5 +86,5 @@ test('projects page has distinct loading and initial-load error states', () => {
   assert.match(source, /catch\(e\)\{\s*projectsFailed=true;\s*\}/);
   assert.match(source, /if\(nd && initialLoadFailed\)\{[\s\S]*?buildList\(\); updateRunPill\(\); return;/);
   assert.match(source, /id="wscolbtn"[^>]*disabled/);
-  assert.match(source, /\$\('#wscolbtn'\)\.disabled=!live/);
+  assert.match(source, /\$\('#wscolbtn'\)\.disabled=failed \|\| !live/);
 });

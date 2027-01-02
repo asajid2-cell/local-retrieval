@@ -53,6 +53,8 @@
   #wscolbtn:disabled { opacity:.45; cursor:default; border-color:var(--line); color:var(--muted); }
   #refreshpill { border:1px solid var(--rose); background:var(--rose-dim); color:var(--rose); }
   #refreshpill:hover { background:var(--rose); color:#1a0a0e; }
+  #retrypill { border:1px solid var(--warn); background:rgba(251,191,36,.12); color:var(--warn); }
+  #retrypill:hover { background:var(--warn); color:#1a1206; }
   #runpill { border:1px solid var(--warn); background:rgba(251,191,36,.12); color:var(--warn); }
   #runpill:hover { background:var(--warn); color:#1a1206; }
   #runpill .rdot { width:7px; height:7px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 3px rgba(251,191,36,.18); }
@@ -222,7 +224,7 @@
     <div class="spacer"></div>
     <a class="topbtn" href="./">&lsaquo; Terminal</a>
   </div>
-  <div id="syncbar"><span class="sdot"></span><span id="synctext">checking sync&hellip;</span><button id="wscolbtn" class="pill" type="button" title="Open the desktop app to save tabs to a collection" disabled>&#43; Tabs &rarr; collection</button><button id="containerbtn" class="pill" type="button" title="Manage decks and collections" disabled>Manage containers</button><button id="runpill" class="pill" type="button" hidden><span class="rdot"></span><span id="runcount">0</span> running on PC</button><button id="refreshpill" class="pill" type="button" hidden>&#8635; New chats — refresh</button></div>
+  <div id="syncbar"><span class="sdot"></span><span id="synctext">checking sync&hellip;</span><button id="wscolbtn" class="pill" type="button" title="Open the desktop app to save tabs to a collection" disabled>&#43; Tabs &rarr; collection</button><button id="containerbtn" class="pill" type="button" title="Manage decks and collections" disabled>Manage containers</button><button id="runpill" class="pill" type="button" hidden><span class="rdot"></span><span id="runcount">0</span> running on PC</button><button id="retrypill" class="pill" type="button" title="Reconnect to your PC" hidden>&#8635; Retry PC</button><button id="refreshpill" class="pill" type="button" hidden>&#8635; New chats — refresh</button></div>
   <div id="projsearch"><input id="projfilter" placeholder="Search projects &amp; chats…" autocapitalize="off" autocomplete="off" spellcheck="false"></div>
   <div id="viewList" class="view"><div class="projempty">Loading projects&hellip;</div></div>
   <div id="viewDetail" class="view" hidden></div>
@@ -297,17 +299,44 @@ function markScrollportRows(){
 function ago(ts){ const s=Math.floor((Date.now()-ts)/1000); if(s<60)return s+'s ago'; if(s<3600)return Math.floor(s/60)+'m ago'; if(s<86400)return Math.floor(s/3600)+'h ago'; return Math.floor(s/86400)+'d ago'; }
 function appLive(d=data){ return !!(d && (d.appLive ?? d.live)); }
 function bridgeLive(d=data){ return !!(d && (d.bridgeLive ?? d.live)); }
-function renderSync(d){
+// Connection truth comes from the live heartbeats the relay actually exposes, not from the older
+// `syncedAt` stamp alone. A bridge-only PC (desktop app closed) is still fully reachable, and an
+// unreachable relay must not keep showing the previous green snapshot as if it were current.
+function renderSync(d=data, opts={}){
   const sb=$('#syncbar'); sb.classList.remove('live','stale');
+  const failed=!!(opts&&opts.failed);
   const live = appLive(d), bridge = bridgeLive(d), stamp = d.appSyncedAt ?? d.syncedAt;
-  $('#wscolbtn').disabled=!live;
-  $('#containerbtn').disabled=!bridge;
-  $('#wscolbtn').title=live
-    ? 'Add all your open remote tabs to a collection (new or existing)'
-    : 'Open the desktop app to save tabs to a collection';
-  if(live){ sb.classList.add('live'); $('#synctext').innerHTML = `<span class="b">Synced</span> &middot; desktop app live${d.host?` &middot; ${esc(d.host)}`:''}`; }
-  else if(stamp){ sb.classList.add('stale'); $('#synctext').innerHTML = `<span class="b">Last app sync ${ago(stamp)}</span> &middot; desktop app closed${bridge?' &middot; PC bridge live':''}`; }
-  else $('#synctext').textContent = 'Not synced yet - open the desktop app to push your projects here';
+  const retry=$('#retrypill');
+  if(retry){ retry.hidden=!(failed || !bridge); retry.disabled=false; retry.title=failed ? 'Reload projects from the relay' : 'Try the PC command bridge again'; }
+  $('#wscolbtn').disabled=failed || !live;
+  $('#containerbtn').disabled=failed || !bridge;
+  $('#wscolbtn').title=failed
+    ? 'Connection unavailable - retrying'
+    : live ? 'Add all your open remote tabs to a collection (new or existing)' : 'Open the desktop app to save tabs to a collection';
+  $('#containerbtn').title=failed
+    ? 'Connection unavailable - retrying'
+    : bridge ? 'Manage decks and collections' : 'PC command bridge offline - reopen the desktop app or bridge';
+  if(failed){
+    sb.classList.add('stale');
+    $('#synctext').innerHTML='<span class="b">Could not load projects</span> &middot; retrying automatically';
+    return;
+  }
+  if(bridge){
+    sb.classList.add('live');
+    const parts=[];
+    if(d.host) parts.push(esc(d.host));
+    parts.push(live ? 'desktop app live' : 'desktop app closed');
+    if(!live && stamp) parts.push('last app sync '+ago(stamp));
+    $('#synctext').innerHTML='<span class="b">PC connected</span> &middot; '+parts.join(' &middot; ');
+    return;
+  }
+  sb.classList.add('stale');
+  if(live){
+    $('#synctext').innerHTML='<span class="b">Desktop app live</span> &middot; PC command bridge offline';
+    return;
+  }
+  if(stamp) $('#synctext').innerHTML='<span class="b">PC offline</span> &middot; last sync '+ago(stamp);
+  else $('#synctext').innerHTML='<span class="b">PC offline</span> &middot; waiting for desktop app or PC bridge';
 }
 const chatKey = ch => String(ch.id||ch.muxName||ch.title||'');
 function archiveChats(){ return Array.isArray(data && data.allChats) ? data.allChats : []; }
@@ -1242,6 +1271,7 @@ function goBack(){
 $('#backproj').onclick = goBack;
 $('#projfilter').addEventListener('input', applyFilter);
 $('#refreshpill').onclick = ()=> location.reload();
+$('#retrypill').onclick = async ()=>{ const b=$('#retrypill'); if(b.disabled) return; b.disabled=true; try{ await load(); } finally { b.disabled=false; } };
 $('#wscolbtn').onclick = addWorkspaceToCollection;
 $('#containerbtn').onclick = openContainerAdmin;
 $('#containerclose').onclick = ()=> $('#containerdlg').close();
@@ -1262,18 +1292,31 @@ document.addEventListener('keydown', e=>{
 
 async function load(){
   let nd=null, nsess=null, projectsFailed=false;
-  try{ nd = await (await fetch('api/projects',{headers:{'Content-Type':'application/json'}})).json(); }catch(e){ projectsFailed=true; }
-  try{ nsess = await (await fetch('api/sessions',{headers:{'Content-Type':'application/json'}})).json(); }catch(e){}
+  try{
+    const response=await fetch('api/projects',{headers:{'Content-Type':'application/json'}});
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    nd=await response.json();
+    if(!nd || typeof nd!=='object' || Array.isArray(nd)) throw new Error('invalid projects response');
+  }catch(e){ projectsFailed=true; }
+  try{
+    const response=await fetch('api/sessions',{headers:{'Content-Type':'application/json'}});
+    if(response.ok){ const body=await response.json(); nsess=Array.isArray(body)?body:null; }
+  }catch(e){}
   if(!built){
-    data = nd||{collections:[]}; sessions = nsess||[]; sig=structSig(data, sessions); renderSync(data);
-    if(projectsFailed){
-      initialLoadFailed=true;
-      $('#syncbar').classList.add('stale');
-      $('#synctext').innerHTML='<span class="b">Could not load projects</span> &middot; retrying';
-    }
+    data = nd||{collections:[]}; sessions = nsess||[]; sig=structSig(data, sessions);
+    renderSync(data,{failed:projectsFailed});
+    if(projectsFailed) initialLoadFailed=true;
     buildList(projectsFailed); updateRunPill(); return;
   }
-  if(nd===null && nsess===null) return;                    // both fetches failed — keep showing what we have
+  if(nd===null && nsess===null){                            // both fetches failed — keep showing what we have
+    renderSync(data,{failed:true});
+    return;
+  }
+  if(projectsFailed){                                        // projects read failed while sessions may still answer
+    if(nsess) sessions=nsess;
+    renderSync(data,{failed:true});
+    return;
+  }
   if(nd && initialLoadFailed){
     data=nd; sessions=nsess||[]; sig=structSig(data, sessions); initialLoadFailed=false;
     renderSync(data); buildList(); updateRunPill(); return;

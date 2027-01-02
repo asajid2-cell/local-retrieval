@@ -582,7 +582,7 @@ test('the horizontal pan affordance moves a terminal wider than the mobile viewp
   });
 });
 
-test('the chats page shows PC archive unavailable when discovery is unreachable', async t => {
+test('the chats page shows PC archive unavailable when discovery is unreachable and Retry recovers', async t => {
   if (skipWithoutChromium(t)) return;
 
   await withBrowserRelay({
@@ -595,7 +595,26 @@ test('the chats page shows PC archive unavailable when discovery is unreachable'
     shellOnly: true,
     ready: true,
   }, async ({ harness, page }) => {
-    await page.route('**/multiplex/pc/api/discovery/**', route => route.abort('failed'));
+    let reachable = false;
+    const pageFixture = {
+      query: '', offset: 0, limit: 40, total: 1, hasMore: false,
+      coverage: {
+        complete: false, indexedFiles: 0, totalFiles: 0,
+        message: 'Transcript search index has not started.',
+      },
+      rows: [{
+        id: 'chat-recovered', title: 'Recovered chat', tool: 'claude',
+        workspaceLabel: 'fixture', updatedAt: '2026-12-10T00:00:00Z',
+        tags: [], phrases: [], userMsgCount: 2, pinned: false,
+        resumable: true, muxName: 'chat-recovered',
+      }],
+    };
+    const facetsFixture = { total: 1, tags: [], phrases: [], projects: [] };
+    await page.route('**/multiplex/pc/api/discovery/**', route => {
+      if (!reachable) return route.abort('failed');
+      const url = route.request().url();
+      return route.fulfill({ json: url.includes('/facets') ? facetsFixture : pageFixture });
+    });
     await page.goto(`http://127.0.0.1:${harness.port}/chats.html`, {
       waitUntil: 'domcontentloaded',
     });
@@ -624,5 +643,100 @@ test('the chats page shows PC archive unavailable when discovery is unreachable'
       /Connecting|Loading/,
       'The chats status stops presenting an infinite loading state when the PC archive cannot be reached.',
     );
+    assert.equal(
+      await page.locator('#connretry').isVisible(),
+      true,
+      'an unreachable archive must expose a Retry connection control',
+    );
+
+    reachable = true;
+    await page.locator('#connretry').click();
+    await waitFor(async () => {
+      const text = await page.locator('#status').innerText();
+      return text.includes('PC archive connected') && await page.locator('#chatlist .chat').count() === 1
+        ? true
+        : null;
+    }, 'PC archive recovered state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#connretry').isVisible(), false);
+    assert.equal(await page.locator('#state').isVisible(), false);
+    const recoveredText = await page.locator('#status').innerText();
+    assert.match(await page.locator('#status').getAttribute('class'), /\bonline\b/,
+      'a live archive stays online while the transcript index is only partial');
+    assert.match(recoveredText, /PC archive connected/);
+    assert.match(recoveredText, /Transcript search index has not started/);
+    assert.equal(await page.locator('#chatlist .chat .resume').count(), 2,
+      'the recovered chat keeps its Resume and Resume as Gateway controls');
+  });
+});
+
+test('Projects reports a live PC bridge even when the desktop app is closed', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: 'projects-connection', alive: true, shellOnly: true }, async ({ harness, page }) => {
+    // Real relay state: only the always-on bridge pushed its running heartbeat; the desktop app never
+    // synced. This is the shape the live PC currently serves (appLive false, bridgeLive true, app stamps 0).
+    const pushed = await harness.json('POST', '/api/running', {
+      schemaVersion: 3, runningSessions: [], runningVerified: true, host: 'test-pc',
+    });
+    assert.equal(pushed.ok, true);
+    const projection = await harness.json('GET', '/api/projects');
+    assert.equal(projection.appLive, false);
+    assert.equal(projection.bridgeLive, true);
+    assert.equal(projection.syncedAt, 0);
+    await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC connected/.test(text) && /test-pc/.test(text) && /desktop app closed/.test(text) ? true : null;
+    }, 'Projects bridge-live connection state', TEST_TIMEOUT_MS);
+    assert.match(await page.locator('#syncbar').getAttribute('class'), /\blive\b/);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), true);
+    assert.equal(await page.locator('#wscolbtn').isEnabled(), false);
+    assert.equal(await page.locator('#retrypill').isVisible(), false);
+    assert.doesNotMatch(await page.locator('#synctext').innerText(), /Not synced yet/);
+  });
+});
+
+test('Projects connection failure is explicit, offline is actionable, and Retry PC recovers in place', async t => {
+  if (skipWithoutChromium(t)) return;
+  await withBrowserRelay({ name: 'projects-retry', alive: true, shellOnly: true }, async ({ harness, page }) => {
+    let projectsReads = 0;
+    const offline = {
+      schemaVersion: 3, decks: [], collections: [], allChats: [],
+      host: '', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: 0,
+      runningSessions: [], runningVerified: false, runningVerificationDetail: '',
+      appLive: false, bridgeLive: false, live: false,
+    };
+    const online = {
+      schemaVersion: 3, decks: [], collections: [], allChats: [],
+      host: 'test-pc', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: Date.now(),
+      runningSessions: [], runningVerified: true, runningVerificationDetail: '',
+      appLive: false, bridgeLive: true, live: true,
+    };
+    await page.route('**/api/projects', route => {
+      projectsReads += 1;
+      if (projectsReads === 1) return route.abort('failed');
+      return route.fulfill({ json: projectsReads === 2 ? offline : online });
+    });
+    await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+    }, 'Projects failed-fetch state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+
+    await page.locator('#retrypill').click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC offline/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
+    }, 'Projects offline state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+
+    await page.locator('#retrypill').click();
+    await waitFor(async () => {
+      const text = await page.locator('#synctext').innerText();
+      return /PC connected/.test(text) && /test-pc/.test(text) ? true : null;
+    }, 'Projects recovered state', TEST_TIMEOUT_MS);
+    assert.equal(await page.locator('#containerbtn').isEnabled(), true);
+    assert.equal(await page.locator('#retrypill').isVisible(), false);
+    assert.ok(projectsReads >= 3, 'each Retry reads the current projection again');
   });
 });

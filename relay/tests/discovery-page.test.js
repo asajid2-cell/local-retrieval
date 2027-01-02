@@ -42,7 +42,7 @@ function element(tagName) {
 
 function fakeDocument() {
   const ids = [
-    'chatlist', 'status', 'state', 'tagchips', 'phrasechips', 'project', 'pager',
+    'chatlist', 'status', 'connretry', 'state', 'tagchips', 'phrasechips', 'project', 'pager',
     'pageinfo', 'prev', 'next', 'searchform', 'query', 'agent', 'sort', 'date',
     'minimum', 'hidden', 'matchall', 'deepresults', 'deepheading', 'deeplist',
   ];
@@ -158,6 +158,29 @@ function submit(doc) { return doc.nodes.get('#searchform').onsubmit({ preventDef
 // went empty AND the pager went hidden with them (renderPager hides it when total <= limit), leaving no
 // Prev to step back with and no Next to retry. Reported as "pages outside the first don't work"; the
 // fault only needs ONE transient failure to strand the user, which is why it reads as intermittent.
+test('a failed archive load offers Retry connection and recovers in place', async () => {
+  let fail = true;
+  const doc = fakeDocument();
+  const sandbox = loadClient({ setTimeout: () => 0, clearTimeout: () => {} });
+  const mounted = sandbox.MuxChats.install({
+    document: doc,
+    fetch: async url => {
+      if (fail) return { ok: false, status: 502, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => String(url).includes('/facets') ? FACETS : PAGE };
+    },
+  });
+  await mounted.controller.load(true);
+  assert.equal(doc.nodes.get('#connretry').hidden, false, 'the unavailable state must offer a connection retry');
+  assert.match(doc.nodes.get('#status').textContent, /PC archive unavailable/);
+
+  fail = false;
+  await doc.nodes.get('#connretry').onclick();
+  assert.equal(doc.nodes.get('#connretry').hidden, true, 'the retry control disappears once the archive answers');
+  assert.equal(doc.nodes.get('#status').className, 'status online');
+  assert.match(doc.nodes.get('#status').textContent, /PC archive connected/);
+  assert.equal(doc.nodes.get('#chatlist').children.length, PAGE.rows.length);
+});
+
 test('a failed page load keeps the pager alive so the user is not stranded', async () => {
   let failNext = false;
   const { doc, mounted } = await mount({}, {
@@ -214,6 +237,21 @@ test('status text explicitly distinguishes loading, empty, online, and PC failur
   assert.match(MuxChats.statusFor({ total: 0 }).text, /No chats match/);
   assert.match(MuxChats.statusFor({ total: 12 }).text, /12 matching chats/);
   assert.match(MuxChats.statusFor({ error: 'HTTP 502' }).text, /PC archive unavailable/);
+});
+
+test('a live archive with an unstarted transcript index still reports PC connected online', () => {
+  const { MuxChats } = loadClient();
+  const state = MuxChats.statusFor({
+    total: 4138,
+    coverage: {
+      complete: false, indexedFiles: 0, totalFiles: 0,
+      message: 'Transcript search index has not started.',
+    },
+  });
+  assert.equal(state.tone, 'online');
+  assert.match(state.text, /PC archive connected/);
+  assert.match(state.text, /4138 matching chats/);
+  assert.match(state.text, /Transcript search index has not started/);
 });
 
 // The remedy depends on the fault. A 403 is the PC answering "this account may not read the
@@ -542,7 +580,7 @@ test('page markup exposes every primary control and loads scripts in dependency 
   const html = fs.readFileSync(path.join(PUBLIC, 'chats.html'), 'utf8');
   for (const id of [
     'searchform', 'query', 'filters', 'agent', 'sort', 'date', 'minimum', 'project',
-    'hidden', 'automation', 'matchall', 'archived', 'tagchips', 'phrasechips', 'status', 'state', 'chatlist',
+    'hidden', 'automation', 'matchall', 'archived', 'tagchips', 'phrasechips', 'status', 'connretry', 'state', 'chatlist',
     'deepresults', 'deepheading', 'deeplist', 'pager', 'prev', 'next',
   ]) assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
   assert.ok(html.indexOf('intent-journal.js') < html.indexOf('picker.js'));

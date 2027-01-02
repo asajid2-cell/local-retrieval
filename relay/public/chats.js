@@ -66,17 +66,20 @@
     var s = state || {};
     if (s.error) return { tone: 'error', text: failureFor(s).title + ': ' + s.error };
     if (s.loading) return { tone: 'loading', text: 'Loading chats from your PC...' };
+    var connected = !s.total
+      ? 'PC archive connected. No chats match these filters.'
+      : 'PC archive connected. ' + s.total + ' matching chat' + (s.total === 1 ? '' : 's') + '.';
     if (s.coverage && s.coverage.complete === false) {
-      return {
-        tone: 'loading',
-        text: s.coverage.message || (
-          'Search is partial: ' + (Number(s.coverage.indexedFiles) || 0)
-          + ' of ' + (Number(s.coverage.totalFiles) || 0) + ' transcript files indexed.'
-        ),
-      };
+      // The archive answered, so the PC connection is real even when the PC's optional transcript
+      // search index has not started. Report the connection as connected and name the partial index
+      // as a caveat, instead of leaving the green status stuck on a loading line.
+      var note = s.coverage.message || (
+        'Search is partial: ' + (Number(s.coverage.indexedFiles) || 0)
+        + ' of ' + (Number(s.coverage.totalFiles) || 0) + ' transcript files indexed.'
+      );
+      return { tone: 'online', text: connected + ' ' + note };
     }
-    if (!s.total) return { tone: 'online', text: 'PC archive connected. No chats match these filters.' };
-    return { tone: 'online', text: 'PC archive connected. ' + s.total + ' matching chat' + (s.total === 1 ? '' : 's') + '.' };
+    return { tone: 'online', text: connected };
   }
 
   function formatDate(value) {
@@ -756,6 +759,7 @@
     var list = $('#chatlist');
     var status = $('#status');
     var stateBox = $('#state');
+    var retryButton = $('#connretry');
     if (!list || !status || !stateBox) return null;
 
     var resumePicker = global.MuxResumePicker && global.MuxResumePicker.createPicker({
@@ -977,6 +981,7 @@
       apiBase: h.apiBase,
       onChange: render,
     });
+    if (retryButton) retryButton.onclick = function () { return controller.load(); };
 
     function text(node, value) { node.textContent = value == null ? '' : String(value); return node; }
     function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
@@ -1392,6 +1397,7 @@
       var view = statusFor(controller.state);
       status.className = 'status ' + view.tone;
       text(status, view.text);
+      if (retryButton) retryButton.hidden = !controller.state.error;
       renderFacets();
       renderRows();
       var deepExtras = renderDeepResults();
