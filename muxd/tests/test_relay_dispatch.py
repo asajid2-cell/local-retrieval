@@ -477,7 +477,7 @@ class RelayDispatcherTests(unittest.TestCase):
 
 
 @contextlib.asynccontextmanager
-async def isolated_muxd(prefix, capture_stdout=False, **extra_env):
+async def isolated_muxd(prefix, capture_stdout=False, profile_env_extra=None, drop_env=(), **extra_env):
     """A private-profile muxd process connected to a fake relay. Yields a namespace with the relay
     socket (`ws`), the control port, the state dir, the persistence-fault file and a
     `dormant_mirror(name, key)` helper (a visible owner that closed: a cheap, ConPTY-free session).
@@ -515,10 +515,16 @@ async def isolated_muxd(prefix, capture_stdout=False, **extra_env):
             "MUXD_GUARDIAN_DISABLED": "1",
             "DEFAULT_CWD": root,
         }.items()), encoding="utf-8")
+        if profile_env_extra:
+            with env_file.open("a", encoding="utf-8") as stream:
+                for key, value in profile_env_extra.items():
+                    stream.write(f"\n{key}={value}")
         fault_file = root / "persist-fault.json"
         instr_log = root / "muxd.stdout.log"
         out_stream = open(instr_log, "wb", buffering=0) if capture_stdout else None
         env = dict(os.environ)
+        for key in drop_env:
+            env.pop(key, None)
         env.update(MUXD_PROFILE="m10-it", MUXD_RUNTIME_ROOT=str(profile_root / "runtime"),
                    MUXD_ENV_FILE=str(env_file), MUX_HOST_TOKEN="test-token", MUXCTL_AUTOSTART="0",
                    MUX_AUTHZ_MODE="enforce", MUXD_TEST_PERSIST_FAULT_FILE=str(fault_file))
@@ -792,6 +798,31 @@ class RelayLinkIntegration(unittest.TestCase):
         self.assertEqual(len(waits), 25, "instrumented muxd must emit exactly A's 25 attach-phase dispatch records")
         self.assertLess(p99_wait, 5.0, "A dispatch wait p99 must stay under 5 ms while B echoes 800 KB")
         self.assertLess(max(stalled), 250.0, "A's round trips must stay well inside the 250 ms mobile budget")
+
+    def test_instrument_flag_loads_from_profile_env_file_when_process_env_absent(self):
+        """HAR-40: production muxd.env carries MUX_INSTRUMENT=1, but production pythonw stdout is not
+        captured. muxd must read the flag from the profile env file when the process environment is
+        silent and write INSTR records to its dedicated log file."""
+        async def scenario():
+            async with isolated_muxd("muxd-instr-env-", drop_env=("MUX_INSTRUMENT",),
+                                    profile_env_extra={"MUX_INSTRUMENT": "1"}) as mux:
+                await mux.dormant_mirror("m10-a", "a")
+                await mux.ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": "probe"}))
+                log_path = mux.state / "muxd.instr.log"
+                end = time.perf_counter() + 5
+                text = ""
+                while time.perf_counter() < end:
+                    if log_path.exists():
+                        text = log_path.read_text(encoding="utf-8", errors="replace")
+                        if any(line.startswith("INSTR ") for line in text.splitlines()):
+                            break
+                    await asyncio.sleep(0.01)
+                return text
+
+        text = asyncio.run(scenario())
+        records = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("INSTR ")]
+        self.assertTrue(records, "muxd must emit INSTR records when MUX_INSTRUMENT is set in the profile env file")
+        self.assertTrue(any(record.get("path") == "dispatch" for record in records), records)
 
     def test_rename_save_cannot_clobber_a_concurrent_kill_or_create(self):
         """PR #9 review (secondary): rename_session saves a candidate dict while a kill of another
