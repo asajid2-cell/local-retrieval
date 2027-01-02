@@ -69,6 +69,7 @@ missing any of them fails `hostProtocolOk()` and the relay treats it as protocol
 | `rename` | required | Host accepts `rename` with a `to` name. |
 | `heal` | required | Host accepts `heal` to toggle a session's auto-resume policy. |
 | `tail` | required | Host accepts `tail` and answers `tailr` with plain text. |
+| `livechat` | optional | Host accepts read-only `livechat` requests for a registered tab and answers `livechatr` with bounded, redacted, role-separated transcript events, stable event ids, stream/file identity, byte cursors and anchors; an optional `fence` kind `livechat` verifies the displayed leaf immediately before composer input. Gate on `hostSupportsCap('livechat')`. |
 | `scrollback` | required | Host accepts `sb` requests and answers with a base64 `sb` replay. |
 | `ls` | optional | Host can enumerate sessions on demand (local control port). |
 | `info` | optional | Host answers an `info` probe with its protocol and caps. |
@@ -140,6 +141,8 @@ dispatch chain and are ignored.
 | `killed` | Confirms the exact requested generation ended. Relay removes projection/viewers only if their current identity still matches; a same-name replacement is preserved. |
 | `killResult` | Refused or unconfirmed stop, correlated by `rid`, `s`, `sessionId`, and `generationId`. `uncertain: true` is not terminal success. |
 | `resync` | This session's output backlog was dropped at a frame boundary (its per-session egress budget overflowed). Relay repaints that session's viewers with `CLEAR` + a scrollback replay; other sessions are untouched. |
+| `livechatr` | Answer to a `livechat` query, correlated by `rid`: normalized structured events plus stream/file identity, cursors, anchors, reset reason and page flags. |
+| `fencer` | One-shot composer-fence acknowledgement (`ok`, `code`, `detail`, `key`, `leaf`, `rid`, `channelId`) routed back to the originating relay channel. |
 
 ### relay → muxd (`relay/server.js:255,313,674,705,720,2145,2200,2314`)
 
@@ -154,6 +157,8 @@ dispatch chain and are ignored.
 | `rename` | Rename a session. |
 | `heal` | Toggle a session's auto-resume policy. |
 | `kill` | Stop a session. |
+| `livechat` | Read-only structured transcript event query for a registered tab (`key`, `gen`, `sig`, `after`, or `before`), correlated by `rid`. Gate on `hostSupportsCap('livechat')`. |
+| `fence` | One-shot active-leaf composer fence (`kind: "livechat"`, `s`, `rid`, `channelId`, `key`, `leaf`) verified immediately before the correlated composer input. |
 
 ### muxd local control port (`LOCAL_PORT`, default 7699)
 
@@ -200,6 +205,10 @@ literals stay globally unique: `info`, `ls`, `err`, `killed`, `owner-ok`, `bind-
 | `rename` | `s`,`to` | string | `to` must be a strict mux name and must not already exist. |
 | `heal` | `s`,`on` | string,bool | |
 | `kill` / `killed` / `killResult` (relay link) | `s`,`rid`,`sessionId`,`generationId` | string | Exact name, request correlation, authoritative identity (may be empty), and nonempty generation. Browser DELETE uses the listed authoritative identity and generation, not an archive alias. |
+| `livechat` | `s`,`rid`,`key`,`gen`,`sig`,`after`,`before` | string | Read-only stream query: `key` stream identity, `gen` file identity, `sig` cursor anchor, and mutually exclusive byte cursor `after` (forward) or `before` (backward). |
+| `livechatr` | `ok`,`code`,`detail`,`streamKey`,`rootSessionId`,`processSessionId`,`viewedSessionId`,`speaker`,`leaf`,`liveStatus`,`fileId`,`fileSize` | mixed | Stream identity/resolution fields; `code` is stable refusal when `ok` is false. |
+| `livechatr` | `events`,`startOffset`,`endOffset`,`startAnchor`,`endAnchor`,`hasOlder`,`hasNewer`,`reset`,`resetReason` | mixed | Role-separated normalized events with stable redacted ids and byte page cursors/anchors; reset reason on stream/file/gen change. |
+| `fence` / `fencer` | `s`,`rid`,`channelId`,`kind`,`key`,`leaf`,`ok`,`code`,`detail` | mixed | One-shot active-leaf composer fence and fencer acknowledgement; `key`/`leaf` must match the resolved tab stream/leaf and `rid` correlates the pending input. |
 | `killResult` | `ok`,`uncertain`,`detail` | bool,bool,string | `ok: false`; uncertainty maps to retryable HTTP 504. Missing acknowledgement or mere disappearance does not prove completion. |
 
 ### Session payload fields
