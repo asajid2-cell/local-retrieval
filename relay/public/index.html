@@ -433,7 +433,7 @@
      affordance that says the terminal is paused and how to go live again — the same escape the "Sel" toggle
      and the ↓ pill already perform, made discoverable. */
   #paused {
-    position:absolute; left:50%; top:12px; transform:translateX(-50%); z-index:6;
+    position:absolute; left:50%; top:calc(12px + var(--narrowgrid-h, 0px)); transform:translateX(-50%); z-index:6;
     display:inline-flex; align-items:center; gap:6px; height:30px; padding:0 var(--sp3);
     border-radius:999px; border:1px solid var(--warn); background:var(--panel-2); color:var(--warn);
     font:600 12.5px/1 inherit; cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.5); white-space:nowrap;
@@ -447,7 +447,9 @@
   #handoff {
     /* left:0;right:0 with width:max-content centres from the FULL width; left:50% would cap the
        shrink-to-fit width at the remaining half and wrap the release key into three lines. */
-    position:absolute; left:0; right:0; top:10px; margin:0 auto; z-index:5;
+    position:absolute; left:0; right:0; top:calc(10px + var(--narrowgrid-h, 0px)); margin:0 auto; z-index:5;
+    /* HAR-65: when the wide-tab notice (#narrowgrid) overlays the top of #term, --narrowgrid-h (its
+       measured bottom relative to #term) drops the pill clear of the notice instead of behind it. */
     width:max-content; max-width:calc(100% - 24px); padding:6px 12px; border-radius:14px;
     border:1px solid var(--rose); background:rgba(24,24,30,.92); color:var(--txt);
     font-family:inherit; font-size:12px; font-weight:600; line-height:1.35;
@@ -456,7 +458,7 @@
   }
   #handoff[hidden] { display:none; }
   /* #paused shares the top-centre slot; when both would show, keep them from stacking on each other. */
-  #term.handoff-on #paused { top:58px; }
+  #term.handoff-on #paused { top:calc(58px + var(--narrowgrid-h, 0px)); }
 
   /* A failed user-confirmed action stays until dismissed: flash() reverts in 1.4 s and erased the reason. Fixed
      position, so it never changes the grid row heights the terminal fit depends on. */
@@ -1618,6 +1620,7 @@ function setMobileView(view, persist=true){
   if(persist) LS.set('mux_mobile_view', view);
   const app=$('#app'); if(!app) return;
   MOBILE_VIEWS.forEach(v=>app.classList.toggle('mobile-view-'+v, isMobile() && view===v));
+  syncNarrowGridOffset();
   document.querySelectorAll('[data-mobile-view]').forEach(b=>{
     const on=isMobile() && b.dataset.mobileView===view;
     b.classList.toggle('active', on);
@@ -3608,6 +3611,7 @@ function syncMobileView(){
   else {
     MOBILE_VIEWS.forEach(v=>app.classList.remove('mobile-view-'+v));
     document.querySelectorAll('[data-mobile-view]').forEach(b=>{ b.classList.remove('active'); b.setAttribute('aria-pressed','false'); });
+    syncNarrowGridOffset();
     app.classList.toggle('chat-view', desktopChatActive());
     if(desktopChatActive()){ threadNavSig=''; renderThreads(true); }
     setTimeout(applyViewport, 60);
@@ -4974,12 +4978,39 @@ function phoneGridVerdict(o){
 // the reading/replying surface. Neither is a fallback that fakes it.
 let _narrowNoticeFor='';
 let _narrowDismissed='';        // the geometry key the user dismissed; a different grid earns a new notice
+let _narrowOffsetObserver=null;
+// HAR-65: #narrowgrid is an overlay in the same grid cell as #term, so it paints above #term's own
+// overlays. Measure its occupied top band and expose it on #term so #handoff (and #paused when a handoff
+// is showing) sits below the notice instead of behind its opaque background. Observing the notice keeps
+// the offset honest when the text wraps, the viewport rotates, or the view switches back to Terminal.
+function syncNarrowGridOffset(){
+  const host=$('#term'); if(!host) return;
+  const el=document.getElementById('narrowgrid');
+  let h=0;
+  if(el && getComputedStyle(el).display !== 'none'){
+    const nr=el.getBoundingClientRect(), hr=host.getBoundingClientRect();
+    h=Math.max(0, Math.ceil(nr.bottom - hr.top));
+  }
+  if(!host.style) return;
+  if(h>0){
+    const next=h+'px';
+    if(host.style.getPropertyValue('--narrowgrid-h')!==next) host.style.setProperty('--narrowgrid-h', next);
+  } else if(host.style.getPropertyValue('--narrowgrid-h')) host.style.removeProperty('--narrowgrid-h');
+}
+function observeNarrowGrid(el){
+  if(_narrowOffsetObserver){ _narrowOffsetObserver.disconnect(); _narrowOffsetObserver=null; }
+  if(el && typeof ResizeObserver==='function'){
+    _narrowOffsetObserver=new ResizeObserver(()=>syncNarrowGridOffset());
+    _narrowOffsetObserver.observe(el);
+  }
+  syncNarrowGridOffset();
+}
 function showNarrowGridNotice(verdict){
   const host=$('#term');
   if(!host) return;
   const key=current+'|'+(verdict&&verdict.fitFont);
   if(_narrowDismissed===key) return;
-  if(_narrowNoticeFor===key && document.getElementById('narrowgrid')) return;
+  if(_narrowNoticeFor===key && document.getElementById('narrowgrid')){ syncNarrowGridOffset(); return; }
   _narrowNoticeFor=key;
   let el=document.getElementById('narrowgrid');
   if(!el){
@@ -5010,6 +5041,7 @@ function showNarrowGridNotice(verdict){
   x.type='button'; x.className='x'; x.textContent='×'; x.setAttribute('aria-label','Dismiss');
   x.onclick=()=>{ dismissNarrowGridNotice(); };
   el.appendChild(msg); el.appendChild(take); el.appendChild(convo); el.appendChild(x);
+  observeNarrowGrid(el);
 }
 function dismissNarrowGridNotice(){
   _narrowDismissed=_narrowNoticeFor;
@@ -5017,6 +5049,8 @@ function dismissNarrowGridNotice(){
 }
 function clearNarrowGridNotice(){
   _narrowNoticeFor='';
+  if(_narrowOffsetObserver){ _narrowOffsetObserver.disconnect(); _narrowOffsetObserver=null; }
+  const host=$('#term'); if(host && host.style) host.style.removeProperty('--narrowgrid-h');
   const el=document.getElementById('narrowgrid');
   if(el) el.remove();
 }
