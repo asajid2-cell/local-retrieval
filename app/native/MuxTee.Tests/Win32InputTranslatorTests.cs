@@ -71,6 +71,7 @@ public class Win32InputTranslatorTests
             ("\x1b[65;30;97;1;2;1_", "\x1b" + "a"),    // Alt+a
             ("\x1b[13;28;13;1;16;1_", "\r"),          // Shift+Enter (stock terminals send CR)
             ("\x1b[32;57;32;1;8;1_", "\0"),           // Ctrl+Space (stock terminal NUL)
+            ("\x1b[32;57;0;1;8;1_", "\0"),            // Ctrl+Space when WT sends Uc=0
             ("\x1b[32;57;32;1;8;3_", "\0\0\0"),       // Ctrl+Space repeated
         };
         foreach (var c in cases)
@@ -156,6 +157,17 @@ public class Win32InputTranslatorTests
         // A continuation chunk consumed while already in discard is dropped too.
         o.Feed(Encoding.UTF8.GetBytes("_"), fromRemote: true);
         Assert.IsTrue(o.TakeRemoteDropped(), "a discarded continuation chunk must be reported dropped");
+
+        // Prior pending resolution: a lone ESC committed by the next frame is reported committed,
+        // while a new incomplete CSI begun by that frame stays pending (not committed/dropped).
+        var p = new Win32InputTranslator();
+        p.Feed(Encoding.UTF8.GetBytes("\x1b"), fromRemote: true);
+        p.Feed(Encoding.UTF8.GetBytes("a\x1b[1;2"), fromRemote: true);
+        var prior = p.TakeRemotePrior();
+        Assert.IsTrue(prior.Committed, "the prior lone ESC was emitted when the next frame arrived");
+        Assert.IsFalse(prior.Dropped);
+        Assert.IsFalse(prior.StillPending);
+        Assert.IsTrue(p.HasRemotePending, "the new incomplete CSI must remain pending for its own frame");
     }
 
     [TestMethod]
@@ -169,6 +181,14 @@ public class Win32InputTranslatorTests
         Assert.AreEqual("a", Concat(FeedAll("\x1b[0;0;55357;1;0;1_", "\x1b[65;30;97;1;0;1_")));
         // A lone low surrogate is dropped.
         Assert.AreEqual("", Concat(FeedAll("\x1b[0;0;56832;1;0;1_")));
+        // Key-up records between the surrogate halves (or a bare modifier between them) translate
+        // empty and must not clear the waiting high surrogate.
+        Assert.AreEqual("\U0001F600", Concat(FeedAll(
+            "\x1b[0;0;55357;1;0;1_", "\x1b[0;0;55357;0;0;1_",
+            "\x1b[0;0;56832;1;0;1_", "\x1b[0;0;56832;0;0;1_")));
+        Assert.AreEqual("\U0001F600", Concat(FeedAll(
+            "\x1b[0;0;55357;1;0;1_", "\x1b[16;42;0;0;8;1_",
+            "\x1b[0;0;56832;1;0;1_")));
     }
 
     [TestMethod]

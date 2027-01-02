@@ -42,6 +42,12 @@ internal sealed class Win32InputTranslator
         public char PendingHigh = '\0';
         // Set when bytes were dropped/cancelled, so a remote receipt is not acknowledged as delivered.
         public bool Dropped;
+        // A pending sequence that began in an earlier frame stays "tracked" until this Feed commits
+        // (emits) it or drops/cancels it, so T3 can settle the earlier frame's deferred receipt before
+        // attaching the current frame's pending state.
+        public bool TrackingPrior;
+        public bool PriorCommitted;
+        public bool PriorDropped;
     }
 
     private readonly Channel _local = new();
@@ -68,6 +74,11 @@ internal sealed class Win32InputTranslator
         var output = new List<byte[]>();
         int start = 0;
         c.Dropped = false;
+        c.PriorCommitted = false;
+        c.PriorDropped = false;
+        // Any prefix already pending when this Feed starts belongs to an earlier frame and must be
+        // reported as committed, dropped, or still pending before T3 tracks this frame's state.
+        if (c.State != State.Ground) c.TrackingPrior = true;
 
         // A lone ESC held from the previous chunk only continues a win32 sequence when this chunk opens
         // the CSI bracket. Anything else means it was a real Escape press: put it out on its own before
@@ -85,6 +96,7 @@ internal sealed class Win32InputTranslator
                 output.Add(c.Pending.ToArray());
                 c.Pending.Clear();
                 c.State = State.Ground;
+                if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
             }
         }
 
@@ -97,6 +109,7 @@ internal sealed class Win32InputTranslator
                 if (b == Esc)
                 {
                     c.State = State.Esc;
+                    c.TrackingPrior = false;
                     c.Pending.Clear();
                     c.Pending.Add(b);
                 }
@@ -117,7 +130,9 @@ internal sealed class Win32InputTranslator
                     // never smuggle a win32-input-mode sequence through to the inner ConPTY.
                     c.Run.AddRange(c.Pending);
                     c.Pending.Clear();
+                    if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
                     c.Pending.Add(b);
+                    c.TrackingPrior = false;
                 }
                 else if (b == (byte)'[')
                 {
@@ -132,6 +147,7 @@ internal sealed class Win32InputTranslator
                     c.Pending.Clear();
                     c.Run.Add(b);
                     c.State = State.Ground;
+                    if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
                 }
                 continue;
             }
@@ -142,6 +158,7 @@ internal sealed class Win32InputTranslator
                 // ConPTY. A final byte, CAN/SUB, or ESC ends it; ESC is reprocessed as a fresh start.
                 // Every chunk consumed here is discarded, so its receipt must never be acked ok.
                 c.Dropped = true;
+                if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                 if (b == Esc)
                 {
                     c.State = State.Ground;
@@ -170,6 +187,7 @@ internal sealed class Win32InputTranslator
                     // CAN/SUB/ESC cancel the sequence. Never forward the bare prefix: if the canceller
                     // is not forwarded with it, a later '_' could complete a win32 sequence; drop it.
                     if (c.Pending.Count > 0) c.Dropped = true;
+                    if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                     c.Pending.Clear();
                     c.State = State.Ground;
                     if (b == Esc) i--;
@@ -178,6 +196,7 @@ internal sealed class Win32InputTranslator
                 if (c.Pending.Count >= MaxPendingBytes)
                 {
                     c.Dropped = true;
+                    if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                     c.Pending.Clear();
                     c.State = State.CsiDiscard;
                     continue;
@@ -193,6 +212,7 @@ internal sealed class Win32InputTranslator
                 if (c.Pending.Count >= MaxPendingBytes)
                 {
                     c.Dropped = true;
+                    if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                     c.Pending.Clear();
                     c.State = State.CsiDiscard;
                     continue;
@@ -211,11 +231,19 @@ internal sealed class Win32InputTranslator
                     var translated = Translate(c.Pending);
                     if (translated is null) c.Dropped = true;
                     else EmitTranslated(output, c, translated);
+                    if (c.TrackingPrior)
+                    {
+                        if (translated is null) c.PriorDropped = true;
+                        else c.PriorCommitted = true;
+                        c.TrackingPrior = false;
+                    }
                 }
                 else
                 {
                     // Any other CSI is ordinary terminal input; pass it through unchanged.
+                    c.PendingHigh = '\0';
                     c.Run.AddRange(c.Pending);
+                    if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
                 }
                 c.Pending.Clear();
                 c.State = State.Ground;
@@ -225,6 +253,7 @@ internal sealed class Win32InputTranslator
             // Byte outside CSI grammar (e.g. >= 0x80): drop the malformed prefix rather than forwarding
             // a bare ESC[ that would keep the inner parser armed, then reprocess this byte.
             if (c.Pending.Count > 0) c.Dropped = true;
+            if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
             c.Pending.Clear();
             c.State = State.Ground;
             i--;
@@ -251,10 +280,22 @@ internal sealed class Win32InputTranslator
         return d;
     }
 
+    // Resolution of a prefix that was already pending when the last remote Feed started: committed
+    // (bytes emitted), dropped/cancelled, or still pending (continued into this frame).
+    public (bool Committed, bool Dropped, bool StillPending) TakeRemotePrior()
+    {
+        var r = (_remote.PriorCommitted, _remote.PriorDropped, _remote.TrackingPrior);
+        _remote.PriorCommitted = false;
+        _remote.PriorDropped = false;
+        return r;
+    }
+
     public bool TakeLocalDropped()
     {
         bool d = _local.Dropped;
         _local.Dropped = false;
+        _local.PriorCommitted = false;
+        _local.PriorDropped = false;
         return d;
     }
 
@@ -295,6 +336,7 @@ internal sealed class Win32InputTranslator
         var bytes = c.Pending.ToArray();
         c.Pending.Clear();
         c.State = State.Ground;
+        c.TrackingPrior = false;
 
         if (bytes.Length >= 2 && bytes[0] == Esc && bytes[1] == (byte)'[')
         {
@@ -336,8 +378,11 @@ internal sealed class Win32InputTranslator
                 return;
             }
         }
+        // A key-up or bare modifier event translates to no bytes; it must not disturb a high surrogate
+        // that is waiting for the next key event's low surrogate.
+        if (text.Length == 0) return;
         c.PendingHigh = '\0';
-        if (text.Length > 0) output.Add(Utf.EncodeChunk(text));
+        output.Add(Utf.EncodeChunk(text));
     }
 
     // `sequence` is `ESC [ params _`. Translate the six fields the same way T2 translates a console
@@ -398,7 +443,7 @@ internal sealed class Win32InputTranslator
         // Ctrl+Space is NUL in a stock terminal (tmux prefix, Emacs set-mark, readline); the win32
         // sequence carries Uc=' ' with Cs=Ctrl, so map it explicitly instead of emitting a space
         // (AltGr/Ctrl+Alt+Space stays a plain space, as KeyTranslator does for AltGr).
-        if (vk == 0x20 && ch == ' ' && ctrl != 0
+        if (vk == 0x20 && (ch == ' ' || ch == '\0') && ctrl != 0
             && (ctrl & (KeyTranslator.LEFT_CTRL_PRESSED | KeyTranslator.RIGHT_CTRL_PRESSED)) != 0
             && (ctrl & (KeyTranslator.LEFT_ALT_PRESSED | KeyTranslator.RIGHT_ALT_PRESSED)) == 0)
         {

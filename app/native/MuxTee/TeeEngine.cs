@@ -579,13 +579,26 @@ internal sealed class TeeEngine : IDisposable
                 now = Environment.TickCount64;
                 if (item.FromRemote)
                 {
+                    // Settle any prefix that was pending from an earlier frame first: committed means
+                    // its bytes were written and deferred receipts are owed success; dropped/cancelled
+                    // means failure; still-pending keeps them deferred on the same sequence.
+                    var prior = translator.TakeRemotePrior();
+                    if (prior.Committed)
+                    {
+                        NotifyDeferred(deferred, true);
+                        remoteSince = 0;
+                    }
+                    else if (prior.Dropped)
+                    {
+                        NotifyDeferred(deferred, false);
+                        remoteSince = 0;
+                    }
+
                     bool itemDropped = translator.TakeRemoteDropped();
-                    // If this frame dropped/cancelled bytes (including a previous pending sequence), every
-                    // deferred receipt that contributed to the dropped bytes is owed failure now.
-                    if (itemDropped) NotifyDeferred(deferred, false);
                     if (translator.HasRemotePending)
                     {
-                        if (remoteSince == 0) remoteSince = now;
+                        if (!prior.StillPending) remoteSince = now;
+                        else if (remoteSince == 0) remoteSince = now;
                         remoteIdle = now;
                         if (item.Rid is not null)
                         {

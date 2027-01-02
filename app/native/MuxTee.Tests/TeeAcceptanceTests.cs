@@ -459,6 +459,28 @@ while True:
             Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridD + "\"", StringComparison.Ordinal)
                     && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
                 "the discarded continuation receipt was not failed: " + Snippet(ReadLog()));
+
+            // A prior lone ESC that gets committed by the next frame is acked ok=true; only the new
+            // incomplete/cancelled sequence from the second frame is failed.
+            System.Threading.Thread.Sleep(40);   // let prior pending/drop state settle
+            var ridE = link.SendInput(new byte[] { 0x1b });
+            var ridF = link.SendInput(Encoding.UTF8.GetBytes("\x1b[1;2"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridE + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":true", StringComparison.Ordinal), 3000),
+                "the prior lone ESC was not acked ok=true when committed by the next frame: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridF + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the new incomplete CSI receipt was not failed: " + Snippet(ReadLog()));
+
+            System.Threading.Thread.Sleep(40);
+            var ridG = link.SendInput(new byte[] { 0x1b });
+            var ridH = link.SendInput(Encoding.UTF8.GetBytes("\x1b[1;2\x18"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridG + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":true", StringComparison.Ordinal), 3000),
+                "the prior lone ESC was not acked ok=true when committed before a cancelled sequence: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridH + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the cancelled new-sequence receipt was not failed: " + Snippet(ReadLog()));
         }
         finally
         {
