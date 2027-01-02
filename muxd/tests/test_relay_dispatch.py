@@ -810,17 +810,25 @@ class RelayLinkIntegration(unittest.TestCase):
                 await mux.ws.send(json.dumps({"t": "i", "s": "m10-a", "d": "eA==", "channelId": "probe"}))
                 log_path = mux.state / "muxd.instr.log"
                 end = time.perf_counter() + 5
-                text = ""
+                found = []
                 while time.perf_counter() < end:
                     if log_path.exists():
-                        text = log_path.read_text(encoding="utf-8", errors="replace")
-                        if any(line.startswith("INSTR ") for line in text.splitlines()):
+                        found = []
+                        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if not line.startswith("INSTR "):
+                                continue
+                            try:
+                                record = json.loads(line[6:])
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(record, dict):
+                                found.append(record)
+                        if any(record.get("path") == "dispatch" for record in found):
                             break
                     await asyncio.sleep(0.01)
-                return text
+                return found
 
-        text = asyncio.run(scenario())
-        records = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("INSTR ")]
+        records = asyncio.run(scenario())
         self.assertTrue(records, "muxd must emit INSTR records when MUX_INSTRUMENT is set in the profile env file")
         self.assertTrue(any(record.get("path") == "dispatch" for record in records), records)
 

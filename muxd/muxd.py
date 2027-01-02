@@ -1362,16 +1362,23 @@ INSTR_Q = queue.Queue(maxsize=4000)
 
 def _instr_writer():
     while True:
-        line = INSTR_Q.get()
-        if line is None:
-            return
+        item = INSTR_Q.get()
         try:
-            if os.path.exists(INSTR_LOG) and os.path.getsize(INSTR_LOG) > 2_000_000:
-                os.replace(INSTR_LOG, INSTR_LOG + ".1")
-            with open(INSTR_LOG, "a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
-        except Exception:
-            pass
+            if item is None:
+                return
+            log_path, line = item
+            try:
+                if os.path.exists(log_path) and os.path.getsize(log_path) > 2_000_000:
+                    os.replace(log_path, log_path + ".1")
+            except OSError:
+                pass
+            try:
+                with open(log_path, "a", encoding="utf-8") as stream:
+                    stream.write(line + "\n")
+            except OSError:
+                pass
+        finally:
+            INSTR_Q.task_done()
 
 threading.Thread(target=_instr_writer, name="muxd-instr-writer", daemon=True).start()
 
@@ -1384,7 +1391,7 @@ def instr(record):
     except Exception:
         pass
     try:
-        INSTR_Q.put_nowait(line)
+        INSTR_Q.put_nowait((INSTR_LOG, line))
     except Exception:
         pass
 

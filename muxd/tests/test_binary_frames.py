@@ -72,6 +72,7 @@ def test_owner_binary_input_emits_only_when_instrument_enabled(monkeypatch, caps
     line = capsys.readouterr().out.strip()
     assert line.startswith("INSTR ")
     assert json.loads(line[6:])["muxdWriteMs"] >= 0
+    muxd.INSTR_Q.join()
 
 
 if __name__ == "__main__":

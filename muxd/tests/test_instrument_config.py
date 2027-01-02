@@ -41,3 +41,21 @@ def test_instr_writes_stdout_and_file_only_when_enabled(monkeypatch, capsys, tmp
                 break
         time.sleep(0.005)
     assert written == line
+    muxd.INSTR_Q.join()
+
+
+def test_instr_writer_uses_captured_path_and_appends_when_rotation_fails(monkeypatch, tmp_path):
+    first = tmp_path / "first.instr.log"
+    second = tmp_path / "second.instr.log"
+    first.write_text("x" * 2_000_001, encoding="utf-8")
+    monkeypatch.setattr(muxd, "MUX_INSTRUMENT", True)
+    monkeypatch.setattr(muxd, "INSTR_LOG", str(first))
+    def rotate_fails(src, dst):
+        raise OSError("rotation busy")
+    monkeypatch.setattr(muxd.os, "replace", rotate_fails)
+    muxd.instr({"n": 1})
+    monkeypatch.setattr(muxd, "INSTR_LOG", str(second))
+    muxd.instr({"n": 2})
+    muxd.INSTR_Q.join()
+    assert '"n":1' in first.read_text(encoding="utf-8")
+    assert '"n":2' in second.read_text(encoding="utf-8")
