@@ -2225,6 +2225,46 @@ PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = max(
 )
 PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES = 16 << 20
 
+# An unkillable helper is retained by its original Popen handle rather than dropped; until that
+# process actually exits, no replacement helper may be spawned. Otherwise a persistent kernel
+# stall could accumulate a live helper every wedge-backoff interval.
+_PROCESS_SNAPSHOT_WEDGED_LOCK = threading.Lock()
+_PROCESS_SNAPSHOT_WEDGED_HELPERS = []
+
+
+def _poll_wedged_helpers():
+    """Poll retained unkillable helper handles, release exited ones, return still-live helpers."""
+    finished = []
+    with _PROCESS_SNAPSHOT_WEDGED_LOCK:
+        live = []
+        for proc in _PROCESS_SNAPSHOT_WEDGED_HELPERS:
+            try:
+                returncode = proc.poll()
+            except Exception:
+                live.append(proc)
+                continue
+            if returncode is None:
+                live.append(proc)
+            else:
+                finished.append((proc, returncode))
+        _PROCESS_SNAPSHOT_WEDGED_HELPERS[:] = live
+    for proc, returncode in finished:
+        closer = getattr(proc, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+        log(f"retained wedged process snapshot helper pid {getattr(proc, 'pid', '?')} "
+            f"exited ({returncode}); releasing handle")
+    return list(live)
+
+
+def _retain_wedged_helper(proc):
+    with _PROCESS_SNAPSHOT_WEDGED_LOCK:
+        _PROCESS_SNAPSHOT_WEDGED_HELPERS.append(proc)
+
+
 
 def _validate_process_rows(rows):
     """Validate the helper JSON rows before they can look like a valid empty/malformed process table."""
@@ -2247,6 +2287,12 @@ def _validate_process_rows(rows):
 
 def _fetch_process_rows():
     """Run the killable snapshot helper and return validated rows or raise a snapshot error."""
+    wedged = _poll_wedged_helpers()
+    if wedged:
+        raise _ProcessSnapshotWedged(
+            f"previous process snapshot helper pid {getattr(wedged[0], 'pid', '?')} is still alive; "
+            "refusing to spawn another"
+        )
     tmp_out = None
     try:
         # File-backed stdout instead of PIPE: Popen.communicate on Windows spawns two internal
@@ -2274,8 +2320,9 @@ def _fetch_process_rows():
                 try:
                     proc.wait(timeout=PROCESS_SNAPSHOT_KILL_WAIT)
                 except subprocess.TimeoutExpired:
+                    _retain_wedged_helper(proc)
                     raise _ProcessSnapshotWedged(
-                        f"process snapshot helper pid {proc.pid} did not exit after kill"
+                        f"process snapshot helper pid {proc.pid} did not exit after kill; retained"
                     )
                 raise _ProcessSnapshotTimeout(
                     f"process snapshot helper timed out after {PROCESS_SNAPSHOT_HELPER_TIMEOUT:.1f}s"
@@ -2294,8 +2341,9 @@ def _fetch_process_rows():
                 raise _ProcessSnapshotError(f"process snapshot helper output invalid JSON: {error}")
             return _validate_process_rows(parsed)
         finally:
-            # Drop the Popen reference after wait/kill so its Windows process handle is released
-            # promptly; a bounded wait above has already reaped the child.
+            # Drop the local Popen reference after a clean wait/kill so its Windows process handle
+            # is released promptly. An unkillable helper is first retained in the wedged-helper
+            # list, so dropping the local reference does not lose its monitoring handle.
             del proc
     except (_ProcessSnapshotError, _ProcessSnapshotTimeout, _ProcessSnapshotWedged):
         raise
@@ -2314,7 +2362,8 @@ def _fetch_process_rows():
 # calls inside one read all reuse a single snapshot.
 PROCESS_ROWS_TTL = max(0.0, float(ENV.get("PROCESS_ROWS_TTL", "0.5")))
 _process_rows_cache = {"at": 0.0, "rows": None}
-_process_rows_cache_seq = 0
+_process_rows_fetch_gen = 0
+_process_rows_cache_gen = -1
 _process_rows_lock = threading.Lock()
 _process_rows_cond = threading.Condition(_process_rows_lock)
 _process_rows_fetching = False
@@ -2329,10 +2378,12 @@ def _process_rows(wait_timeout=0.0, max_age=None):
     process table must never masquerade as "no processes". Failure/timeout/timeout-after-kill
     arms a short backoff so a wedged helper cannot become a spawn storm.
 
-    max_age None uses the agent-truth burst TTL; max_age=0.0 asks for a snapshot taken after this
-    call began, so process-tree operations never act on a snapshot containing exited children.
+    max_age None uses the agent-truth burst TTL; max_age=0.0 asks for a snapshot whose capture
+    started after this call began, so process-tree operations never act on an old snapshot. Freshness
+    is fenced by fetch-start generation, not publication time: an in-flight fetch that began before
+    the caller must finish and be discarded, then the caller takes/awaits a newer capture.
     """
-    global _process_rows_fetching, _process_rows_failure_until
+    global _process_rows_fetching, _process_rows_failure_until, _process_rows_fetch_gen
     if os.name != "nt":
         return []
     try:
@@ -2340,9 +2391,10 @@ def _process_rows(wait_timeout=0.0, max_age=None):
     except (TypeError, ValueError):
         wait_budget = 0.0
     started = time.monotonic()
-    started_seq = _process_rows_cache_seq
     deadline = started + wait_budget
+    fetch_gen = 0
     with _process_rows_cond:
+        started_fetch_gen = _process_rows_fetch_gen
         while True:
             now = time.monotonic()
             cached = _process_rows_cache["rows"]
@@ -2356,12 +2408,14 @@ def _process_rows(wait_timeout=0.0, max_age=None):
                 except (TypeError, ValueError):
                     ttl = 0.0
                 fresh = (now - cached_at) < ttl if ttl > 0 else \
-                    _process_rows_cache_seq > started_seq
+                    _process_rows_cache_gen > started_fetch_gen
             if cached is not None and fresh:
                 return cached
             if now < _process_rows_failure_until:
                 return None
             if not _process_rows_fetching:
+                _process_rows_fetch_gen += 1
+                fetch_gen = _process_rows_fetch_gen
                 _process_rows_fetching = True
                 break
             remaining = deadline - time.monotonic()
@@ -2371,7 +2425,7 @@ def _process_rows(wait_timeout=0.0, max_age=None):
     failure_until = 0.0
     try:
         rows = _fetch_process_rows()
-        _process_rows_store(rows)
+        _process_rows_store(rows, fetch_gen)
         return rows
     except _ProcessSnapshotWedged as error:
         failure_until = time.monotonic() + PROCESS_SNAPSHOT_WEDGE_BACKOFF_S
@@ -2409,10 +2463,12 @@ def _process_rows_cached():
     return None
 
 
-def _process_rows_store(rows):
-    global _process_rows_cache_seq
+def _process_rows_store(rows, fetch_gen=None):
+    global _process_rows_cache_gen
     with _process_rows_lock:
-        _process_rows_cache_seq += 1
+        _process_rows_cache_gen = (
+            _process_rows_fetch_gen if fetch_gen is None else int(fetch_gen)
+        )
         _process_rows_cache["at"] = time.monotonic()
         _process_rows_cache["rows"] = rows
 

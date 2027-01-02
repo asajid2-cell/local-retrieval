@@ -589,18 +589,24 @@ class SnapshotHelperLifecycleTests(unittest.TestCase):
     """HAR-79: the snapshot lives in a killable helper, not a Toolhelp handle inside muxd."""
 
     def setUp(self):
+        with muxd._PROCESS_SNAPSHOT_WEDGED_LOCK:
+            saved_wedged = list(muxd._PROCESS_SNAPSHOT_WEDGED_HELPERS)
+            muxd._PROCESS_SNAPSHOT_WEDGED_HELPERS[:] = []
         self._saved = (
             muxd.PROCESS_ROWS_TTL, dict(muxd._process_rows_cache),
             muxd._process_rows_fetching, muxd._process_rows_failure_until,
+            muxd._process_rows_fetch_gen, muxd._process_rows_cache_gen,
             muxd.PROCESS_SNAPSHOT_HELPER_PATH, muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT,
             muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S, muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S,
             muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S, muxd.PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES,
-            muxd._fetch_process_rows,
+            muxd._fetch_process_rows, saved_wedged,
         )
         muxd._process_rows_cache["at"] = 0.0
         muxd._process_rows_cache["rows"] = None
         muxd._process_rows_fetching = False
         muxd._process_rows_failure_until = 0.0
+        muxd._process_rows_fetch_gen = 0
+        muxd._process_rows_cache_gen = -1
         muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S = 0.0
         muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S = 0.0
         muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = 0.0
@@ -609,11 +615,15 @@ class SnapshotHelperLifecycleTests(unittest.TestCase):
 
         def restore():
             (muxd.PROCESS_ROWS_TTL, saved_cache, muxd._process_rows_fetching,
-             muxd._process_rows_failure_until, muxd.PROCESS_SNAPSHOT_HELPER_PATH,
+             muxd._process_rows_failure_until, muxd._process_rows_fetch_gen,
+             muxd._process_rows_cache_gen, muxd.PROCESS_SNAPSHOT_HELPER_PATH,
              muxd.PROCESS_SNAPSHOT_HELPER_TIMEOUT, muxd.PROCESS_SNAPSHOT_ERROR_BACKOFF_S,
              muxd.PROCESS_SNAPSHOT_TIMEOUT_BACKOFF_S, muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S,
-             muxd.PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES, muxd._fetch_process_rows) = self._saved
+             muxd.PROCESS_SNAPSHOT_OUTPUT_MAX_BYTES, muxd._fetch_process_rows,
+             saved_wedged) = self._saved
             muxd._process_rows_cache.update(saved_cache)
+            with muxd._PROCESS_SNAPSHOT_WEDGED_LOCK:
+                muxd._PROCESS_SNAPSHOT_WEDGED_HELPERS[:] = saved_wedged
         self.addCleanup(restore)
 
     def _write_helper(self, name, body):
@@ -718,6 +728,8 @@ class SnapshotHelperLifecycleTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(self.cmd, timeout)
             def kill(self):
                 self.kills += 1
+            def poll(self):
+                return None
         real_popen = subprocess.Popen
         subprocess.Popen = FakePopen
         self.addCleanup(lambda: setattr(subprocess, "Popen", real_popen))
@@ -734,6 +746,61 @@ class SnapshotHelperLifecycleTests(unittest.TestCase):
         self.assertIsNone(muxd._process_rows())
         self.assertEqual(len(FakePopen.instances), 1,
                          "wedge backoff did not stop repeated helper spawns")
+
+    def test_unkillable_helper_is_retained_and_blocks_new_helpers_until_exit(self):
+        class FakePopen:
+            instances = []
+            alive = True
+            succeed = False
+            def __init__(self, cmd, **kwargs):
+                self.cmd = cmd
+                self.kwargs = kwargs
+                self.stdout = kwargs.get("stdout")
+                self.pid = 434343 + len(FakePopen.instances)
+                self.kills = 0
+                self.closed = 0
+                self.waits = []
+                FakePopen.instances.append(self)
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                if FakePopen.alive:
+                    raise subprocess.TimeoutExpired(self.cmd, timeout)
+                if FakePopen.succeed:
+                    self.stdout.write(b'[[7,1,"ok.exe"]]')
+                    self.stdout.flush()
+                    return 0
+                return 0
+            def kill(self):
+                self.kills += 1
+            def poll(self):
+                return None if FakePopen.alive else 0
+            def close(self):
+                self.closed += 1
+        real_popen = subprocess.Popen
+        subprocess.Popen = FakePopen
+        self.addCleanup(lambda: setattr(subprocess, "Popen", real_popen))
+        muxd.PROCESS_SNAPSHOT_WEDGE_BACKOFF_S = 5.0
+        self._reset_rows_state()
+        self.assertIsNone(muxd._process_rows())
+        first = FakePopen.instances[0]
+        self.assertEqual(len(FakePopen.instances), 1)
+        self.assertEqual(len(muxd._PROCESS_SNAPSHOT_WEDGED_HELPERS), 1,
+                         "unkillable helper was dropped instead of retained for polling")
+        # Repeated cooldown expiry while the helper is still alive must refuse new spawns.
+        for _ in range(3):
+            self._reset_rows_state()
+            self.assertIsNone(muxd._process_rows())
+            self.assertEqual(len(FakePopen.instances), 1,
+                             "a new helper was spawned while the wedged helper was alive")
+        self.assertEqual(len(muxd._PROCESS_SNAPSHOT_WEDGED_HELPERS), 1)
+        # Once the retained handle reports exit, its handle is released and a new helper starts.
+        FakePopen.alive = False
+        FakePopen.succeed = True
+        self._reset_rows_state()
+        self.assertEqual(muxd._process_rows(), [(7, 1, "ok.exe")])
+        self.assertEqual(len(FakePopen.instances), 2)
+        self.assertEqual(first.closed, 1)
+        self.assertEqual(muxd._PROCESS_SNAPSHOT_WEDGED_HELPERS, [])
 
     def test_timeout_backoff_blocks_spawn_storm_then_expiry_resumes(self):
         calls = self._count_fetches(error=muxd._ProcessSnapshotTimeout("slow"))
@@ -813,7 +880,51 @@ class SnapshotHelperLifecycleTests(unittest.TestCase):
         self.addCleanup(timer.cancel)
         self.assertEqual(muxd._direct_child_pids(200, "cmd.exe"), {201})
         t_owner.join(3)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2,
+                         "direct-child freshness must discard the pre-call in-flight capture "
+                         "and request a newer snapshot")
+
+    def test_fresh_caller_rejects_in_flight_snapshot_captured_before_it_started(self):
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        rows_old = [(201, 200, "conhost.exe")]
+        rows_new = [(204, 200, "conhost.exe")]
+
+        def fetch():
+            calls.append(1)
+            if len(calls) == 1:
+                started.set()
+                release.wait(5)
+                return rows_old
+            return rows_new
+
+        muxd._fetch_process_rows = fetch
+        muxd.PROCESS_ROWS_TTL = 1.0
+        self._reset_rows_state()
+        owner_result = {}
+        def owner():
+            owner_result["rows"] = muxd._process_rows()
+        t_owner = threading.Thread(target=owner)
+        t_owner.start()
+        self.assertTrue(started.wait(2), "old capture did not start")
+        caller_result = {}
+        def caller():
+            caller_result["pids"] = muxd._conpty_host_pids(200)
+        t_caller = threading.Thread(target=caller)
+        t_caller.start()
+        time.sleep(0.1)
+        release.set()
+        t_owner.join(3)
+        t_caller.join(3)
+        self.assertFalse(t_owner.is_alive())
+        self.assertFalse(t_caller.is_alive())
+        self.assertEqual(owner_result.get("rows"), rows_old)
+        self.assertEqual(caller_result.get("pids"), {204},
+                         "fresh caller accepted a snapshot captured before it started")
+        self.assertEqual(len(calls), 2,
+                         "fresh caller did not obtain a snapshot captured after it started")
 
     def test_process_tree_helpers_ignore_stale_snapshot_cache(self):
         old_rows = [(201, 200, "conhost.exe")]
