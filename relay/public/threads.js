@@ -37,6 +37,11 @@
     peer:     ['→'],
   };
   var RULE = ['─', '━', '═', '▁', '▔'];
+  // Legacy screen mirror / durable-store compaction markers (structured Live and Archive Transcript
+  // already emit these kinds). Keep the boundary/summary as its own turn so it can never be merged into
+  // the assistant prose beside it.
+  var SCREEN_COMPACTION_MARK = /^\s*(?:context compacted|conversation compacted|conversation summarized)\b/i;
+  var SCREEN_COMPACTION_PREAMBLE = /^\s*This session is being continued from a previous conversation\b/i;
   // The activity line ("✢ Boogieing…", "✽ Noodling…", "⠋ Running tests… (12s)") is a STATUS message, not body.
   // It is not a fixed glyph list - the app cycles stars, Braille spinners, and quadrant glyphs - and the tell
   // is its SHAPE: a spinner glyph + text ending with an ellipsis or an interrupt hint.
@@ -73,6 +78,8 @@
     var ch = m[2];
     if (RELAY_BANNER.test(raw)) return { kind: 'rule', indent: indent, lead: ch };
     if (RULE.indexOf(ch) >= 0) return { kind: 'rule', indent: indent, lead: ch };
+    if (SCREEN_COMPACTION_MARK.test(raw)) return { kind: 'compaction_boundary', indent: indent, lead: ch };
+    if (SCREEN_COMPACTION_PREAMBLE.test(raw)) return { kind: 'compaction_summary', indent: indent, lead: ch };
     // A SPINNER row starts a status message no matter its glyph, so it can never extend the turn above it.
     if (isSpinnerLine(raw)) return { kind: 'status', indent: indent, lead: ch };
     if (THOUGHT_HEADER.test(raw) && indent <= 2) return { kind: 'thought', indent: indent, lead: ch };
@@ -548,6 +555,11 @@
       if (isFurniture(text)) { if (cur) { out.push(cur); cur = null; } continue; }
       var c = classify(text, item);
       if (c.kind === 'rule') { if (cur) { out.push(cur); cur = null; } continue; }
+      if (c.kind === 'compaction_boundary' || c.kind === 'compaction_summary') {
+        if (cur) { out.push(cur); cur = null; }
+        cur = { role: 'compaction', lead: '', lines: [text], compactKind: c.kind };
+        continue;
+      }
       // A footer widget is never body: it would otherwise extend whichever message it lands under.
       if (isFooter(text)) { if (cur) { out.push(cur); cur = null; } continue; }
       if (c.kind === 'blank') { if (cur) cur.lines.push(''); continue; }
@@ -566,7 +578,7 @@
       var m = out[n];
       while (m.lines.length && m.lines[m.lines.length - 1].trim() === '') m.lines.pop();
       var kind = blockKind(m.lines.join('\n'));
-      m.kind = kind;
+      m.kind = m.compactKind || kind;
       m.text = kind === 'table'
         ? m.lines.join('\n').replace(/[ \t]+$/, '')
         : m.lines.map(function (l) {
@@ -666,7 +678,7 @@
           chrome.completions.push({ text: cm[1].trim(), row: rIdx });
           continue;
         }
-        pickerRows.push({ i: rIdx, text: raw, wrapped: !!r.wrapped });
+        pickerRows.push({ i: rIdx, text: raw, wrapped: !!r.wrapped, absIdx: idx });
         if (!isFooter(raw)) chrome.statusLines.push(trimmed);
       } else {
         if (idx === barePromptIdx) continue;
@@ -679,7 +691,7 @@
         }
         // Without a composer sandwich, only collect genuine footer/picker/status rows at the bottom.
         if (isFooter(raw)) continue;
-        pickerRows.push({ i: rIdx, text: raw, wrapped: !!r.wrapped });
+        pickerRows.push({ i: rIdx, text: raw, wrapped: !!r.wrapped, absIdx: idx });
       }
     }
 
@@ -704,7 +716,31 @@
         validTailPicker = !hasFollowTurn && hasCursor;
       }
       if (validTailPicker) {
-        chrome.picker = { options: pk.options, selected: pk.selected };
+        var pickerContext = [];
+        var startObj = pickerCandidate[pk.startIdx];
+        var startListIdx = list.indexOf(startObj);
+        if (startListIdx < 0 && startObj && typeof startObj.absIdx === 'number') startListIdx = startObj.absIdx;
+        if (startListIdx < 0 && !sw) startListIdx = tailOffset + pk.startIdx;
+        // Identity covers the complete visible prompt block, not just a short fixed tail: a command line
+        // can sit above many unchanged continuation rows. Keep the row text verbatim (internal and leading
+        // whitespace is meaningful, e.g. quoted argv); skip only dynamic chrome/status rows.
+        var contextFloor = Math.max(0, (startListIdx >= 0 ? startListIdx : list.length) - 300);
+        if (startListIdx >= 0) {
+          for (var pc = startListIdx - 1; pc >= contextFloor; pc--) {
+            var pcRow = list[pc];
+            var pcRaw = String((pcRow && pcRow.text) || '');
+            if (!pcRaw.trim()) continue;
+            if (isFooter(pcRaw) || isGatewayFooterRow(pcRaw) || isSpinnerLine(pcRaw)
+              || FOOTER_TASKS_RE.test(pcRaw) || classify(pcRaw).kind === 'rule'
+              || parseLeafBar(pcRaw, rowNum(pcRow, pc), cols, pcRow && pcRow.inv)) continue;
+            pickerContext.unshift(pcRaw);
+          }
+        }
+        chrome.picker = {
+          options: pk.options,
+          selected: pk.selected,
+          context: pickerContext.length ? pickerContext : null,
+        };
         // Exclude a trailing inline picker from message segmentation so "❯ 1. Yes" never renders
         // as a fake sent user bubble before the user taps an option.
         if (!sw && (tailOffset + pk.startIdx) < bodyEnd) {
@@ -1675,7 +1711,7 @@
   // rows, and this file is what reads it; a page from one build with a segmenter from another silently
   // draws the old parse as if it were current - merged chips, taps on the wrong leaf, and no error
   // anywhere. The page refuses leaf chips unless this matches its own stamp, so the two can never drift.
-  var BUILD = '2027-01-02-har34-projects';
+  var BUILD = '2027-01-02-har30-threads-messenger';
 
   global.MuxThreads = {
     BUILD: BUILD,

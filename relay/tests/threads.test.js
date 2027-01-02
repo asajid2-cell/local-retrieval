@@ -437,6 +437,8 @@ test('picker extraction works for non-first selection and alternate-screen menus
   const perm = T.inspectScreen(permRows, 'normal');
   assert.ok(perm.chrome.picker);
   assert.deepEqual(Array.from(perm.chrome.picker.options, o => o.text), ['1. Yes', '2. No']);
+  assert.ok(perm.chrome.picker.context.some(s => /Allow Bash\(ls -la\)\?/.test(s)),
+    'picker carries its prompt/context identity so identical Yes/No prompts stay distinguishable');
   assert.ok(!perm.messages.some(m => m.role === 'user'), 'unanswered picker options must not render as a sent user bubble');
 
   const altComp = T.inspectScreen([
@@ -644,4 +646,46 @@ test('HAR-56 canonical keys use full substantive content, not a 120-char prefix'
   const a = { role: 'assistant', text: '● ' + prefix + ' ALPHA ending' };
   const b = { role: 'assistant', text: '● ' + prefix + ' BETA ending' };
   assert.notEqual(T.canonicalKey(a), T.canonicalKey(b), 'messages sharing a long prefix remain distinct');
+});
+
+test('HAR-30 legacy screen segmenter keeps compaction boundary and summary as distinct turns', () => {
+  const T = load();
+  const rows = [
+    row('⏺ Before compaction.', false, 0),
+    row('Conversation compacted (470875 tokens before)', false, 1),
+    row('This session is being continued from a previous conversation.', false, 2),
+    row('  Summary of the earlier work.', false, 3),
+    row('⏺ After compaction.', false, 4),
+  ];
+  const screen = T.inspectScreen(rows, 'normal');
+  const msgs = screen.messages;
+  assert.equal(Array.prototype.join.call(msgs.map(m => m.kind), ','), 'text,compaction_boundary,compaction_summary,text');
+  assert.equal(Array.prototype.join.call(msgs.map(m => m.role), ','), 'assistant,compaction,compaction,assistant');
+  assert.match(msgs[1].text, /Conversation compacted/);
+  assert.match(msgs[2].text, /This session is being continued/);
+  assert.match(msgs[2].text, /Summary of the earlier work/);
+  assert.equal(T.classify('Conversation compacted').kind, 'compaction_boundary');
+  assert.equal(T.classify('This session is being continued from a previous conversation.').kind, 'compaction_summary');
+});
+
+test('HAR-30 picker identity preserves exact prompt whitespace and rows above long continuation blocks', () => {
+  const T = load();
+  const makePrompt = (command) => [
+    row('⏺ ' + command, false, 1),
+    ...Array.from({ length: 10 }, (_, i) => row('  ⎿ continuation ' + (i + 1), false, i + 2)),
+    row('  Do you approve?', false, 12),
+    row('❯ 1. Yes', false, 13),
+    row('  2. No', false, 14),
+  ];
+  const spaced = T.inspectScreen(makePrompt('Allow Bash(echo "a b")?'), 'normal');
+  const wider = T.inspectScreen(makePrompt('Allow Bash(echo "a  b")?'), 'normal');
+  const changedCommand = T.inspectScreen(makePrompt('Allow Bash(echo "different")?'), 'normal');
+  assert.ok(spaced.chrome.picker && wider.chrome.picker && changedCommand.chrome.picker);
+  assert.deepEqual(spaced.chrome.picker.options, wider.chrome.picker.options, 'identical Yes/No options');
+  assert.notDeepEqual(spaced.chrome.picker.context, wider.chrome.picker.context,
+    'meaningful internal whitespace in the prompt must change the identity');
+  assert.notDeepEqual(spaced.chrome.picker.context, changedCommand.chrome.picker.context,
+    'a changed command above many unchanged continuation rows must change the identity');
+  assert.ok(spaced.chrome.picker.context.includes('⏺ Allow Bash(echo "a b")?'), 'raw prompt row preserved verbatim');
+  assert.ok(spaced.chrome.picker.context.length >= 12, 'complete prompt block retained beyond eight rows');
 });
