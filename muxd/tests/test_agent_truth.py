@@ -806,7 +806,9 @@ class SnapshotHelperLifecycleTests(unittest.TestCase):
         t_owner = threading.Thread(target=lambda: muxd._process_rows())
         t_owner.start()
         self.assertTrue(started.wait(2))
-        timer = threading.Timer(0.05, release.set)
+        # Release slower than the old 0.25 s waiter budget: an in-flight helper that is merely
+        # slow must not fail a ConPTY/process-tree spawn with a spurious "snapshot unavailable".
+        timer = threading.Timer(0.4, release.set)
         timer.start()
         self.addCleanup(timer.cancel)
         self.assertEqual(muxd._direct_child_pids(200, "cmd.exe"), {201})

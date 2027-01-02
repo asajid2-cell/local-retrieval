@@ -599,7 +599,10 @@ def _direct_child_pids(parent_pid, executable_name=""):
         return set()
     # Process-tree operations must not act on a cached snapshot: a host/child recorded there may
     # have already exited (dead PIDs, missed new children). Agent-truth reads keep the short TTL.
-    rows = _process_rows(wait_timeout=0.25, max_age=0.0)
+    rows = _process_rows(
+        wait_timeout=PROCESS_SNAPSHOT_HELPER_TIMEOUT + PROCESS_SNAPSHOT_KILL_WAIT,
+        max_age=0.0,
+    )
     if rows is None:
         raise OSError("process snapshot unavailable")
     try:
@@ -617,7 +620,10 @@ def _direct_child_pids(parent_pid, executable_name=""):
 def _conpty_host_pids(parent_pid):
     if os.name != "nt":
         return set()
-    rows = _process_rows(wait_timeout=0.25, max_age=0.0)
+    rows = _process_rows(
+        wait_timeout=PROCESS_SNAPSHOT_HELPER_TIMEOUT + PROCESS_SNAPSHOT_KILL_WAIT,
+        max_age=0.0,
+    )
     if rows is None:
         raise OSError("process snapshot unavailable")
     try:
