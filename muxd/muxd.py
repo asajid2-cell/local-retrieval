@@ -2120,6 +2120,17 @@ _AGENT_TRUTH_ABANDONED = 0
 _AGENT_TRUTH_ABANDONED_WARN_AT = 8        # first warning; then every ABANDONED_WARN_STEP after
 _AGENT_TRUTH_ABANDONED_WARN_STEP = 25
 _AGENT_TRUTH_ABANDONED_WARNED = 0
+# The abandoned probe threads themselves, so the cap is on LIVE wedged threads (and the Toolhelp
+# snapshot handles they hold), not on a lifetime counter that never goes down. Without a ceiling a
+# single wedged kernel call was replaced by a fresh thread on every status read once the TTL expired:
+# two executor workers allow two new abandoned threads every AGENT_TRUTH_PROBE_TIMEOUT, which is how
+# the log reached double-digit abandoned probes and multi-minute event-loop stalls on 2026-01-02.
+_AGENT_TRUTH_ABANDONED_THREADS = []
+_AGENT_TRUTH_MAX_ABANDONED = max(1, int(ENV.get("AGENT_TRUTH_MAX_ABANDONED", "4")))
+# After a probe times out, stop scheduling new probes for this long: a failed probe leaves its cache
+# entry stale, so the very next status read would otherwise spawn the replacement thread immediately.
+_AGENT_TRUTH_TIMEOUT_BACKOFF = max(0.0, float(ENV.get("AGENT_TRUTH_TIMEOUT_BACKOFF", "15")))
+_AGENT_TRUTH_BACKOFF_UNTIL = 0.0          # monotonic deadline; guarded by _AGENT_TRUTH_LOCK
 
 
 def _report_abandoned_probe_pressure(count):
@@ -2374,7 +2385,7 @@ def _agent_truth_probe(pid, start_token, previous=None):
 
 
 def _agent_truth_refresh(key, pid, start_token, previous):
-    global _AGENT_TRUTH_INFLIGHT, _AGENT_TRUTH_ABANDONED
+    global _AGENT_TRUTH_INFLIGHT, _AGENT_TRUTH_ABANDONED, _AGENT_TRUTH_BACKOFF_UNTIL
     truth, cpu, agent_pid = AGENT_TRUTH_UNKNOWN, 0, 0
     ok = False
     try:
@@ -2406,6 +2417,14 @@ def _agent_truth_refresh(key, pid, start_token, previous):
             with _AGENT_TRUTH_LOCK:
                 _AGENT_TRUTH_ABANDONED += 1
                 abandoned = _AGENT_TRUTH_ABANDONED
+                # Remember the thread so the live-wedged ceiling is real, and back off: the cache
+                # entry is still stale, so without this the next status read spawns another one.
+                _AGENT_TRUTH_ABANDONED_THREADS[:] = [
+                    t for t in _AGENT_TRUTH_ABANDONED_THREADS if t.is_alive()
+                ] + [probe_thread]
+                _AGENT_TRUTH_BACKOFF_UNTIL = max(
+                    _AGENT_TRUTH_BACKOFF_UNTIL, time.monotonic() + _AGENT_TRUTH_TIMEOUT_BACKOFF
+                )
             log(f"agent-truth probe timed out after {AGENT_TRUTH_PROBE_TIMEOUT}s for pid {pid} "
                 f"(thread abandoned, not reaped; {abandoned} abandoned so far)")
             _report_abandoned_probe_pressure(abandoned)
@@ -2431,9 +2450,17 @@ def _agent_truth_refresh(key, pid, start_token, previous):
 
 
 def _agent_truth_schedule(key, pid, start_token, entry):
-    global _AGENT_TRUTH_INFLIGHT
+    # Called by session_agent_truth with _AGENT_TRUTH_LOCK held; it reads and writes the module
+    # counters under that same lock and releases nothing.
+    global _AGENT_TRUTH_INFLIGHT, _AGENT_TRUTH_ABANDONED_THREADS
     if _AGENT_TRUTH_INFLIGHT >= AGENT_TRUTH_MAX_INFLIGHT:
         return          # a wedged probe degrades this session to 'heuristic'; it never queues threads
+    if time.monotonic() < _AGENT_TRUTH_BACKOFF_UNTIL:
+        return          # a probe just timed out; wait for the backoff before wedging another thread
+    live = [t for t in _AGENT_TRUTH_ABANDONED_THREADS if t.is_alive()]
+    _AGENT_TRUTH_ABANDONED_THREADS[:] = live
+    if len(live) >= _AGENT_TRUTH_MAX_ABANDONED:
+        return          # wedged probe threads (and their snapshot handles) are at the ceiling
     _AGENT_TRUTH_INFLIGHT += 1
     entry["inflight"] = True
     _AGENT_TRUTH_CACHE[key] = entry
@@ -4296,7 +4323,15 @@ def clear_remote_size_ownership():
 # an OwnerSession so a test can drive them without a socket.
 GRID_MAX_COLS, GRID_MAX_ROWS = 1000, 300
 GRID_PIN_TTL_S = 300.0        # a device pin with no traffic releases the grid back to the pane
-GRID_ACK_TIMEOUT_S = 5.0      # a request the tee has not applied is refused, never left pending
+# A request the tee has not applied is refused, never left pending. Kept well under the relay's grid
+# wait (GRID_ACK_MS, 6 s by default): the relay's own timer fires 'The PC did not confirm the grid' and
+# drops the pin, so a refusal that only arrives after it is a race the relay always loses (live
+# 2026-01-02: the 5 s timeout was evaluated only inside sess_list()'s 5 s pump, so the refusal could
+# land up to 10 s after the request).
+GRID_ACK_TIMEOUT_S = min(6.0, max(0.5, float(ENV.get("GRID_ACK_TIMEOUT_S", "3.0"))))
+# The sweep that enforces GRID_ACK_TIMEOUT_S / GRID_PIN_TTL_S runs on this cadence on its own task,
+# not only when the 5 s status pump reads sess_list().
+GRID_TICK_INTERVAL_S = min(5.0, max(0.25, float(ENV.get("GRID_TICK_INTERVAL_S", "1.0"))))
 
 def grid_clamp(cols, rows):
     try:
@@ -4466,6 +4501,27 @@ def owner_grid_tick(owner, now=None):
         changed = True
     if getattr(owner, "grid_owner", "") and owner.grid_last_at and now - owner.grid_last_at > GRID_PIN_TTL_S:
         changed = owner_reclaim_local(owner, reason="disconnect") or changed
+    return changed
+
+
+def grid_tick_all(now=None):
+    """Sweep every stream owner's grid state on its own cadence (see GRID_TICK_INTERVAL_S).
+
+    Returns the owners whose state changed; each one is also announced so the relay sees the result
+    without waiting for the next 5 s status pump. sess_list() keeps calling owner_grid_tick too - it
+    is idempotent, so a second sweep in the same second changes nothing.
+    """
+    now = time.time() if now is None else now
+    changed = []
+    for s in list(sessions.values()):
+        if not isinstance(s, OwnerSession):
+            continue
+        try:
+            if owner_grid_tick(s, now):
+                changed.append(s)
+                _grid_refresh(s)
+        except Exception as e:
+            log(f"[{getattr(s, 'name', '?')}] grid tick failed: {e}")
     return changed
 
 
@@ -6489,6 +6545,12 @@ async def main():
                 last_warn = now
                 log(f"[watchdog] event loop lag {lag:.3f}s")
     start_supervised_background(background_tasks, "loop-monitor", loop_monitor)
+
+    async def grid_tick_loop():
+        while True:
+            await asyncio.sleep(GRID_TICK_INTERVAL_S)
+            grid_tick_all()
+    start_supervised_background(background_tasks, "grid-tick", grid_tick_loop)
 
     async def live_identity_projection():
         while True:

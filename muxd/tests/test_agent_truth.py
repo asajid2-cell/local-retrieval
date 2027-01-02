@@ -53,6 +53,8 @@ def reset_truth_cache():
     with muxd._AGENT_TRUTH_LOCK:
         muxd._AGENT_TRUTH_CACHE.clear()
         muxd._AGENT_TRUTH_INFLIGHT = 0
+        muxd._AGENT_TRUTH_ABANDONED_THREADS[:] = []
+        muxd._AGENT_TRUTH_BACKOFF_UNTIL = 0.0
 
 
 def drain_inflight(timeout=20.0):
@@ -295,14 +297,87 @@ class AgentTruthTests(unittest.TestCase):
                              "inflight count did not recover after probe timeout -- "
                              "the timeout is not enforced or the counter is stuck")
 
-        # Now restore the real probe and verify a fresh session works.
+        # Now restore the real probe and verify a fresh session works. The timeouts also arm the
+        # re-probe backoff (a probe that wedges must not respawn one thread per status read); this
+        # test is about capacity recovery, so clear that cooldown rather than wait it out.
         muxd._agent_truth_probe = real
+        with muxd._AGENT_TRUTH_LOCK:
+            muxd._AGENT_TRUTH_BACKOFF_UNTIL = 0.0
         sess3 = TruthSession(child_pid=os.getpid(), child_start_token="tok3")
         payload3 = poll_payload(
             sess3, lambda p: p["agentStateSource"] == "process", timeout=20)
         self.assertEqual(payload3["agentStateSource"], "process",
                          "a fresh session could not be probed after timeout recovery")
         self.assertTrue(drain_inflight())
+
+    def test_a_timed_out_probe_backs_off_and_caps_wedged_threads(self):
+        """A stuck probe must not respawn a thread on every status read.
+
+        Live 2026-01-02: Process32NextW wedged probes accumulated (8-10 abandoned, each holding a
+        Toolhelp snapshot handle) and the event loop stalled for 30-142s. The timeout enforced by
+        the daemon-thread join freed the executor slot, but the still-stale cache entry let the
+        next status read spawn a fresh thread at once. The backoff and the live-thread ceiling stop
+        that without turning agent truth off for good: once the wedged threads drain (or the
+        cooldown expires) a later session is probed again.
+        """
+        released = threading.Event()
+        entered = threading.Event()
+        real = muxd._agent_truth_probe
+
+        def hung_probe(pid, start_token, previous=None):
+            entered.set()
+            released.wait(60)
+            return dict(muxd.AGENT_TRUTH_UNKNOWN), 0, 0
+
+        muxd._agent_truth_probe = hung_probe
+        self.addCleanup(drain_inflight)
+        self.addCleanup(released.set)
+        self.addCleanup(lambda: setattr(muxd, "_agent_truth_probe", real))
+
+        sess = TruthSession(child_pid=os.getpid(), child_start_token="")
+        muxd.session_payload(sess.name, sess)
+        self.assertTrue(entered.wait(5), "the probe was never scheduled")
+        # Let the join time out so the thread is abandoned and the backoff armed.
+        time.sleep(muxd.AGENT_TRUTH_PROBE_TIMEOUT + 0.6)
+        with muxd._AGENT_TRUTH_LOCK:
+            self.assertGreater(muxd._AGENT_TRUTH_BACKOFF_UNTIL, time.monotonic(),
+                               "a timed-out probe must arm the re-probe backoff")
+            self.assertGreaterEqual(
+                len([t for t in muxd._AGENT_TRUTH_ABANDONED_THREADS if t.is_alive()]), 1,
+                "the abandoned probe thread is tracked while it is still alive")
+        # While the backoff holds, repeated status reads must not schedule another probe.
+        for _ in range(25):
+            payload = muxd.session_payload(sess.name, sess)
+        self.assertEqual(payload["agentStateSource"], "heuristic")
+        self.assertEqual(muxd._AGENT_TRUTH_INFLIGHT, 0, "no new probe was scheduled during the backoff")
+
+        # The live-wedged ceiling holds after the cooldown too: with a full set of alive abandoned
+        # threads, a fresh session is not scheduled even with the backoff cleared.
+        class _Alive:
+            def is_alive(self):
+                return True
+        with muxd._AGENT_TRUTH_LOCK:
+            muxd._AGENT_TRUTH_BACKOFF_UNTIL = 0.0
+            muxd._AGENT_TRUTH_ABANDONED_THREADS[:] = [
+                _Alive() for _ in range(muxd._AGENT_TRUTH_MAX_ABANDONED)
+            ]
+        called = []
+        muxd._agent_truth_probe = lambda pid, tok, previous=None: (
+            called.append(pid) or (dict(muxd.AGENT_TRUTH_UNKNOWN), 0, 0))
+        fresh = TruthSession(child_pid=os.getpid() + 1, child_start_token="tok-cap")
+        payload = muxd.session_payload(fresh.name, fresh)
+        self.assertEqual(payload["agentStateSource"], "heuristic")
+        self.assertEqual(called, [], "a full ceiling of wedged probe threads blocks new probes")
+
+        # When those threads are no longer alive (they drained), probing resumes.
+        class _Dead:
+            def is_alive(self):
+                return False
+        with muxd._AGENT_TRUTH_LOCK:
+            muxd._AGENT_TRUTH_ABANDONED_THREADS[:] = [_Dead()]
+        muxd.session_payload(fresh.name, fresh)
+        self.assertTrue(drain_inflight())
+        self.assertEqual(called, [os.getpid() + 1], "probing resumes once the wedged threads drain")
 
 
 class SnapshotIsTakenOncePerTickTests(unittest.TestCase):

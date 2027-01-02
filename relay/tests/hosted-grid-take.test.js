@@ -143,3 +143,51 @@ test('HAR-48 a take with the PC link down says so and keeps the pin for the re-p
   t.after(() => back.close());
   await waitFor(() => resizes(back).length > before, 'the surviving pin re-pins after reconnect', 4000);
 });
+
+// HAR-77: the grid timer firing is not proof the tee refused. A slow PC link or a stalled muxd loop
+// can land the commit seconds later; muxd then reports gridOwner 'pin' at the failed epoch. If the
+// relay only drops the pin (HAR-48), that committed grid has no owner it can attribute and the
+// device that actually took it never sees 'mine' again. The late commit must re-adopt the pin.
+test('HAR-77 a session-list commit for a timed-out take re-adopts the pin for its device', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30);
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'request sent');
+  const epoch = resizes(host)[0].epoch;
+  await waitFor(() => got.all().some(f => f.gridFail), 'timed out visibly', 3000);
+  assert.equal(got.last().mode, 'auto', 'the pin is dropped while nothing has committed');
+
+  host.sendSessions([tabOf({ cols: 100, rows: 30, gridOwner: 'pin', gridEpoch: epoch, gridOwnerLabel: 'this device' })]);
+  await waitFor(() => got.last().gridOwner === 'mine', 'late commit adopts the pin back', 3000);
+  assert.equal(got.last().gridOwnerLabel, 'this device');
+  assert.equal(got.last().gridFail, undefined, 'the failure notice is gone once the commit landed');
+});
+
+test('HAR-77 a late ok gridAck for a timed-out take re-adopts the pin', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30);
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'request sent');
+  const epoch = resizes(host)[0].epoch;
+  await waitFor(() => got.all().some(f => f.gridFail), 'timed out visibly', 3000);
+
+  ack(host, epoch, true, { cols: 100, rows: 30 });
+  await waitFor(() => got.last().gridOwner === 'mine', 'late ok ack adopts the pin', 3000);
+  assert.equal(got.last().gridFail, undefined);
+});
+
+test('HAR-77 an unrelated late commit does not adopt the failed request', async t => {
+  const { h, host } = await boot(t, [tabOf()], { MUX_GRID_ACK_MS: '300' });
+  const { ws, got } = await attach(t, h, 'grid-tab', 100, 30);
+  ws.send('P');
+  await waitFor(() => resizes(host).length === 1, 'request sent');
+  const failedEpoch = resizes(host)[0].epoch;
+  await waitFor(() => got.all().some(f => f.gridFail), 'timed out visibly', 3000);
+
+  // A commit at a different epoch (another device's take, or a later one) must not be attributed to
+  // the failed request's device.
+  host.ws.send(JSON.stringify({ t: 'gridAck', s: 'grid-tab', epoch: failedEpoch + 7, ok: true, cols: 90, rows: 25 }));
+  host.sendSessions([tabOf({ cols: 90, rows: 25, gridOwner: 'pin', gridEpoch: failedEpoch + 7, gridOwnerLabel: 'someone else' })]);
+  await sleep(300);
+  assert.notEqual(got.last().gridOwner, 'mine', 'an unrelated commit is not adopted as this device pin');
+});

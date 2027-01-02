@@ -4396,6 +4396,13 @@ wssHost.on('connection', (ws, req) => {
           st.gridReq = null;
         }
       }
+      // A commit that belongs to a take the relay already timed out (a slow tee or a stalled PC loop
+      // answered after the relay's grid timer): adopt the pin back so the committed grid has an owner.
+      for (const [n, v] of incoming) {
+        const st = sessions.get(n);
+        if (!st || st.gridReq || (v.gridOwner || '') !== 'pin') continue;
+        if (reconcileLateGridCommit(n, st, v.gridEpoch, v.cols, v.rows)) recompute(n);
+      }
       // Anchor a new session, or one whose generation restarted, and forget vanished names. A
       // same-generation session keeps its running count: o frames for it may still be in flight.
       for (const [n, v] of incoming) {
@@ -4476,7 +4483,26 @@ wssHost.on('connection', (ws, req) => {
       // without it a surviving pin silently does nothing forever.
       const n = strictMuxName(m.s); const st = sessions.get(n); if (!st) return;
       const req = st.gridReq;
-      if (!req || Number(m.epoch) !== req.epoch) return;
+      if (!req) {
+        // A success for a take the relay already timed out: the commit is real, so put the pin back.
+        if (m.ok === true && reconcileLateGridCommit(n, st, m.epoch, m.cols, m.rows)) {
+          // The ack carries the committed geometry, so publish it now instead of leaving recompute
+          // on the pre-commit session-list record (which still says the pane owns the grid).
+          const host = hostSessions.get(n);
+          if (host) {
+            hostSessions.set(n, {
+              ...host,
+              cols: Number(m.cols) > 0 ? Number(m.cols) : host.cols,
+              rows: Number(m.rows) > 0 ? Number(m.rows) : host.rows,
+              gridOwner: 'pin',
+              gridEpoch: Math.max(Number(host.gridEpoch) | 0, Number(m.epoch) || 0),
+            });
+          }
+          recompute(n);
+        }
+        return;
+      }
+      if (Number(m.epoch) !== req.epoch) return;
       st.gridReq = null;
       // A request the local terminal superseded (the user typed at the PC while a device take or
       // viewport re-measure was in flight) is terminal: retrying it would fight the person at the PC,
@@ -5728,6 +5754,7 @@ function requestTabGrid(name, st, client, on) {
     return true;
   }
   st.gridFail = null;
+  st.gridFailReq = null;
   st.gridReq = { epoch, cols: frame.cols | 0, rows: frame.rows | 0, owner: frame.owner, label: frame.label || '', retried: false,
     ...(MUX_INSTRUMENT ? { instrSentAt: performance.now() } : {}) };
   // Bounded wait: a tee that predates the handover (or a lost frame) never acks. The request must fail
@@ -5741,10 +5768,36 @@ function armGridAckTimeout(name, st, sent) {
   const timer = setTimeout(() => {
     if (st.gridReq !== sent) return;
     st.gridReq = null;
-    if (sent.owner !== 'local') failGridTake(name, st, 'The PC did not confirm the grid - it was not taken');
-    else recompute(name);
+    if (sent.owner !== 'local') {
+      // Remember what was asked for. The timer firing does not prove the tee refused: a slow PC link
+      // or a stalled muxd loop can land the commit seconds later, and then muxd reports gridOwner
+      // 'pin' at THIS epoch. Without the record the pin map has no owner for that commit and the
+      // device that succeeded would see 'other' instead of 'mine' (HAR-48/HAR-77).
+      st.gridFailReq = { epoch: sent.epoch, owner: sent.owner, label: sent.label || '', at: Date.now() };
+      failGridTake(name, st, 'The PC did not confirm the grid - it was not taken');
+    } else recompute(name);
   }, GRID_ACK_MS);
   if (timer.unref) timer.unref();
+}
+// A take the relay already reported as failed, whose commit arrives late (the tee answered after the
+// grid timer, or muxd's loop was stalled). The grid really is the asking device's now, so adopt the
+// pin back from the failed request whose epoch the commit carries: muxd's committed grid is what
+// viewers paint, and an owner the relay cannot attribute leaves the pinning device stuck at 'other'.
+function reconcileLateGridCommit(name, st, epoch, cols, rows) {
+  const failed = st && st.gridFailReq;
+  if (!failed || Number(epoch) !== Number(failed.epoch) || failed.owner === 'local') return false;
+  // Bounded: an epoch from a restarting muxd can eventually be reused, so adoption only follows the
+  // failed request itself, not any later commit that happens to carry the same number.
+  if (Date.now() - (failed.at || 0) > 120000) { st.gridFailReq = null; return false; }
+  const candidate = new Map(pins);
+  candidate.set(name, {
+    deviceId: failed.owner, label: failed.label || 'this device',
+    cols: Number(cols) || 0, rows: Number(rows) || 0, at: Date.now(),
+  });
+  commitBestEffortPinCleanup(candidate, 'late grid commit');
+  st.gridFailReq = null;
+  st.gridFail = null;
+  return true;
 }
 // A take that cannot complete: drop the pin the tee never applied and tell every viewer why.
 function failGridTake(name, st, text, dropPin = true) {
