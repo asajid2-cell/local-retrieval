@@ -1635,15 +1635,18 @@ def _validated_assistant_run_start(path, start, max_back=None, size=None):
         prev_start = _previous_line_start(path, current)
         if prev_start is None or prev_start >= current:
             return None
-        if int(start) - prev_start > max_back:
-            return None
         prev_line, _n = _read_line_at(path, prev_start, size)
         if prev_line is None:
             return None
         info2 = _assistant_record_info(prev_line)
         if info2 and info2[1] == message_id:
+            # Charge the backward budget only for actual continuation records of this message.
+            if int(start) - prev_start > max_back:
+                return None
             current = prev_start
             continue
+        # The immediately preceding record is a different record (even if very large, e.g. a tool
+        # result): `current` is a validated run start and the distance does not matter.
         return current
     return 0
 

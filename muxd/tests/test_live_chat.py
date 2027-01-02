@@ -1415,6 +1415,44 @@ class CheckpointRecoveryFollowupTests(unittest.TestCase):
 
 
 class FenceTests(unittest.TestCase):
+    def test_large_previous_record_does_not_hide_fresh_assistant_turn(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            with open(path, "wb") as fh:
+                huge = {"type": "user", "uuid": "huge-tool", "timestamp": "2027-01-01T10:00:00Z",
+                        "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "tid-huge", "content": "Z" * 300000}]}}
+                fh.write((json.dumps(huge) + "\n").encode())
+                fresh_offset = fh.tell()
+                rec = {"type": "assistant", "uuid": "u-fresh-after-huge",
+                       "timestamp": "2027-01-01T10:01:00Z",
+                       "message": {"id": "msg_fresh_after_huge", "role": "assistant",
+                                   "content": [{"type": "text", "text": "fresh assistant turn"}],
+                                   "stop_reason": "end_turn"}}
+                fresh = (json.dumps(rec) + "\n").encode()
+                fh.write(fresh)
+            self.assertGreater(fresh_offset, live_chat.MAX_RUN_BACK_BYTES)
+            self.assertEqual(live_chat._validated_assistant_run_start(path, fresh_offset),
+                             fresh_offset,
+                             "a huge preceding non-assistant record is a valid boundary")
+            page = live_chat._read_after(path, "largeprev|k", fresh_offset, max_bytes=5000,
+                                         max_events=500, file_id="fL")
+            self.assertIsNotNone(page)
+            ev = [e for e in page["events"] if e.get("id") == "msg:msg_fresh_after_huge#text:0"]
+            self.assertEqual(len(ev), 1)
+            self.assertEqual(ev[0]["text"], "fresh assistant turn")
+            tail = live_chat._read_tail(path, "largeprev|k", max_bytes=80)
+            tail_ev = [e for e in tail["events"] if e.get("id") == "msg:msg_fresh_after_huge#text:0"]
+            self.assertEqual(len(tail_ev), 1,
+                             "tail starting on the fresh assistant line renders it, not a partial-message gap")
+            self.assertEqual(tail_ev[0]["text"], "fresh assistant turn")
+        finally:
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
     def test_fence_matches_stream_and_viewed_leaf(self):
         base = {"ok": True, "streamKey": "fam|leaf-a", "viewedSessionId": "leaf-a"}
         self.assertTrue(live_chat.fence_matches(base, "fam|leaf-a", "leaf-a"))
