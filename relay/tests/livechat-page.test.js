@@ -1526,3 +1526,46 @@ test('structured Live picker rejects a same-leaf menu replacement during fence p
     assert.equal(fenced.inputs[0].text, '2\r', 'fresh click sends the new prompt option sequence');
   });
 });
+
+for (const variant of ['whitespace', 'earlier-command']) {
+  test(`structured Live picker rejects a same-options replacement with changed prompt ${variant}`, async t => {
+    const initialLines = variant === 'whitespace'
+      ? ['⏺ Allow Bash(echo "a b")?', '  1. Yes', '❯ 2. No, explain', '  Esc to cancel']
+      : ['⏺ Approval required: run command?',
+        ...Array.from({ length: 10 }, (_, i) => '  ⎿ continuation ' + (i + 1)),
+        '  Do you approve?', '  1. Yes', '❯ 2. No, explain', '  Esc to cancel'];
+    const replacedLines = variant === 'whitespace'
+      ? ['⏺ Allow Bash(echo "a  b")?', '  1. Yes', '❯ 2. No, explain', '  Esc to cancel']
+      : ['⏺ Approval required: delete database?', ...initialLines.slice(1)];
+    await withLivePage(t, {
+      handler: async m => {
+        if (!m.key) return basePayload({ reset: true, resetReason: 'initial', liveStatus: 'awaiting-approval', events: FIXTURE.events });
+        await new Promise(resolve => setTimeout(resolve, 450));
+        return basePayload({ liveStatus: 'awaiting-approval', events: [], startOffset: 1000, endOffset: 2000 });
+      },
+    }, async ({ page, host }) => {
+      const fenced = wireFenceHost(host);
+      await waitRendered(page);
+      await sendBottom(host, page, SESSION, initialLines);
+      await page.waitForFunction(() => document.querySelector('#tuiControls').classList.contains('on')
+        && [...document.querySelectorAll('#tuiControls button.opt')].some(b => /No, explain/.test(b.textContent)), null, { timeout: 8000 });
+      await page.evaluate(() => {
+        const b = [...document.querySelectorAll('#tuiControls button.opt')].find(x => /No, explain/.test(x.textContent));
+        b.click();
+      });
+      await sendBottom(host, page, SESSION, replacedLines);
+      await page.waitForTimeout(800);
+      assert.equal(fenced.fences.length, 0, 'identical-option replacement never receives a fence');
+      assert.equal(fenced.inputs.length, 0, 'stale choice is not sent for a changed prompt identity');
+      await page.waitForFunction(() => document.querySelector('#tuiControls').classList.contains('on')
+        && [...document.querySelectorAll('#tuiControls button.opt')].some(b => /No, explain/.test(b.textContent)), null, { timeout: 5000 });
+      await page.evaluate(() => {
+        const b = [...document.querySelectorAll('#tuiControls button.opt')].find(x => /No, explain/.test(x.textContent));
+        b.click();
+      });
+      await waitFor(() => fenced.inputs.length >= 1, 'fresh prompt choice reaches the host', 6000);
+      assert.equal(fenced.fences.length, 1, 'fresh choice is fenced once');
+      assert.equal(fenced.inputs[0].text, '2\r', 'fresh click sends the new prompt option sequence');
+    });
+  });
+}

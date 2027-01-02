@@ -2466,7 +2466,11 @@ function pickerChoiceSeq(picker, index){
 }
 function pickerMenuSig(picker){
   if(!picker || !picker.options || !picker.options.length) return '';
-  const ctx=(picker.context||[]).map(s=>String(s||'').replace(/\s+/g,' ').trim()).filter(Boolean).join('\u0003');
+  // Identity requires the complete prompt/context block and keeps its whitespace verbatim: quoted
+  // commands differing only by internal spacing, or a changed command above many continuation rows,
+  // must never compare equal for two prompts that happen to share the same option labels.
+  if(!Array.isArray(picker.context) || !picker.context.length) return '';
+  const ctx=picker.context.map(s=>String(s==null?'':s)).join('\u0003');
   return String(picker.selected|0)+'\u0001'+picker.options.map(o=>String(o.text||'')).join('\u0002')+'\u0004'+ctx;
 }
 // A numbered option answers with its digit; a cursor menu answers with arrows. Both end in Enter.
