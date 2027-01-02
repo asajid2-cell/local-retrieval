@@ -782,6 +782,98 @@ class HardeningTests(unittest.TestCase):
             live_chat.MAX_PAGE_EVENTS = old_events
 
 
+class StreamingRevisionTests(unittest.TestCase):
+    def _assistant(self, mid, text, stop=None):
+        return {"type": "assistant", "uuid": "u-" + mid + "-" + str(len(text)),
+                "timestamp": "2027-01-01T10:00:00Z",
+                "message": {"id": mid, "role": "assistant",
+                            "content": [{"type": "text", "text": text}],
+                            "stop_reason": stop}}
+
+    def _user(self, text):
+        return {"type": "user", "uuid": "u-user-" + text, "timestamp": "2027-01-01T09:59:00Z",
+                "message": {"role": "user", "content": text}}
+
+    def test_growing_assistant_run_is_deferred_then_emitted_complete(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            with open(path, "wb") as fh:
+                fh.write((json.dumps(self._assistant("msg_grow_C", "Hello")) + "\n").encode())
+            p1 = live_chat._read_after(path, "grow|k", 0)
+            self.assertEqual(p1["events"], [], "incomplete trailing assistant run is not sliced across polls")
+            self.assertEqual(p1["endOffset"], 0)
+            self.assertFalse(p1["hasNewer"])
+            with open(path, "ab") as fh:
+                fh.write((json.dumps(self._assistant("msg_grow_C", " world")) + "\n").encode())
+            p2 = live_chat._read_after(path, "grow|k", p1["endOffset"])
+            self.assertEqual(p2["events"], [])
+            self.assertEqual(p2["endOffset"], 0)
+            with open(path, "ab") as fh:
+                fh.write((json.dumps(self._assistant("msg_grow_C", "!", "end_turn")) + "\n").encode())
+            p3 = live_chat._read_after(path, "grow|k", p2["endOffset"])
+            self.assertEqual(len(p3["events"]), 1)
+            ev = p3["events"][0]
+            self.assertEqual(ev["id"], "msg:msg_grow_C#text:0")
+            self.assertEqual(ev["text"], "Hello world!")
+            self.assertEqual(p3["endOffset"], os.path.getsize(path))
+            self.assertFalse(p3["hasNewer"])
+            p4 = live_chat._read_after(path, "grow|k", p3["endOffset"])
+            self.assertEqual(p4["events"], [])
+
+            # A complete earlier user event is returned while the trailing incomplete run stays deferred.
+            with open(path, "ab") as fh:
+                fh.write((json.dumps(self._user("done first")) + "\n").encode())
+                fh.write((json.dumps(self._assistant("msg_grow_D", "partial")) + "\n").encode())
+            p5 = live_chat._read_after(path, "grow|k", p4["endOffset"])
+            self.assertEqual([e["role"] for e in p5["events"]], ["user"])
+            self.assertLess(p5["endOffset"], os.path.getsize(path))
+        finally:
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_resumable_oversized_line_skip_preserves_later_messages(self):
+        live_chat.reset_caches()
+        old_record = live_chat.MAX_RECORD_BYTES
+        old_scan = live_chat.MAX_LINE_SCAN_BYTES
+        live_chat.MAX_RECORD_BYTES = 256
+        live_chat.MAX_LINE_SCAN_BYTES = 80
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            huge = b'{"type":"attachment","data":"' + b"A" * 380 + b'"}'  # no newline yet
+            with open(path, "wb") as fh:
+                fh.write(huge)
+            page = live_chat._read_after(path, "huge|k", 0)
+            self.assertEqual(page["events"], [])
+            self.assertEqual(page["endOffset"], 0, "cursor never advances into the middle of the huge line")
+            self.assertFalse(page["hasNewer"])
+            with open(path, "ab") as fh:
+                fh.write(b"\n")
+                fh.write((json.dumps(self._user("after huge")) + "\n").encode())
+            # The skip budget is smaller than the line: resumable scans walk it in bounded steps and
+            # still emit the valid message after the newline.
+            got = []
+            cursor = 0
+            for _ in range(12):
+                page = live_chat._read_after(path, "huge|k", cursor)
+                cursor = page["endOffset"]
+                got.extend(page["events"])
+                if any(e.get("text") == "after huge" for e in got):
+                    break
+            names = [e.get("text") for e in got if e.get("role") == "system" and e.get("kind") == "gap"]
+            self.assertTrue(names, "oversized line reported as explicit gap: " + json.dumps(got)[:300])
+            self.assertTrue(any(e.get("text") == "after huge" for e in got),
+                            "valid message after huge line preserved: " + json.dumps(got)[:300])
+        finally:
+            live_chat.MAX_RECORD_BYTES = old_record
+            live_chat.MAX_LINE_SCAN_BYTES = old_scan
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+
 class FenceTests(unittest.TestCase):
     def test_fence_matches_stream_and_viewed_leaf(self):
         base = {"ok": True, "streamKey": "fam|leaf-a", "viewedSessionId": "leaf-a"}

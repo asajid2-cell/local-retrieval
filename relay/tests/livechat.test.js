@@ -218,7 +218,12 @@ test('relay forwards a composer leaf fence immediately before the next input and
     const viewer = new WebSocket(`ws://127.0.0.1:${harness.port}/ws?session=${SESSION}&cols=100&rows=30`);
     await new Promise((res, rej) => { viewer.once('open', res); viewer.once('error', rej); });
     try {
-      viewer.send('f' + JSON.stringify({ s: SESSION, key: FIXTURE.streamKey, leaf: '674546f0-5a0e-453b-8612-cfbbaa3275c8' }));
+      const acks = [];
+      viewer.on('message', raw => {
+        const s = raw.toString();
+        if (s[0] === 'F') { try { acks.push(JSON.parse(s.slice(1))); } catch {} }
+      });
+      viewer.send('f' + JSON.stringify({ s: SESSION, rid: 'fence-1', key: FIXTURE.streamKey, leaf: '674546f0-5a0e-453b-8612-cfbbaa3275c8' }));
       viewer.send('ihello');
       await waitFor(() => hostSeen.some(m => m.t === 'i'), 'fenced input forwarded to host');
       const fenceIdx = hostSeen.findIndex(m => m.t === 'fence');
@@ -227,9 +232,14 @@ test('relay forwards a composer leaf fence immediately before the next input and
       const fence = hostSeen[fenceIdx];
       assert.equal(fence.kind, 'livechat');
       assert.equal(fence.s, SESSION);
+      assert.equal(fence.rid, 'fence-1');
+      assert.ok(fence.channelId, 'fence carries correlated client channel id');
       assert.equal(fence.key, FIXTURE.streamKey);
       assert.equal(fence.leaf, '674546f0-5a0e-453b-8612-cfbbaa3275c8');
       assert.equal(Buffer.from(hostSeen[inputIdx].d, 'base64').toString(), 'hello');
+      // The host acknowledgement for that exact fence reaches only the originating client as F-frame.
+      host.ws.send(JSON.stringify({ t: 'fencer', s: SESSION, rid: 'fence-1', channelId: fence.channelId, ok: true, key: fence.key, leaf: fence.leaf }));
+      await waitFor(() => acks.some(a => a.rid === 'fence-1' && a.ok === true), 'correlated fence ack back to viewer');
       const before = hostSeen.length;
       viewer.send('iworld');
       await waitFor(() => hostSeen.slice(before).some(m => m.t === 'i'), 'plain input after fence');

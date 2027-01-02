@@ -508,7 +508,22 @@ test('composer fails closed on unresolved Gateway stream, serializes double subm
       window.__har61Pastes = [];
       window.__har61Inputs = [];
       try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
-      try { ws.send = data => { window.__har61Inputs.push(String(data)); }; } catch (e) {}
+      try {
+        ws.send = data => {
+          const raw = String(data);
+          window.__har61Inputs.push(raw);
+          if (raw[0] === 'f') {
+            try {
+              const f = JSON.parse(raw.slice(1));
+              if (f && f.rid && !f.cancel) {
+                onLiveChatFenceAck('F' + JSON.stringify({
+                  t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+                }));
+              }
+            } catch (e) {}
+          }
+        };
+      } catch (e) {}
       const ta = document.querySelector('#threadinput');
       ta.value = 'single serialized send';
       const form = document.querySelector('#composer');
@@ -529,6 +544,122 @@ test('composer fails closed on unresolved Gateway stream, serializes double subm
     assert.equal(JSON.parse(fences[0].slice(1)).key, FIXTURE.streamKey, 'fence carries the verified stream key');
     assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'Enter is never sent after the leaf changed during paste');
     assert.ok(!out.disabled, 'send button is re-enabled after the in-flight lock clears');
+  });
+});
+
+test('composer keeps draft and sends no Enter on rejected host fence or leaf switch after paste', async t => {
+  const events = [{ id: 'origin-1#0', role: 'user', kind: 'text', text: 'origin leaf', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: false, code: 'livechat-fence',
+              detail: 'active leaf changed', key: f.key, leaf: f.leaf,
+            }));
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'host rejects this paste';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'host rejects this paste', 'draft remains when the host rejects the paste fence');
+    assert.equal(out.inputs.filter(d => d.startsWith('f')).length, 1, 'fence sent with paste');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter after rejected host acknowledgement');
+    assert.ok(!out.disabled, 'button re-enabled after rejection');
+  });
+
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            // Simulate a live poll delivering a leaf switch A->B right after paste, before Enter.
+            const e = window.__muxLiveChatDebug.state['tab-2bf8'];
+            e.streamKey = 'root|leaf15'; e.viewedSessionId = 'leaf15'; e.speaker = 'Leaf 15: other';
+            e.resetGen = (e.resetGen || 0) + 1;
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+            }));
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'must not enter leaf B';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'must not enter leaf B', 'draft stays when original leaf identity changed after paste');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter into the new leaf');
+    assert.equal(out.inputs.filter(d => d.startsWith('f')).length, 1, 'second verification/fence not sent for a different leaf');
+    assert.ok(!out.disabled, 'button re-enabled after origin mismatch');
+  });
+});
+
+test('live poll replaces a streamed event revision under the same id instead of duplicating it', async t => {
+  let rev = 0;
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) {
+        return basePayload({ reset: true, resetReason: 'initial', events: [
+          { id: 'msg_rev#text:0', role: 'assistant', kind: 'text', text: 'Hello', ts: '2027-01-01T10:00:00Z' },
+        ], startOffset: 1000, endOffset: 1500 });
+      }
+      rev += 1;
+      return basePayload({ events: [
+        { id: 'msg_rev#text:0', role: 'assistant', kind: 'text',
+          text: rev === 1 ? 'Hello world' : 'Hello world!', ts: '2027-01-01T10:00:00Z' },
+      ], startOffset: 1000, endOffset: 1500 + rev });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /Hello world/.test(document.querySelector('#threads').innerText), null, { timeout: 8000 });
+    await page.evaluate(() => window.__muxLiveChatDebug.poll('tab-2bf8'));
+    await page.waitForFunction(() => /Hello world!/.test(document.querySelector('#threads').innerText), null, { timeout: 8000 });
+    const out = await page.evaluate(() => ({
+      ids: [...document.querySelectorAll('#threads .th-msg[data-id]')].map(n => n.dataset.id),
+      texts: [...document.querySelectorAll('#threads .th-msg .th-body')].map(n => n.textContent.trim()),
+    }));
+    assert.deepEqual(out.ids, ['msg_rev#text:0'], 'revision updates the one existing bubble, no duplicate id');
+    assert.equal(out.texts.length, 1);
+    assert.equal(out.texts[0], 'Hello world!');
   });
 });
 

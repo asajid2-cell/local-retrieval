@@ -2595,12 +2595,12 @@ async function liveChatFetch(name, params){
 }
 function setLiveEntryFromTail(e, d){
   const prevKey=e.streamKey;
-  const events=[]; const ids=new Set();
+  const events=[]; const ids=new Set(); const byId=Object.create(null);
   for(const ev of (Array.isArray(d.events)?d.events:[])){
     if(!ev || !ev.id || ids.has(ev.id)) continue;
-    ids.add(ev.id); events.push(ev);
+    ids.add(ev.id); events.push(ev); byId[ev.id]=ev;
   }
-  e.status='ready'; e.events=events; e.ids=ids;
+  e.status='ready'; e.events=events; e.ids=ids; e.byId=byId;
   e.streamKey=String(d.streamKey||''); e.startOffset=Number(d.startOffset)||0; e.endOffset=Number(d.endOffset)||0;
   e.fileId=String(d.fileId||''); e.startAnchor=String(d.startAnchor||''); e.endAnchor=String(d.endAnchor||'');
   e.hasOlder=!!d.hasOlder; e.hasNewer=!!d.hasNewer;
@@ -2618,9 +2618,20 @@ function setLiveEntryFromTail(e, d){
 }
 function appendLiveEvents(e, d){
   let added=0;
+  if(!e.byId) e.byId=Object.create(null);
   for(const ev of (Array.isArray(d.events)?d.events:[])){
-    if(!ev || !ev.id || e.ids.has(ev.id)) continue;
-    e.ids.add(ev.id); e.events.push(ev); added++;
+    if(!ev || !ev.id) continue;
+    if(e.ids.has(ev.id)){
+      const prev=e.byId[ev.id];
+      // Cross-poll revision of the same stable event id (e.g. streamed assistant text): replace the
+      // stored event object so the keyed renderer refreshes its text instead of discarding the update.
+      if(prev && JSON.stringify(prev)!==JSON.stringify(ev)){
+        const idx=e.events.indexOf(prev);
+        if(idx>=0){ e.events[idx]=ev; e.byId[ev.id]=ev; added++; }
+      }
+      continue;
+    }
+    e.ids.add(ev.id); e.byId[ev.id]=ev; e.events.push(ev); added++;
   }
   return added;
 }
@@ -2753,6 +2764,8 @@ function loadEarlierLiveChat(name){
     for(const ev of (Array.isArray(d.events)?d.events:[])){
       if(!ev || !ev.id || e.ids.has(ev.id)) continue;
       e.ids.add(ev.id); additions.push(ev); added++;
+      if(!e.byId) e.byId=Object.create(null);
+      e.byId[ev.id]=ev;
     }
     if(additions.length) e.events=additions.concat(e.events);
     e.startOffset=Number(d.startOffset)||0; e.hasOlder=!!d.hasOlder;
@@ -2776,13 +2789,40 @@ function liveChatLegacySendAllowed(e){
   // composer path. A Gateway tab whose structured stream is unresolved or failed stays fail-closed.
   return !!(e && (e.status==='unsupported' || e.code==='no-gateway-session'));
 }
-function sendLiveChatFence(name, e){
+const liveChatFenceWaiters = new Map();
+function onLiveChatFenceAck(s){
+  let m; try{ m=JSON.parse(s.slice(1)); }catch(e){ return; }
+  if(!m || m.t!=='fencer') return;
+  const rid=String(m.rid||'');
+  const cb=liveChatFenceWaiters.get(rid);
+  if(!cb) return;
+  liveChatFenceWaiters.delete(rid);
+  cb({ok:!!m.ok, code:m.code||'', detail:m.detail||'', key:m.key||'', leaf:m.leaf||''});
+}
+function cancelLiveChatFence(name, rid){
+  if(!rid) return;
+  try{ if(ws && ws.readyState===1) ws.send('f'+JSON.stringify({s:name, rid, cancel:true})); }catch(e){}
+  const cb=liveChatFenceWaiters.get(rid);
+  if(cb){ liveChatFenceWaiters.delete(rid); cb({ok:false, code:'cancelled'}); }
+}
+function beginLiveChatFence(name, e){
   // Host-enforced dispatch fence: accompanies the next terminal input only, so muxd re-checks the
-  // active leaf at the moment it accepts the bytes (not merely when this page asked).
-  if(!e || e.status!=='ready') return true;
-  if(!(ws && ws.readyState===1)) return false;
-  try{ ws.send('f'+JSON.stringify({s:name, key:String(e.streamKey||''), leaf:String(e.viewedSessionId||'')})); return true; }
-  catch(err){ return false; }
+  // active leaf at the moment it accepts the bytes and acknowledges the correlated rid back.
+  if(!e || e.status!=='ready') return {rid:'', promise:Promise.resolve({ok:true, legacy:true})};
+  if(!(ws && ws.readyState===1)) return {rid:'', promise:Promise.resolve({ok:false, code:'offline'})};
+  const rid='lf'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+  const promise=new Promise(resolve=>{
+    const timer=setTimeout(()=>{
+      if(liveChatFenceWaiters.delete(rid)) resolve({ok:false, code:'timeout', detail:'Host did not acknowledge the leaf fence'});
+    }, 6000);
+    liveChatFenceWaiters.set(rid, ack=>{ clearTimeout(timer); resolve(ack); });
+    try{ ws.send('f'+JSON.stringify({s:name, rid, key:String(e.streamKey||''), leaf:String(e.viewedSessionId||'')})); }
+    catch(err){
+      clearTimeout(timer); liveChatFenceWaiters.delete(rid);
+      resolve({ok:false, code:'send-failed', detail:String(err&&err.message||err)});
+    }
+  });
+  return {rid, promise};
 }
 async function fenceLiveChatBeforeSend(name){
   if(chatMode!=='live') return true;
@@ -3414,10 +3454,23 @@ async function sendThreadMessage(){
   const prevSendDisabled=sendBtn?!!sendBtn.disabled:false;
   if(sendBtn) sendBtn.disabled=true;
   try {
+    const lcInitial=liveChatState[sendTarget];
+    const structuredLive=!!(lcInitial && lcInitial.status==='ready');
+    const originKey=String((lcInitial&&lcInitial.streamKey)||'');
+    const originLeaf=String((lcInitial&&lcInitial.viewedSessionId)||'');
+    const originReset=(lcInitial&&lcInitial.resetGen)||0;
+    const originGen=String((lcInitial&&lcInitial.fileId)||'');
+    const changedFromOrigin=(e)=>{
+      return structuredLive && (!e || String(e.streamKey||'')!==originKey
+        || String(e.viewedSessionId||'')!==originLeaf
+        || (e.resetGen||0)!==originReset || String(e.fileId||'')!==originGen);
+    };
     if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
     if(current!==sendTarget) return;
+    if(changedFromOrigin(liveChatState[sendTarget])){
+      flash('Active leaf changed — review before sending. Your text is still here.'); return;
+    }
     const lcNow=liveChatState[sendTarget];
-    const structuredLive=!!(lcNow && lcNow.status==='ready');
     if(structuredLive && !(ws && ws.readyState===1)){
       flash('Not sent — live connection needed to verify the active leaf. Your text is still here.');
       return;
@@ -3427,8 +3480,9 @@ async function sendThreadMessage(){
     // and a refused buffer is a DROP, not a queue. Clearing the box before that was known is how a message
     // could disappear with nothing on screen and nothing in the session.
     if(!(ws && ws.readyState===1) && !inputQueue){ flash('Not sent - no connection. Your text is still here.'); return; }
-    if(!sendLiveChatFence(sendTarget, lcNow)){
-      flash('Not sent — could not verify the active leaf. Your text is still here.'); return;
+    const pasteFence=beginLiveChatFence(sendTarget, lcNow);
+    if(!pasteFence.rid && structuredLive){
+      flash('Not sent — could not fence the active leaf. Your text is still here.'); return;
     }
     const seen=[];
     inputSendProbe.sink=seen;
@@ -3438,18 +3492,44 @@ async function sendThreadMessage(){
     let settled=[]; try{ settled=await Promise.all(seen.map(r=>Promise.resolve(r))); }catch(e){}
     const status = (!pasted || settled.includes('dropped') || !settled.length) ? 'dropped'
                  : (settled.includes('sent') ? 'sent' : 'queued');
-    if(status==='dropped'){ flash('Not sent - nothing reached the session. Your text is still here.'); return; }
-    // Re-verify the leaf/stream after the paste has settled and immediately before Enter, so a leaf
-    // switch or stream reset during paste cannot route this draft to another agent.
+    if(status==='dropped'){
+      cancelLiveChatFence(sendTarget, pasteFence.rid);
+      flash('Not sent - nothing reached the session. Your text is still here.'); return;
+    }
+    const pasteAck=await pasteFence.promise;
+    if(!pasteAck.ok && !pasteAck.legacy){
+      flash('Not sent — '+(pasteAck.detail||pasteAck.code||'host rejected the active leaf')+'. Your text is still here.');
+      return;
+    }
+    // Re-verify the ORIGINAL leaf/stream after paste, immediately before Enter. A poll switching A->B
+    // must not let a second check capture B and authorize Enter into the new leaf.
+    if(changedFromOrigin(liveChatState[sendTarget])){
+      flash('Active leaf changed — review before sending. Your text is still here.'); return;
+    }
     if(!(await fenceLiveChatBeforeSend(sendTarget))) return;
     if(current!==sendTarget) return;
-    if(!sendLiveChatFence(sendTarget, liveChatState[sendTarget])){
-      flash('Not sent — could not verify the active leaf before Enter. Your text is still here.'); return;
+    const lcBeforeEnter=liveChatState[sendTarget];
+    if(changedFromOrigin(lcBeforeEnter)){
+      flash('Active leaf changed — review before sending. Your text is still here.'); return;
     }
-    // Only now is the text committed: clear the box, then send the Enter the terminal would have sent.
+    const enterFence=beginLiveChatFence(sendTarget, lcBeforeEnter);
+    if(!enterFence.rid && structuredLive){
+      flash('Not sent — could not fence the active leaf before Enter. Your text is still here.'); return;
+    }
+    let enterSent=false;
+    try{ send('i','\r'); enterSent=true; }catch(e){}
+    if(!enterSent){
+      cancelLiveChatFence(sendTarget, enterFence.rid);
+      flash('Not sent - no connection. Your text is still here.'); return;
+    }
+    const enterAck=await enterFence.promise;
+    if(!enterAck.ok && !enterAck.legacy){
+      flash('Enter was not accepted — '+(enterAck.detail||enterAck.code||'active leaf changed')+'. Your text is still here.');
+      return;
+    }
+    // Only now is the text committed: clear the box and show the optimistic turn.
     ta.value=''; ta.style.height='auto';
     hideSlashTray();
-    try{ send('i','\r'); }catch(e){}
     markActive();
     if(!chatSurfaceActive()) return;
     // The message the user just sent belongs on screen immediately, before the app echoes it back.
@@ -7621,7 +7701,7 @@ function connect(name, isRetry){
       if(inputQueue) inputQueue.reconnect(name).catch(err => flash('Buffered input not flushed: '+(err&&err.message||err)));
     };
     sock.onmessage = e => { if(!fresh()) return;
-      if(typeof e.data==='string'){ onControl(e.data); return; }     // control frame: shared window size
+      if(typeof e.data==='string'){ if(e.data[0]==='F'){ onLiveChatFenceAck(e.data); return; } onControl(e.data); return; }     // control frame: shared window size
       const out = new Uint8Array(e.data);
       noteSessionOutput(out, name);   // mouse-mode tracking + leak detection, BEFORE the frozen path can swallow it
       if(isFrozen()){ bufferFrozenOutput(out); return; }   // FROZEN for selection: buffer output; a repaint would wipe the highlight

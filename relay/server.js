@@ -521,7 +521,7 @@ function sendHostLiveChatFence(name, client) {
   const fence = client && client.liveChatFence;
   if (client) client.liveChatFence = null;
   if (!fence) return true;
-  return sendHost({ t: 'fence', s: name, kind: 'livechat', key: fence.key, leaf: fence.leaf });
+  return sendHost({ t: 'fence', s: name, kind: 'livechat', rid: fence.rid, channelId: client.id, key: fence.key, leaf: fence.leaf });
 }
 function sendHostInput(name, channelId, body, rid = '') {
   if (!hostUp()) return false;
@@ -4869,6 +4869,16 @@ wssHost.on('connection', (ws, req) => {
     } else if (m.t === 'livechatr') {
       const f = pendingLiveChats.get(m.rid);
       if (f) { pendingLiveChats.delete(m.rid); f(m); }
+    } else if (m.t === 'fencer') {
+      const n = strictMuxName(m.s); const st = sessions.get(n); if (!st) return;
+      const c = st.clients.get(String(m.channelId || '')); if (!c || c.ws.readyState !== 1) return;
+      try {
+        c.ws.send('F' + JSON.stringify({
+          t: 'fencer', s: n, rid: String(m.rid || ''), ok: !!m.ok,
+          code: String(m.code || ''), detail: String(m.detail || ''),
+          key: String(m.key || ''), leaf: String(m.leaf || ''),
+        }));
+      } catch {}
     } else if (m.t === 'killed' || m.t === 'killResult') {
       const n = strictMuxName(m.s);
       const pending = pendingHostKills.get(String(m.rid || ''));
@@ -5926,9 +5936,11 @@ wss.on('connection', async (ws, req) => {
         // into. It rides to the PC host immediately before the next input so muxd verifies at dispatch.
         try {
           const f = JSON.parse(s.slice(1));
-          if (f && typeof f.key === 'string' && f.key.length > 0 && f.key.length <= 512
+          if (f && f.cancel === true) { client.liveChatFence = null; return; }
+          if (f && typeof f.rid === 'string' && f.rid.length > 0 && f.rid.length <= 80
+              && typeof f.key === 'string' && f.key.length > 0 && f.key.length <= 512
               && typeof f.leaf === 'string' && f.leaf.length > 0 && f.leaf.length <= 128) {
-            client.liveChatFence = { key: f.key, leaf: f.leaf };
+            client.liveChatFence = { rid: f.rid, key: f.key, leaf: f.leaf };
           }
         } catch {}
         return;

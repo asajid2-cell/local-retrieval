@@ -1203,6 +1203,10 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
         chunk = _read_at(path, start, size - start)
         entries, consumed = _split_complete_lines(chunk, start)
         end_offset = start + consumed
+    deferred_start = _should_defer_trailing_run(entries)
+    if deferred_start is not None:
+        entries = [(s, raw) for s, raw in entries if s < deferred_start]
+        end_offset = deferred_start
     normalized = _normalize_lines(entries, stream_key)
     if skipped:
         normalized.insert(0, (_gap_event(skipped[0], skipped[1] - skipped[0], "partial/oversized"),
@@ -1216,23 +1220,68 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
             "endOffset": end_offset, "hasOlder": start_offset > 0, "reset": True}
 
 
-def _skip_oversized_line(path, pos, size, limit=MAX_LINE_SCAN_BYTES):
+def _should_defer_trailing_run(raw_entries):
+    """Start offset of a trailing incomplete assistant message run, or None.
+
+    A page must never end in the middle of a streamed assistant message: the next poll would read
+    only its continuation under the same stable event id and lose the prefix. Deferring the whole
+    trailing run keeps the cursor at its start until stop_reason arrives, then one poll emits the
+    reconstructed full revision.
+    """
+    if not raw_entries:
+        return None
+    last_info = _assistant_record_info(raw_entries[-1][1])
+    if not last_info:
+        return None
+    last_rec, message_id = last_info
+    last_msg = last_rec.get("message") if isinstance(last_rec.get("message"), dict) else {}
+    if last_msg.get("stop_reason"):
+        return None
+    start_idx = len(raw_entries) - 1
+    while start_idx > 0:
+        prev_info = _assistant_record_info(raw_entries[start_idx - 1][1])
+        if not prev_info or prev_info[1] != message_id:
+            break
+        prev_rec = prev_info[0]
+        prev_msg = prev_rec.get("message") if isinstance(prev_rec.get("message"), dict) else {}
+        if prev_msg.get("stop_reason"):
+            break
+        start_idx -= 1
+    return raw_entries[start_idx][0]
+
+
+def _skip_oversized_line(path, pos, size, stream_key="", limit=None):
     """Skip one forward record line whose newline lies beyond the initial read window.
 
-    Bounded scan: never returns a cursor in the middle of a line. If no newline appears within the
-    scan budget, consume the remainder as one explicit oversized gap (cursor reaches EOF).
+    Bounded scan with resumable progress: never advances the caller cursor into the middle of a
+    line. If no newline fits in this scan budget, remember progress on the PC and return None so a
+    later poll resumes at the next chunk instead of consuming the rest of the file (and every
+    valid message after the huge line).
     """
-    cursor = pos
-    end_limit = min(size, pos + limit)
+    if limit is None:
+        limit = MAX_LINE_SCAN_BYTES
+    key = (str(stream_key or ""), int(pos))
+    if len(_OVERSIZED_SKIP) > 256:
+        _OVERSIZED_SKIP.clear()
+    cursor = int(_OVERSIZED_SKIP.get(key, pos) or pos)
+    if cursor < pos or cursor > size:
+        cursor = pos
+    end_limit = min(size, cursor + limit)
     while cursor < end_limit:
         block = _read_at(path, cursor, min(65536, end_limit - cursor))
         if not block:
             break
         idx = block.find(b"\n")
         if idx >= 0:
+            _OVERSIZED_SKIP.pop(key, None)
             return cursor + idx + 1
         cursor += len(block)
-    return size
+    if cursor >= size:
+        # Still no newline: the huge record itself is torn/unfinished. Keep progress for next poll.
+        _OVERSIZED_SKIP[key] = cursor
+        return None
+    _OVERSIZED_SKIP[key] = cursor
+    return None
 
 
 def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None):
@@ -1266,7 +1315,10 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                 torn_tail = True
                 break  # torn trailing record: leave it unread for the next poll
             skip_start = pos
-            skip_end = _skip_oversized_line(path, pos, size)
+            skip_end = _skip_oversized_line(path, pos, size, stream_key=stream_key)
+            if skip_end is None:
+                torn_tail = True  # resumable skip in progress; cursor stays before the huge line
+                break
             if skip_end <= skip_start:
                 break
             gap_tuples.append((_gap_event(skip_start, skip_end - skip_start, "oversized"),
@@ -1287,16 +1339,22 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
             if not run_complete and pos < size and (pos - after) < hard_cap:
                 continue  # finish the streamed assistant message before ending this page
             break
+    deferred_start = _should_defer_trailing_run(raw_entries)
+    if deferred_start is not None:
+        raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
     normalized = _normalize_lines(raw_entries, stream_key) if raw_entries else []
     entries = normalized + gap_tuples
     entries.sort(key=lambda row: (row[1], row[2]))
     if not entries:
-        return {"events": [], "startOffset": after, "endOffset": pos,
-                "hasNewer": (pos < size) and not torn_tail, "reset": False}
+        end_at = deferred_start if deferred_start is not None else pos
+        return {"events": [], "startOffset": after, "endOffset": end_at,
+                "hasNewer": (deferred_start is None) and (pos < size) and not torn_tail, "reset": False}
     trimmed = _trim_events_by_line(entries, max_events, keep_tail=False)
     end_offset = trimmed[-1][2]  # end of last returned record (includes its newline)
+    if deferred_start is not None:
+        end_offset = min(end_offset, deferred_start)
     more_entries = len(trimmed) < len(entries)
-    has_newer = more_entries or ((end_offset < size) and not torn_tail)
+    has_newer = more_entries or ((deferred_start is None) and (end_offset < size) and not torn_tail)
     return {"events": [e for e, _s, _e in trimmed], "startOffset": after,
             "endOffset": min(end_offset, size), "hasNewer": has_newer, "reset": False}
 
@@ -1438,6 +1496,7 @@ def _cursor_anchor(path, offset, size=None):
 
 
 _STREAM_SEEN = {}  # streamKey -> {fileId, size, mtime_ns} for same-size in-place rewrite detection
+_OVERSIZED_SKIP = {}  # (streamKey, lineStart) -> resumable scan cursor while skipping a huge line
 
 
 def _parse_cursor(value, name):
@@ -1558,3 +1617,4 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
 def reset_caches():
     _TOOL_NAMES.clear()
     _STREAM_SEEN.clear()
+    _OVERSIZED_SKIP.clear()
