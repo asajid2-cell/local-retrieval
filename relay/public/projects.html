@@ -274,7 +274,7 @@ const $ = s => document.querySelector(s);
 const LS = { get:(k,d)=>{ try{ return JSON.parse(localStorage.getItem(k)) ?? d; }catch(e){ return d; } }, set:(k,v)=>{ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} } };
 const esc = s => String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let data={collections:[]}, sessions=[], built=false, sig=null, curDetail=null, detailOrigin=null, showAllPcTabs=false;
-let initialLoadFailed=false, loadSeq=0, connFailed=false;
+let initialLoadFailed=false, loadSeq=0, connFailed=false, retryBusy=false;
 const rows=[];           // master rows: [{id,name,crow,crun,total,coll}]
 const visibleChats=[];   // currently-rendered detail/search chat rows: [{key,ch,btn}]
 let _markRowsPending=false;
@@ -297,7 +297,11 @@ function markScrollportRows(){
 }
 
 function ago(ts){ const s=Math.floor((Date.now()-ts)/1000); if(s<60)return s+'s ago'; if(s<3600)return Math.floor(s/60)+'m ago'; if(s<86400)return Math.floor(s/3600)+'h ago'; return Math.floor(s/86400)+'d ago'; }
-function appLive(d=data){ return !!(d && (d.appLive ?? d.live)); }
+function appLive(d){
+  if(d===undefined && connFailed) return false;
+  const src = d===undefined ? data : d;
+  return !!(src && (src.appLive ?? src.live));
+}
 function bridgeLive(d){
   if(d===undefined && connFailed) return false;   // actions must not trust a stale snapshot while the current read failed
   const src = d===undefined ? data : d;
@@ -313,7 +317,7 @@ function renderSync(d=data, opts={}){
   const live = appLive(d), bridge = bridgeLive(d);   // explicit d: a successful payload sets truth even on a recovered load
   const stamp = d.appSyncedAt ?? d.syncedAt;
   const retry=$('#retrypill');
-  if(retry){ retry.hidden=!(failed || !bridge); retry.disabled=false; retry.title=failed ? 'Reload projects from the relay' : 'Try the PC connection again'; }
+  if(retry){ retry.hidden=!(failed || !bridge); retry.disabled = retryBusy && !retry.hidden; retry.title=failed ? 'Reload projects from the relay' : 'Try the PC connection again'; }
   $('#wscolbtn').disabled=failed || !live;
   $('#containerbtn').disabled=failed || !bridge;
   $('#wscolbtn').title=failed
@@ -1279,7 +1283,7 @@ function goBack(){
 $('#backproj').onclick = goBack;
 $('#projfilter').addEventListener('input', applyFilter);
 $('#refreshpill').onclick = ()=> location.reload();
-$('#retrypill').onclick = async ()=>{ const b=$('#retrypill'); if(b.disabled) return; b.disabled=true; b.textContent='\u21bb Retrying\u2026'; try{ await load(); } finally { b.disabled=false; b.textContent='\u21bb Retry now'; } };
+$('#retrypill').onclick = async ()=>{ const b=$('#retrypill'); if(retryBusy) return; retryBusy=true; b.disabled=true; b.textContent='\u21bb Retrying\u2026'; try{ await load(); } finally { retryBusy=false; b.disabled=false; b.textContent='\u21bb Retry now'; } };
 $('#wscolbtn').onclick = addWorkspaceToCollection;
 $('#containerbtn').onclick = openContainerAdmin;
 $('#containerclose').onclick = ()=> $('#containerdlg').close();
@@ -1304,8 +1308,9 @@ async function load(){
   try{
     const response=await fetch('api/projects',{headers:{'Content-Type':'application/json'}});
     if(!response.ok) throw new Error('HTTP '+response.status);
-    nd=await response.json();
-    if(!nd || typeof nd!=='object' || Array.isArray(nd)) throw new Error('invalid projects response');
+    const parsed=await response.json();
+    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) throw new Error('invalid projects response');
+    nd=parsed;
   }catch(e){ projectsFailed=true; }
   try{
     const response=await fetch('api/sessions',{headers:{'Content-Type':'application/json'}});

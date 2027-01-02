@@ -650,6 +650,10 @@ test('the chats page shows PC archive unavailable when discovery is unreachable 
       true,
       'an unreachable archive must expose a Retry connection control',
     );
+    const retryBox = await page.locator('#connretry').boundingBox();
+    assert.ok(retryBox && retryBox.x >= 0 && retryBox.x + retryBox.width <= 391, 'Retry connection stays inside the 390px viewport');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true,
+      'long archive error text wraps instead of pushing Retry connection off a 390px viewport');
 
     reachable = true;
     await page.locator('#connretry').click();
@@ -706,7 +710,7 @@ test('Projects reports a live PC bridge even when the desktop app is closed', as
 test('Projects connection failure is explicit, offline is actionable, and Retry PC recovers in place', async t => {
   if (skipWithoutChromium(t)) return;
   await withBrowserRelay({ name: 'projects-retry', alive: true, shellOnly: true }, async ({ harness, page }) => {
-    let projectsReads = 0;
+    let phase = 'malformed';
     const offline = {
       schemaVersion: 3, decks: [], collections: [], allChats: [],
       host: '', syncedAt: 0, appSyncedAt: 0, runningSyncedAt: 0,
@@ -720,17 +724,18 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
       appLive: false, bridgeLive: true, live: true,
     };
     await page.route('**/api/projects', route => {
-      projectsReads += 1;
-      if (projectsReads === 1) return route.abort('failed');
-      return route.fulfill({ json: projectsReads === 2 ? offline : online });
+      if (phase === 'malformed') return route.fulfill({ json: [] });   // HTTP 200 with a non-object payload
+      return route.fulfill({ json: phase === 'offline' ? offline : online });
     });
     await page.goto(`http://127.0.0.1:${harness.port}/projects.html`, { waitUntil: 'domcontentloaded' });
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
       return /Could not load projects/.test(text) && await page.locator('#retrypill').isVisible() ? true : null;
-    }, 'Projects failed-fetch state', TEST_TIMEOUT_MS);
+    }, 'Projects malformed-response state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), false);
+    assert.match(await page.locator('#viewList').innerText(), /Projects could not be loaded/, 'a malformed truthy response must not become page data');
 
+    phase = 'offline';
     await page.locator('#retrypill').click();
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
@@ -738,6 +743,7 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
     }, 'Projects offline state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), false);
 
+    phase = 'online';
     await page.locator('#retrypill').click();
     await waitFor(async () => {
       const text = await page.locator('#synctext').innerText();
@@ -745,7 +751,6 @@ test('Projects connection failure is explicit, offline is actionable, and Retry 
     }, 'Projects recovered state', TEST_TIMEOUT_MS);
     assert.equal(await page.locator('#containerbtn').isEnabled(), true);
     assert.equal(await page.locator('#retrypill').isVisible(), false);
-    assert.ok(projectsReads >= 3, 'each Retry reads the current projection again');
   });
 });
 
