@@ -345,6 +345,14 @@ def _family_members(family_root, config_home):
     return by_sid
 
 
+def _gateway_session_live_status(session_id, config_home):
+    data = _read_json(os.path.join(config_home, "gateway-sessions", session_id + ".json"))
+    if not isinstance(data, dict):
+        return ""
+    peer = data.get("peer") if isinstance(data.get("peer"), dict) else {}
+    return str(data.get("status") or peer.get("status") or "")
+
+
 def _index_entry(session_id, config_home):
     data = _read_json(os.path.join(config_home, "leaf-families", "index", session_id + ".json"))
     return data if isinstance(data, dict) else {}
@@ -497,6 +505,7 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
             label = ("Leaf " + str(number) + ": " + name) if (number is not None and name) else (name or viewed_sid[:8])
             leaf = {"sessionId": viewed_sid, "number": number, "name": name or viewed_sid[:8],
                     "label": label, "isRoot": viewed_sid == family_root}
+        viewed_status = _gateway_session_live_status(viewed_sid, config_home) or live_status
         return {
             "ok": True,
             "streamKey": family_root + "|" + viewed_sid,
@@ -506,7 +515,7 @@ def resolve_transcript(root_pid, descendants=None, config_home=None, gateway_pid
             "speaker": leaf["label"],
             "leaf": leaf,
             "gatewayPid": gw_pid,
-            "liveStatus": live_status,
+            "liveStatus": viewed_status,
             "transcriptPath": transcript,
         }
     return last_error
