@@ -2813,7 +2813,10 @@ function beginLiveChatFence(name, e){
   const rid='lf'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
   const promise=new Promise(resolve=>{
     const timer=setTimeout(()=>{
-      if(liveChatFenceWaiters.delete(rid)) resolve({ok:false, code:'timeout', detail:'Host did not acknowledge the leaf fence'});
+      if(liveChatFenceWaiters.delete(rid)){
+        try{ if(ws && ws.readyState===1) ws.send('f'+JSON.stringify({s:name, rid, cancel:true})); }catch(e){}
+        resolve({ok:false, code:'timeout', detail:'Host did not acknowledge the leaf fence'});
+      }
     }, 6000);
     liveChatFenceWaiters.set(rid, ack=>{ clearTimeout(timer); resolve(ack); });
     try{ ws.send('f'+JSON.stringify({s:name, rid, key:String(e.streamKey||''), leaf:String(e.viewedSessionId||'')})); }
@@ -3528,10 +3531,15 @@ async function sendThreadMessage(){
       flash('Not sent — could not fence the active leaf before Enter. Your text is still here.'); return;
     }
     let enterSent=false;
-    try{ send('i','\r'); enterSent=true; }catch(e){}
+    let enterResult=null;
+    try{ enterResult=send('i','\r'); enterSent=true; }catch(e){}
     if(!enterSent){
       cancelLiveChatFence(sendTarget, enterFence.rid);
       flash('Not sent - no connection. Your text is still here.'); return;
+    }
+    if(structuredLive && enterResult!=='sent'){
+      cancelLiveChatFence(sendTarget, enterFence.rid);
+      flash('Not sent — Enter could not be sent on the live socket. Your text is still here.'); return;
     }
     const enterAck=await enterFence.promise;
     if(!enterAck.ok && !enterAck.legacy){

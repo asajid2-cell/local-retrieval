@@ -1224,19 +1224,36 @@ def _read_tail(path, stream_key, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_E
         entries, consumed = _split_complete_lines(chunk, start)
         end_offset = start + consumed
     deferred_start = _should_defer_trailing_run(entries)
+    progressive = []
     if deferred_start is not None:
+        run_entries = [(s, raw) for s, raw in entries if s >= deferred_start]
+        if run_entries:
+            tool_names = _TOOL_NAMES.setdefault(stream_key, {})
+            info0 = _assistant_record_info(run_entries[0][1])
+            builder = _new_assistant_builder(info0[0])
+            builder["tool_names"] = tool_names
+            for _s, raw in run_entries:
+                info_r = _assistant_record_info(raw)
+                if info_r and info_r[1] == builder["message_id"]:
+                    _assistant_builder_add_record(builder, info_r[0])
+            events = _capped_events(
+                _assistant_builder_events(builder, tool_names), deferred_start, end_offset
+            )
+            progressive = [(ev, deferred_start, end_offset) for ev in events]
         entries = [(s, raw) for s, raw in entries if s < deferred_start]
         end_offset = deferred_start
     normalized = _normalize_lines(entries, stream_key)
     if skipped:
         normalized.insert(0, (_gap_event(skipped[0], skipped[1] - skipped[0], "partial/oversized"),
                               skipped[0], skipped[1]))
-    normalized = _trim_events_by_line(normalized, max_events, keep_tail=True)
-    if not normalized:
+    all_entries = normalized + progressive
+    all_entries.sort(key=lambda row: (row[1], row[2]))
+    all_entries = _trim_events_by_line(all_entries, max_events, keep_tail=True)
+    if not all_entries:
         return {"events": [], "startOffset": start, "endOffset": end_offset,
                 "hasOlder": start > 0, "reset": True}
-    start_offset = normalized[0][1]
-    return {"events": [e for e, _s, _e in normalized], "startOffset": start_offset,
+    start_offset = all_entries[0][1]
+    return {"events": [e for e, _s, _e in all_entries], "startOffset": start_offset,
             "endOffset": end_offset, "hasOlder": start_offset > 0, "reset": True}
 
 
@@ -1408,7 +1425,12 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
     if not progressive and not state_processed:
         deferred_start = _should_defer_trailing_run(raw_entries)
         if deferred_start is not None:
-            if hit_cap:
+            gap_after = any(g[1] >= deferred_start for g in gap_tuples)
+            if gap_after:
+                # A later oversized gap proves this run is not the trailing stream record. Keep the
+                # partial run and gap in this page and advance the cursor; never roll back over a gap.
+                deferred_start = None
+            elif hit_cap:
                 run_entries = [(s, raw) for s, raw in raw_entries if s >= deferred_start]
                 if run_entries:
                     info0 = _assistant_record_info(run_entries[0][1])
@@ -1431,6 +1453,22 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                 else:
                     raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
             else:
+                # EOF/approval page: emit the reconstructed partial run immediately (browser replaces
+                # same-id revisions as chunks grow) while pinning endOffset at the run start so the
+                # next poll re-reads and reconstructs the whole run from its beginning.
+                run_entries = [(s, raw) for s, raw in raw_entries if s >= deferred_start]
+                if run_entries:
+                    info0 = _assistant_record_info(run_entries[0][1])
+                    builder = _new_assistant_builder(info0[0])
+                    builder["tool_names"] = tool_names
+                    for _s, raw in run_entries:
+                        info_r = _assistant_record_info(raw)
+                        if info_r and info_r[1] == builder["message_id"]:
+                            _assistant_builder_add_record(builder, info_r[0])
+                    events = _capped_events(
+                        _assistant_builder_events(builder, tool_names), deferred_start, pos
+                    )
+                    progressive = [(ev, deferred_start, pos) for ev in events]
                 raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
     normalized = _normalize_lines(raw_entries, stream_key) if raw_entries else []
     entries = normalized + gap_tuples + progressive

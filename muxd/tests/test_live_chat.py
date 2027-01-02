@@ -802,13 +802,15 @@ class StreamingRevisionTests(unittest.TestCase):
             with open(path, "wb") as fh:
                 fh.write((json.dumps(self._assistant("msg_grow_C", "Hello")) + "\n").encode())
             p1 = live_chat._read_after(path, "grow|k", 0)
-            self.assertEqual(p1["events"], [], "incomplete trailing assistant run is not sliced across polls")
-            self.assertEqual(p1["endOffset"], 0)
+            self.assertEqual([e["id"] for e in p1["events"]], ["msg:msg_grow_C#text:0"])
+            self.assertEqual(p1["events"][0]["text"], "Hello")
+            self.assertEqual(p1["endOffset"], 0, "pinned at run start so the next poll re-reads the whole run")
             self.assertFalse(p1["hasNewer"])
             with open(path, "ab") as fh:
                 fh.write((json.dumps(self._assistant("msg_grow_C", " world")) + "\n").encode())
             p2 = live_chat._read_after(path, "grow|k", p1["endOffset"])
-            self.assertEqual(p2["events"], [])
+            self.assertEqual([e["id"] for e in p2["events"]], ["msg:msg_grow_C#text:0"])
+            self.assertEqual(p2["events"][0]["text"], "Hello world")
             self.assertEqual(p2["endOffset"], 0)
             with open(path, "ab") as fh:
                 fh.write((json.dumps(self._assistant("msg_grow_C", "!", "end_turn")) + "\n").encode())
@@ -822,14 +824,52 @@ class StreamingRevisionTests(unittest.TestCase):
             p4 = live_chat._read_after(path, "grow|k", p3["endOffset"])
             self.assertEqual(p4["events"], [])
 
-            # A complete earlier user event is returned while the trailing incomplete run stays deferred.
+            # A complete earlier user event plus the reconstructed partial trailing run, cursor pinned.
             with open(path, "ab") as fh:
                 fh.write((json.dumps(self._user("done first")) + "\n").encode())
                 fh.write((json.dumps(self._assistant("msg_grow_D", "partial")) + "\n").encode())
             p5 = live_chat._read_after(path, "grow|k", p4["endOffset"])
-            self.assertEqual([e["role"] for e in p5["events"]], ["user"])
+            self.assertEqual([e["role"] for e in p5["events"]], ["user", "assistant"])
+            self.assertEqual(p5["events"][-1]["text"], "partial")
             self.assertLess(p5["endOffset"], os.path.getsize(path))
         finally:
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_eof_stop_reason_null_turn_is_visible_and_gap_after_partial_does_not_rollback(self):
+        live_chat.reset_caches()
+        old_record = live_chat.MAX_RECORD_BYTES
+        old_scan = live_chat.MAX_LINE_SCAN_BYTES
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            # A finalized content-block record with stop_reason null (approval/idle EOF) must be visible.
+            with open(path, "wb") as fh:
+                fh.write((json.dumps(self._assistant("msg_eof_C", "approval prompt text")) + "\n").encode())
+            tail = live_chat._read_tail(path, "eof|k")
+            self.assertTrue(any(e.get("text") == "approval prompt text" for e in tail["events"]),
+                            "stop_reason null turn at EOF is emitted, not hidden")
+            self.assertEqual(tail["endOffset"], 0, "tail cursor pinned at run start for revision growth")
+            live_chat.reset_caches()
+            # An oversized gap AFTER a partial run must not roll the cursor back or repeat the gap.
+            live_chat.MAX_RECORD_BYTES = 400
+            live_chat.MAX_LINE_SCAN_BYTES = 1000
+            with open(path, "wb") as fh:
+                fh.write((json.dumps(self._assistant("msg_gap_C", "before gap")) + "\n").encode())
+                fh.write(b'{"type":"attachment","data":"' + b"Z" * 600 + b'"}\n')
+            p1 = live_chat._read_after(path, "gaprun|k", 0, file_id="f1")
+            self.assertTrue(any(e.get("text") == "before gap" for e in p1["events"]),
+                            "partial run before gap is returned: " + json.dumps(p1["events"])[:300])
+            self.assertTrue(any(e.get("kind") == "gap" for e in p1["events"]),
+                            "oversized gap is reported")
+            self.assertEqual(p1["endOffset"], os.path.getsize(path), "cursor advances past the gap (no rollback)")
+            p2 = live_chat._read_after(path, "gaprun|k", p1["endOffset"], file_id="f1")
+            self.assertEqual(p2["events"], [], "no duplicate gap or replayed run on the next poll")
+            self.assertEqual(p2["endOffset"], p1["endOffset"])
+        finally:
+            live_chat.MAX_RECORD_BYTES = old_record
+            live_chat.MAX_LINE_SCAN_BYTES = old_scan
+            live_chat.reset_caches()
             try: os.remove(path)
             except OSError: pass
 

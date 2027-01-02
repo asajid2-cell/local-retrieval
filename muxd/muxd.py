@@ -6959,7 +6959,7 @@ async def main():
                         pending_instr = {}
                         livechat_fences = {}
 
-                        def consume_livechat_fence(fence_name, fence_session):
+                        async def consume_livechat_fence(fence_name, fence_session):
                             fence = livechat_fences.pop(fence_name, None)
                             if not fence:
                                 return None, None, None
@@ -6969,7 +6969,9 @@ async def main():
                             token = str(getattr(fence_session, "child_start_token", "") or "")
                             if pid <= 0 or not _same_process_instance(pid, token):
                                 return False, "registered tab process changed", fence
-                            resolved = live_chat.resolve_transcript(pid)
+                            resolved = await asyncio.get_running_loop().run_in_executor(
+                                None, lambda: live_chat.resolve_transcript(pid)
+                            )
                             if not isinstance(resolved, dict) or not resolved.get("ok"):
                                 return False, str((resolved or {}).get("code") or "unresolved transcript"), fence
                             if not live_chat.fence_matches(resolved, fence.get("key"), fence.get("leaf")):
@@ -7014,7 +7016,7 @@ async def main():
                                         bsession = sessions.get(bname)
                                         if bsession is None:
                                             return
-                                        fence_ok, fence_err, bfence = consume_livechat_fence(bname, bsession)
+                                        fence_ok, fence_err, bfence = await consume_livechat_fence(bname, bsession)
                                         if fence_ok is False:
                                             ack = livechat_fence_ack(bfence, False, "livechat-fence", fence_err)
                                             if ack:
@@ -7219,7 +7221,7 @@ async def main():
                                     if not m.get("rid") and rid_pending:
                                         m["rid"] = rid_pending
                                     input_session = sessions[name]
-                                    fence_ok, fence_err, fence = consume_livechat_fence(name, input_session)
+                                    fence_ok, fence_err, fence = await consume_livechat_fence(name, input_session)
                                     if fence_ok is False:
                                         log(f"[{name}] input refused: livechat-fence: {fence_err}")
                                         ack = livechat_fence_ack(fence, False, "livechat-fence", fence_err)
