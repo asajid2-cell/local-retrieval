@@ -112,6 +112,11 @@
     font-weight:650; cursor:pointer;
   }
   .connretry:hover { background:var(--amber); color:#1a1206; }
+  @media (pointer:coarse) { .connretry { min-height:44px; padding:0 var(--sp4); } }
+  .coverage {
+    margin:0; padding:0 var(--sp1); color:var(--amber); font-size:12px; line-height:1.4;
+  }
+  .coverage[hidden] { display:none !important; }
   .status::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--faint); flex:0 0 auto; }
   .status.online::before { background:var(--green); }
   .status.loading::before { background:var(--amber); }
@@ -297,6 +302,7 @@
   <section class="results" aria-labelledby="resultheading">
     <h1 id="resultheading" hidden>Chat archive</h1>
     <div class="statusrow"><div class="status loading" id="status" role="status" aria-live="polite">Connecting to your PC archive...</div><button class="connretry" id="connretry" type="button" hidden>Retry connection</button></div>
+    <p class="coverage" id="coverage" role="status" hidden></p>
     <div class="state" id="state"><strong>Loading chats</strong>The archive lives on your PC. This page will say plainly if it cannot reach it.</div>
     <div class="chatlist" id="chatlist"></div>
     <section class="deepresults" id="deepresults" aria-labelledby="deepheading" hidden>

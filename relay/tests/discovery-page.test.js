@@ -42,7 +42,7 @@ function element(tagName) {
 
 function fakeDocument() {
   const ids = [
-    'chatlist', 'status', 'connretry', 'state', 'tagchips', 'phrasechips', 'project', 'pager',
+    'chatlist', 'status', 'connretry', 'coverage', 'state', 'tagchips', 'phrasechips', 'project', 'pager',
     'pageinfo', 'prev', 'next', 'searchform', 'query', 'agent', 'sort', 'date',
     'minimum', 'hidden', 'matchall', 'deepresults', 'deepheading', 'deeplist',
   ];
@@ -239,19 +239,19 @@ test('status text explicitly distinguishes loading, empty, online, and PC failur
   assert.match(MuxChats.statusFor({ error: 'HTTP 502' }).text, /PC archive unavailable/);
 });
 
-test('a live archive with an unstarted transcript index still reports PC connected online', () => {
+test('a live archive with an unstarted transcript index stays online with a separate caveat', () => {
   const { MuxChats } = loadClient();
-  const state = MuxChats.statusFor({
-    total: 4138,
-    coverage: {
-      complete: false, indexedFiles: 0, totalFiles: 0,
-      message: 'Transcript search index has not started.',
-    },
-  });
+  const coverage = {
+    complete: false, indexedFiles: 0, totalFiles: 0,
+    message: 'Transcript search index has not started.',
+  };
+  const state = MuxChats.statusFor({ total: 4138, coverage });
   assert.equal(state.tone, 'online');
   assert.match(state.text, /PC archive connected/);
   assert.match(state.text, /4138 matching chats/);
-  assert.match(state.text, /Transcript search index has not started/);
+  assert.doesNotMatch(state.text, /Transcript search index/);
+  assert.match(MuxChats.coverageFor({ total: 4138, coverage }), /Transcript search index has not started/);
+  assert.equal(MuxChats.coverageFor({ total: 4138, coverage: { complete: true } }), '');
 });
 
 // The remedy depends on the fault. A 403 is the PC answering "this account may not read the
@@ -580,7 +580,7 @@ test('page markup exposes every primary control and loads scripts in dependency 
   const html = fs.readFileSync(path.join(PUBLIC, 'chats.html'), 'utf8');
   for (const id of [
     'searchform', 'query', 'filters', 'agent', 'sort', 'date', 'minimum', 'project',
-    'hidden', 'automation', 'matchall', 'archived', 'tagchips', 'phrasechips', 'status', 'connretry', 'state', 'chatlist',
+    'hidden', 'automation', 'matchall', 'archived', 'tagchips', 'phrasechips', 'status', 'connretry', 'coverage', 'state', 'chatlist',
     'deepresults', 'deepheading', 'deeplist', 'pager', 'prev', 'next',
   ]) assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
   assert.ok(html.indexOf('intent-journal.js') < html.indexOf('picker.js'));
