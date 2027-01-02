@@ -84,6 +84,58 @@ public class Win32InputTranslatorTests
     }
 
     [TestMethod]
+    public void ConsecutiveEscapes_BeforeWin32Sequence_DoNotLeakIt()
+    {
+        // ESC ESC [.._ used to let the second ESC consume the first as Alt payload and forward the
+        // rest verbatim, re-arming the inner ConPTY latch. The first ESC is delivered, the second opens
+        // a fresh sequence that is decoded, and no win32 terminator reaches the child.
+        var chunks = FeedAll("\x1b\x1b[65;30;97;1;0;1_");
+        Assert.AreEqual(2, chunks.Count, string.Join(",", chunks.Select(c => Convert.ToHexString(c))));
+        Assert.AreEqual("\x1b", Encoding.UTF8.GetString(chunks[0]));
+        Assert.AreEqual("a", Encoding.UTF8.GetString(chunks[1]));
+        Assert.AreEqual("\x1b" + "a", Concat(chunks));
+        Assert.AreEqual("\x1b" + "a", Concat(FeedAll("\x1b\x1b", "[65;30;97;1;0;1_")));
+    }
+
+    [TestMethod]
+    public void OversizedCsi_FlushesBoundedSplitAndNeverLeaksWin32Terminator()
+    {
+        var t = new Win32InputTranslator();
+        var chunks = new List<byte[]>();
+        chunks.AddRange(t.Feed(Encoding.UTF8.GetBytes("\x1b[")));
+        chunks.AddRange(t.Feed(Encoding.UTF8.GetBytes(new string('1', 300))));
+        Assert.IsFalse(t.HasPending, "an over-long prefix must not stay held forever");
+        Assert.IsTrue(chunks.Count >= 2, string.Join(",", chunks.Select(c => c.Length)));
+        Assert.AreEqual("\x1b[", Encoding.UTF8.GetString(chunks[0]));
+        var rest = chunks.Skip(1).SelectMany(c => c).ToArray();
+        Assert.AreEqual(300, rest.Length);
+        Assert.IsTrue(rest.All(b => b == (byte)'1'), "parameter bytes must arrive as text after the split");
+
+        // A late terminator is now plain text, not a win32 sequence for the inner ConPTY.
+        var tail = t.Feed(Encoding.UTF8.GetBytes("_"));
+        Assert.AreEqual("_", Concat(tail));
+    }
+
+    [TestMethod]
+    public void PendingTimeout_IsShortForRemote_AndLongerForLocalFragments()
+    {
+        var remote = new Win32InputTranslator();
+        remote.Feed(Encoding.UTF8.GetBytes("\x1b["), fromRemote: true);
+        Assert.AreEqual(Win32InputTranslator.RemoteHoldMs, remote.PendingTimeoutMs);
+
+        var local = new Win32InputTranslator();
+        local.Feed(Encoding.UTF8.GetBytes("\x1b[65;30;"), fromRemote: false);
+        Assert.AreEqual(Win32InputTranslator.LocalHoldMs, local.PendingTimeoutMs);
+        // If a remote fragment joins a locally started prefix, the fast remote timing wins.
+        local.Feed(Encoding.UTF8.GetBytes("97"), fromRemote: true);
+        Assert.IsTrue(local.HasPending, "the sequence is still waiting for its terminator");
+        Assert.AreEqual(Win32InputTranslator.RemoteHoldMs, local.PendingTimeoutMs);
+        var rest = local.Feed(Encoding.UTF8.GetBytes(";1;0;1_"), fromRemote: true);
+        Assert.IsFalse(local.HasPending);
+        Assert.AreEqual("a", Concat(rest));
+    }
+
+    [TestMethod]
     public void LoneEscape_HoldsThenFlushesAsItsOwnWrite()
     {
         var t = new Win32InputTranslator();

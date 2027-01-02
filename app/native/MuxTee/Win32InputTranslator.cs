@@ -17,22 +17,41 @@ internal sealed class Win32InputTranslator
 {
     private const byte Esc = 0x1b;
 
+    // A short remote prefix must reach the child promptly (HAR-63 live payloads like "ESC [" and
+    // "ESC [1;2"). A fragmented local win32 sequence gets a little longer to finish so a scheduling gap
+    // between two console reads does not turn a physical key into literal digits.
+    public const int RemoteHoldMs = 15;
+    public const int LocalHoldMs = 200;
+    // Hard cap on a single held sequence. Past this the prefix is split/dropped safely as text, so an
+    // endless parameter stream cannot grow memory or hold receipt acks forever.
+    public const int MaxPendingBytes = 256;
+
     private enum State { Ground, Esc, Csi }
 
     private State _state = State.Ground;
+    private bool _pendingLocal;
     private readonly List<byte> _pending = new();
     private readonly List<byte> _run = new();
 
     // True while a trailing ESC/CSI prefix is held waiting for the rest of a possible win32 sequence.
     public bool HasPending => _state != State.Ground;
 
+    // How long T3 should wait for the next chunk while a prefix is held: remote partials flush fast,
+    // local fragments may wait longer. T3 also enforces an absolute hold deadline on top of this.
+    public int PendingTimeoutMs => _pendingLocal ? LocalHoldMs : RemoteHoldMs;
+
+    public List<byte[]> Feed(byte[] data) => Feed(data, fromRemote: false);
+
     // Translates one input chunk. The returned byte arrays are separate writes, in order: a decoded
     // standalone Escape is its own write so the inner ConPTY cannot read it as an Alt prefix, and a
     // chunk that never touches a win32 sequence comes back as the original bytes in one write.
-    public List<byte[]> Feed(byte[] data)
+    public List<byte[]> Feed(byte[] data, bool fromRemote)
     {
         var output = new List<byte[]>();
         int start = 0;
+        bool local = !fromRemote;
+
+        if (_state != State.Ground) _pendingLocal = _pendingLocal && local;
 
         // A lone ESC held from the previous chunk only continues a win32 sequence when this chunk opens
         // the CSI bracket. Anything else means it was a real Escape press: put it out on its own before
@@ -62,6 +81,7 @@ internal sealed class Win32InputTranslator
                 if (b == Esc)
                 {
                     _state = State.Esc;
+                    _pendingLocal = local;
                     _pending.Clear();
                     _pending.Add(b);
                 }
@@ -74,7 +94,17 @@ internal sealed class Win32InputTranslator
 
             if (_state == State.Esc)
             {
-                if (b == (byte)'[')
+                if (b == Esc)
+                {
+                    // ESC ESC must not swallow the second ESC as Alt payload: keep the first as a
+                    // completed Escape and let the second open a fresh sequence, so ESC ESC [.._ can
+                    // never smuggle a win32-input-mode sequence through to the inner ConPTY.
+                    _run.AddRange(_pending);
+                    _pending.Clear();
+                    _pending.Add(b);
+                    _pendingLocal = local;
+                }
+                else if (b == (byte)'[')
                 {
                     _pending.Add(b);
                     _state = State.Csi;
@@ -95,6 +125,12 @@ internal sealed class Win32InputTranslator
             bool intermediate = b >= 0x20 && b <= 0x2f;
             if (param || intermediate)
             {
+                if (_pending.Count >= MaxPendingBytes)
+                {
+                    FlushOverflow(output);
+                    i--;
+                    continue;
+                }
                 _pending.Add(b);
                 continue;
             }
@@ -115,6 +151,7 @@ internal sealed class Win32InputTranslator
                     _run.AddRange(_pending);
                 }
                 _pending.Clear();
+                _pendingLocal = false;
                 _state = State.Ground;
                 continue;
             }
@@ -122,12 +159,33 @@ internal sealed class Win32InputTranslator
             // Byte outside CSI grammar: close the malformed sequence as-is, then reprocess this byte.
             _run.AddRange(_pending);
             _pending.Clear();
+            _pendingLocal = false;
             _state = State.Ground;
             i--;
         }
 
         FlushRun(output);
         return output;
+    }
+
+    // Bounded framing: an over-long held CSI prefix is never kept growing. Emit the short "ESC [" as its
+    // own write (the inner ConPTY flushes that at end-of-string) and move the remaining bytes into the
+    // text run, so any later terminator arrives as plain text and cannot complete a win32 sequence.
+    private void FlushOverflow(List<byte[]> output)
+    {
+        FlushRun(output);
+        if (_pending.Count >= 2 && _pending[0] == Esc && _pending[1] == (byte)'[')
+        {
+            output.Add(new[] { Esc, (byte)'[' });
+            _run.AddRange(_pending.GetRange(2, _pending.Count - 2));
+        }
+        else
+        {
+            _run.AddRange(_pending);
+        }
+        _pending.Clear();
+        _pendingLocal = false;
+        _state = State.Ground;
     }
 
     // Called after a short quiet period (or at shutdown) to release a held ESC/CSI prefix. A prefix
@@ -142,6 +200,7 @@ internal sealed class Win32InputTranslator
 
         var bytes = _pending.ToArray();
         _pending.Clear();
+        _pendingLocal = false;
         _state = State.Ground;
 
         if (bytes.Length > 2 && bytes[0] == Esc && bytes[1] == (byte)'[')

@@ -414,6 +414,11 @@ while True:
             link.SendInput(Encoding.UTF8.GetBytes("x"));
             Assert.IsTrue(WaitForLine("CH 78", 3000),
                 "the next link byte did not arrive cleanly after ESC: " + Snippet(ReadLog()));
+
+            // A remote partial CSI must still arrive promptly after the fix (it is flushed, not held).
+            link.SendInput(Encoding.UTF8.GetBytes("\x1b["));
+            Assert.IsTrue(WaitForLine("CH 5b", 3000),
+                "remote partial ESC [ did not arrive after a win32-input-mode key: " + Snippet(ReadLog()));
         }
         finally
         {

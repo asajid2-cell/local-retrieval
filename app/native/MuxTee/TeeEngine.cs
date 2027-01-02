@@ -509,8 +509,9 @@ internal sealed class TeeEngine : IDisposable
     // ---- T3 -------------------------------------------------------------------------------------
 
     // How long a trailing ESC/CSI prefix may wait for the rest of a possible win32-input-mode sequence
-    // before it is flushed as ordinary input. Short enough that a lone Escape still feels immediate.
-    private const int PendingFlushMs = 15;
+    // before it is flushed as ordinary input. Remote partials flush fast (reviewer requirement); local
+    // fragments wait a little longer; the absolute deadline bounds both under a continuous byte stream.
+    private const int MaxPendingHoldMs = 250;
 
     private void InputWriterLoop()
     {
@@ -519,26 +520,44 @@ internal sealed class TeeEngine : IDisposable
         // is owed once that prefix is actually written, not when it was first seen. Keep the item (not
         // just the rid) so the link's per-connection receipt token travels with the deferred ack.
         var deferred = new List<InputItem>();
+        long pendingSince = 0;
         try
         {
             while (true)
             {
-                int timeout = translator.HasPending ? PendingFlushMs : Timeout.Infinite;
+                int timeout;
+                if (!translator.HasPending)
+                {
+                    timeout = Timeout.Infinite;
+                }
+                else
+                {
+                    int remaining = MaxPendingHoldMs - (int)(Environment.TickCount64 - pendingSince);
+                    if (remaining <= 0)
+                    {
+                        WritePending(translator);
+                        NotifyDeferred(deferred, true);
+                        pendingSince = 0;
+                        continue;
+                    }
+                    timeout = Math.Min(translator.PendingTimeoutMs, Math.Max(1, remaining));
+                }
+
                 if (!_input.TryTake(out var item, timeout))
                 {
                     if (_input.IsCompleted) break;
                     if (translator.HasPending)
                     {
-                        foreach (var chunk in translator.FlushPending())
-                            if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
+                        WritePending(translator);
                         NotifyDeferred(deferred, true);
+                        pendingSince = 0;
                     }
                     continue;
                 }
 
                 try
                 {
-                    foreach (var chunk in translator.Feed(item.Data))
+                    foreach (var chunk in translator.Feed(item.Data, item.FromRemote))
                         if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
                 }
                 catch
@@ -550,7 +569,14 @@ internal sealed class TeeEngine : IDisposable
 
                 if (translator.HasPending)
                 {
+                    if (pendingSince == 0) pendingSince = Environment.TickCount64;
                     if (item.Rid is not null) deferred.Add(item);
+                    if (Environment.TickCount64 - pendingSince >= MaxPendingHoldMs)
+                    {
+                        WritePending(translator);
+                        NotifyDeferred(deferred, true);
+                        pendingSince = 0;
+                    }
                 }
                 else
                 {
@@ -559,14 +585,11 @@ internal sealed class TeeEngine : IDisposable
                     // sender believe a keystroke landed when the child had already gone away.
                     NotifyDeferred(deferred, true);
                     _input.NotifyWritten(item.Rid, true, item.ReceiptToken);
+                    pendingSince = 0;
                 }
             }
 
-            if (translator.HasPending)
-            {
-                foreach (var chunk in translator.FlushPending())
-                    if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
-            }
+            if (translator.HasPending) WritePending(translator);
             NotifyDeferred(deferred, true);
         }
         catch (Exception ex)
@@ -574,6 +597,12 @@ internal sealed class TeeEngine : IDisposable
             NotifyDeferred(deferred, false);
             _log("T3 input writer ended: " + ex.Message);
         }
+    }
+
+    private void WritePending(Win32InputTranslator translator)
+    {
+        foreach (var chunk in translator.FlushPending())
+            if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
     }
 
     private void NotifyDeferred(List<InputItem> items, bool ok)
