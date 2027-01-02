@@ -3496,9 +3496,20 @@ async function sendThreadMessage(){
       cancelLiveChatFence(sendTarget, pasteFence.rid);
       flash('Not sent - nothing reached the session. Your text is still here.'); return;
     }
+    if(structuredLive && status!=='sent'){
+      // A Gateway composer send must be fenced on the live socket immediately before the input; queued
+      // plaintext would outlive the one-shot fence and could flush into a different leaf on reconnect.
+      cancelLiveChatFence(sendTarget, pasteFence.rid);
+      flash('Not sent — live input cannot be queued while verifying the active leaf. Your text is still here.');
+      return;
+    }
     const pasteAck=await pasteFence.promise;
     if(!pasteAck.ok && !pasteAck.legacy){
-      flash('Not sent — '+(pasteAck.detail||pasteAck.code||'host rejected the active leaf')+'. Your text is still here.');
+      if(pasteAck.code==='timeout'){
+        flash('Delivery unconfirmed — the host did not acknowledge in time. Check the terminal; your text is still here.');
+      } else {
+        flash('Not sent — '+(pasteAck.detail||pasteAck.code||'host rejected the active leaf')+'. Your text is still here.');
+      }
       return;
     }
     // Re-verify the ORIGINAL leaf/stream after paste, immediately before Enter. A poll switching A->B
@@ -3524,16 +3535,24 @@ async function sendThreadMessage(){
     }
     const enterAck=await enterFence.promise;
     if(!enterAck.ok && !enterAck.legacy){
-      flash('Enter was not accepted — '+(enterAck.detail||enterAck.code||'active leaf changed')+'. Your text is still here.');
+      if(enterAck.code==='timeout'){
+        flash('Delivery unconfirmed — the host did not acknowledge Enter in time. Check the terminal; your text is still here.');
+      } else {
+        flash('Enter was not accepted — '+(enterAck.detail||enterAck.code||'active leaf changed')+'. Your text is still here.');
+      }
       return;
     }
-    // Only now is the text committed: clear the box and show the optimistic turn.
-    ta.value=''; ta.style.height='auto';
-    hideSlashTray();
+    // Clear only the draft revision that was actually submitted; text edited during the ack wait survives.
+    const newerDraft=ta.value!==text;
+    if(!newerDraft){
+      ta.value=''; ta.style.height='auto';
+      hideSlashTray();
+    }
     markActive();
     if(!chatSurfaceActive()) return;
     // The message the user just sent belongs on screen immediately, before the app echoes it back.
     renderThreads(true);
+    if(newerDraft) flash('Sent — kept your newer draft');
   } finally {
     threadSendInFlight=false;
     if(sendBtn) sendBtn.disabled=prevSendDisabled;

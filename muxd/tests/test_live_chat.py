@@ -833,6 +833,87 @@ class StreamingRevisionTests(unittest.TestCase):
             try: os.remove(path)
             except OSError: pass
 
+    def test_completed_assistant_run_larger_than_hard_cap_is_assembled_progressively(self):
+        live_chat.reset_caches()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            chunks = []
+            with open(path, "wb") as fh:
+                for i in range(90):
+                    piece = ("p%03d-" % i) + "x" * 800
+                    chunks.append(piece)
+                    stop = "end_turn" if i == 89 else None
+                    fh.write((json.dumps(self._assistant("msg_huge_C", piece, stop)) + "\n").encode())
+                fh.write((json.dumps(self._user("after huge assistant run")) + "\n").encode())
+            full_text = "".join(chunks)
+            cursor = 0
+            last_cursor = -1
+            revisions = []
+            saw_tail = False
+            for _ in range(12):
+                page = live_chat._read_after(path, "huge-run|k", cursor, max_bytes=5000, max_events=500,
+                                             file_id="file-A")
+                self.assertGreaterEqual(page["endOffset"], cursor)
+                cursor = page["endOffset"]
+                for ev in page["events"]:
+                    if ev.get("id") == "msg:msg_huge_C#text:0":
+                        revisions.append(ev["text"])
+                    if ev.get("text") == "after huge assistant run":
+                        saw_tail = True
+                if saw_tail:
+                    break
+                self.assertGreater(cursor, last_cursor, "cursor advances through a run larger than the hard cap")
+                last_cursor = cursor
+            self.assertTrue(revisions, "large streaming run produces revisions instead of stalling")
+            self.assertEqual(revisions[-1], live_chat._clean_text(full_text),
+                             "final revision reconstructs the complete run (capped text matches clean_text)")
+            self.assertTrue(saw_tail, "messages after the huge completed run become visible")
+            self.assertEqual(cursor, os.path.getsize(path))
+            self.assertNotIn("huge-run|k", live_chat._ASSIST_RUNS)
+        finally:
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
+    def test_replacement_during_oversized_skip_does_not_inherit_old_progress(self):
+        live_chat.reset_caches()
+        old_record = live_chat.MAX_RECORD_BYTES
+        old_scan = live_chat.MAX_LINE_SCAN_BYTES
+        live_chat.MAX_RECORD_BYTES = 256
+        live_chat.MAX_LINE_SCAN_BYTES = 80
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        try:
+            with open(path, "wb") as fh:
+                fh.write(b'{"type":"attachment","data":"' + b"A" * 440 + b'"}')  # 480 bytes, no newline
+            for _ in range(4):
+                page = live_chat._read_after(path, "replace|k", 0, file_id="old-file")
+                self.assertEqual(page["endOffset"], 0)
+            # Progress for old-file is now at byte 320. Replace the transcript with a shorter huge line
+            # whose newline (byte 300) is before that stale cursor, followed by a normal message.
+            with open(path, "wb") as fh:
+                fh.write(b'{"type":"attachment","data":"' + b"B" * 280 + b'"}\n')
+                fh.write((json.dumps(self._user("after replacement")) + "\n").encode())
+            got = []
+            cursor = 0
+            for _ in range(10):
+                page = live_chat._read_after(path, "replace|k", cursor, file_id="new-file")
+                cursor = page["endOffset"]
+                got.extend(page["events"])
+                if any(e.get("text") == "after replacement" for e in got):
+                    break
+            self.assertTrue(any(e.get("text") == "after replacement" for e in got),
+                            "new file identity starts a fresh skip instead of inheriting stale progress: "
+                            + json.dumps(got)[:300])
+            self.assertTrue(any(e.get("kind") == "gap" for e in got))
+        finally:
+            live_chat.MAX_RECORD_BYTES = old_record
+            live_chat.MAX_LINE_SCAN_BYTES = old_scan
+            live_chat.reset_caches()
+            try: os.remove(path)
+            except OSError: pass
+
     def test_resumable_oversized_line_skip_preserves_later_messages(self):
         live_chat.reset_caches()
         old_record = live_chat.MAX_RECORD_BYTES

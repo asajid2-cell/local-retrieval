@@ -631,6 +631,131 @@ test('composer keeps draft and sends no Enter on rejected host fence or leaf swi
   });
 });
 
+test('structured Gateway composer never enqueues input when the live socket is unavailable', async t => {
+  const events = [{ id: 'queue-1#0', role: 'user', kind: 'text', text: 'queue base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 3 }); } catch (e) {}
+      try { ws.send = data => { window.__har61Inputs.push(String(data)); }; } catch (e) {}
+      document.querySelector('#threadinput').value = 'never queue me';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'never queue me', 'draft kept when live socket is unavailable');
+    assert.deepEqual(out.inputs, [], 'no socket frame (fence or input) sent while offline; paste is never attempted so nothing can be queued');
+    assert.ok(!out.disabled, 'button re-enabled after fail-closed');
+  });
+
+  // A paste that lands in the reconnect queue (status queued) is rejected after the fence is cancelled:
+  // queued plaintext would outlive the one-shot fence and could flush into another leaf on reconnect.
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            onLiveChatFenceAck('F' + JSON.stringify({
+              t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+            }));
+          }
+        }
+      };
+      term.paste = () => { if (inputSendProbe.sink) inputSendProbe.sink.push('queued'); };
+      document.querySelector('#threadinput').value = 'queued paste rejected';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.text, 'queued paste rejected', 'draft kept when paste status is queued');
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 0, 'no Enter after queued paste rejection');
+    assert.ok(out.inputs.filter(d => d.startsWith('f')).length >= 1, 'fence sent before paste');
+    assert.ok(!out.disabled, 'button re-enabled after queued status rejection');
+  });
+});
+
+test('composer keeps a newer draft edited during a delayed Enter acknowledgement', async t => {
+  const events = [{ id: 'edit-1#0', role: 'user', kind: 'text', text: 'edit base', ts: '2027-01-01T10:00:00Z' }];
+  await withLivePage(t, {
+    handler: m => {
+      if (!m.key) return basePayload({ reset: true, resetReason: 'initial', events, startOffset: 1000, endOffset: 2000 });
+      return basePayload({ events: [], startOffset: 1000, endOffset: 2000 });
+    },
+  }, async ({ page }) => {
+    await waitRendered(page);
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); });
+    await page.evaluate(() => {
+      window.__har61Inputs = [];
+      window.__har61FenceSeq = 0;
+      try { Object.defineProperty(ws, 'readyState', { configurable: true, get: () => 1 }); } catch (e) {}
+      ws.send = data => {
+        const raw = String(data);
+        window.__har61Inputs.push(raw);
+        if (raw[0] === 'f') {
+          const f = JSON.parse(raw.slice(1));
+          if (f && f.rid && !f.cancel) {
+            window.__har61FenceSeq += 1;
+            const seq = window.__har61FenceSeq;
+            if (seq === 1) {
+              onLiveChatFenceAck('F' + JSON.stringify({
+                t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+              }));
+            } else {
+              setTimeout(() => {
+                const ta = document.querySelector('#threadinput');
+                ta.value = 'typed while waiting';
+              }, 120);
+              setTimeout(() => {
+                onLiveChatFenceAck('F' + JSON.stringify({
+                  t: 'fencer', s: f.s, rid: f.rid, ok: true, key: f.key, leaf: f.leaf, code: '', detail: '',
+                }));
+              }, 420);
+            }
+          }
+        }
+      };
+      document.querySelector('#threadinput').value = 'original submitted draft';
+      document.querySelector('#composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(900);
+    const out = await page.evaluate(() => ({
+      text: document.querySelector('#threadinput').value,
+      disabled: document.querySelector('#sendthread').disabled,
+      inputs: window.__har61Inputs,
+    }));
+    assert.equal(out.inputs.filter(d => d.includes('\r')).length, 1, 'Enter was sent for the submitted revision');
+    assert.equal(out.inputs.filter(d => d.startsWith('f')).length, 2, 'fences for paste and Enter');
+    assert.equal(out.text, 'typed while waiting', 'newer draft edited during delayed Enter ack is not cleared');
+    assert.ok(!out.disabled, 'composer unlocks after Enter ack');
+  });
+});
+
 test('live poll replaces a streamed event revision under the same id instead of duplicating it', async t => {
   let rev = 0;
   await withLivePage(t, {

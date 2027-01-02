@@ -966,83 +966,84 @@ def _capped_events(events, start, end):
     }]
 
 
-def _parse_assistant_run(run_records, tool_names):
-    """Reconstruct one assistant turn from streamed/duplicated message.id records.
+def _new_assistant_builder(first_record):
+    first_msg = first_record.get("message") if isinstance(first_record.get("message"), dict) else {}
+    return {
+        "message_id": str(first_msg.get("id") or ""),
+        "ts": str(first_record.get("timestamp") or ""),
+        "think_segments": [],
+        "text_segments": [],
+        "items": [],
+        "tool_ordinal": 0,
+    }
 
-    Real Gateway transcripts write streaming deltas as one content block per line (all sharing
-    message.id, stop_reason null until the final chunk), and replay earlier turns later in the file.
-    Coalesce consecutive records with the same message.id into one thinking segment, one text segment
-    and one event per tool_use (by stable tool id). A record that itself carries multiple blocks of the
-    same type starts distinct numbered segments, so repeated identical blocks are never collapsed.
-    """
-    if not run_records:
-        return []
-    first_rec = run_records[0][2]
-    first_msg = first_rec.get("message") if isinstance(first_rec.get("message"), dict) else {}
-    message_id = str(first_msg.get("id") or "")
-    ts = str(first_rec.get("timestamp") or "")
-    if not ts:
-        for _s, _raw, rec in run_records:
-            if rec.get("timestamp"):
-                ts = str(rec.get("timestamp"))
-                break
-    think_segments = []
-    text_segments = []
-    items = []
-    tool_ordinal = 0
-    for _start, _raw, record in run_records:
-        message = record.get("message") if isinstance(record.get("message"), dict) else {}
-        content = message.get("content")
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        if not isinstance(content, list):
-            continue
-        type_counts = {}
-        for block in content:
-            if isinstance(block, dict):
-                btype = str(block.get("type") or "")
-                type_counts[btype] = type_counts.get(btype, 0) + 1
-        for block in content:
-            if not isinstance(block, dict):
-                continue
+
+def _assistant_builder_add_record(builder, record):
+    if not builder.get("ts") and record.get("timestamp"):
+        builder["ts"] = str(record.get("timestamp"))
+    message = record.get("message") if isinstance(record.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return
+    type_counts = {}
+    for block in content:
+        if isinstance(block, dict):
             btype = str(block.get("type") or "")
-            if btype == "thinking":
-                raw_value = block.get("thinking") or block.get("text") or ""
-                if not str(raw_value).strip():
-                    continue
-                if type_counts.get(btype, 0) > 1:
-                    think_segments.append(str(raw_value))
-                    items.append({"kind": "think", "idx": len(think_segments) - 1})
-                elif think_segments:
-                    think_segments[-1] += str(raw_value)
-                else:
-                    think_segments.append(str(raw_value))
-                    items.append({"kind": "think", "idx": 0})
-            elif btype == "text":
-                raw_value = block.get("text") or ""
-                if not str(raw_value).strip():
-                    continue
-                if type_counts.get(btype, 0) > 1:
-                    text_segments.append(str(raw_value))
-                    items.append({"kind": "text", "idx": len(text_segments) - 1})
-                elif text_segments:
-                    text_segments[-1] += str(raw_value)
-                else:
-                    text_segments.append(str(raw_value))
-                    items.append({"kind": "text", "idx": 0})
-            elif btype == "tool_use":
-                tid = str(block.get("id") or "")
-                name = str(block.get("name") or "tool")
-                if tid:
-                    tool_names[tid] = name
-                tool_ordinal += 1
-                items.append({
-                    "kind": "tool", "tid": tid, "name": name,
-                    "input": block.get("input"), "ord": tool_ordinal,
-                })
+            type_counts[btype] = type_counts.get(btype, 0) + 1
+    think_segments = builder["think_segments"]
+    text_segments = builder["text_segments"]
+    items = builder["items"]
+    tool_names = builder.get("tool_names")
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "")
+        if btype == "thinking":
+            raw_value = block.get("thinking") or block.get("text") or ""
+            if not str(raw_value).strip():
+                continue
+            if type_counts.get(btype, 0) > 1:
+                think_segments.append(str(raw_value))
+                items.append({"kind": "think", "idx": len(think_segments) - 1})
+            elif think_segments:
+                think_segments[-1] += str(raw_value)
+            else:
+                think_segments.append(str(raw_value))
+                items.append({"kind": "think", "idx": 0})
+        elif btype == "text":
+            raw_value = block.get("text") or ""
+            if not str(raw_value).strip():
+                continue
+            if type_counts.get(btype, 0) > 1:
+                text_segments.append(str(raw_value))
+                items.append({"kind": "text", "idx": len(text_segments) - 1})
+            elif text_segments:
+                text_segments[-1] += str(raw_value)
+            else:
+                text_segments.append(str(raw_value))
+                items.append({"kind": "text", "idx": 0})
+        elif btype == "tool_use":
+            tid = str(block.get("id") or "")
+            name = str(block.get("name") or "tool")
+            if tid and isinstance(tool_names, dict):
+                tool_names[tid] = name
+            builder["tool_ordinal"] += 1
+            items.append({
+                "kind": "tool", "tid": tid, "name": name,
+                "input": block.get("input"), "ord": builder["tool_ordinal"],
+            })
+
+
+def _assistant_builder_events(builder, tool_names):
+    message_id = str(builder.get("message_id") or "")
+    ts = str(builder.get("ts") or "")
+    think_segments = builder["think_segments"]
+    text_segments = builder["text_segments"]
     events = []
     seen_tools = set()
-    for item in items:
+    for item in builder["items"]:
         if item["kind"] == "think":
             body = _clean_text(think_segments[item["idx"]])
             if not body.strip():
@@ -1083,6 +1084,25 @@ def _parse_assistant_run(run_records, tool_names):
                 event["toolId"] = tid
             events.append(event)
     return events
+
+
+def _parse_assistant_run(run_records, tool_names):
+    """Reconstruct one assistant turn from streamed/duplicated message.id records.
+
+    Real Gateway transcripts write streaming deltas as one content block per line (all sharing
+    message.id, stop_reason null until the final chunk), and replay earlier turns later in the file.
+    Coalesce consecutive records with the same message.id into one thinking segment, one text segment
+    and one event per tool_use (by stable tool id). A record that itself carries multiple blocks of the
+    same type starts distinct numbered segments, so repeated identical blocks are never collapsed.
+    """
+    if not run_records:
+        return []
+    first_rec = run_records[0][2]
+    builder = _new_assistant_builder(first_rec)
+    builder["tool_names"] = tool_names
+    for _start, _raw, record in run_records:
+        _assistant_builder_add_record(builder, record)
+    return _assistant_builder_events(builder, tool_names)
 
 
 def _normalize_lines(entries, stream_key):
@@ -1250,17 +1270,18 @@ def _should_defer_trailing_run(raw_entries):
     return raw_entries[start_idx][0]
 
 
-def _skip_oversized_line(path, pos, size, stream_key="", limit=None):
+def _skip_oversized_line(path, pos, size, stream_key="", limit=None, file_id=""):
     """Skip one forward record line whose newline lies beyond the initial read window.
 
     Bounded scan with resumable progress: never advances the caller cursor into the middle of a
     line. If no newline fits in this scan budget, remember progress on the PC and return None so a
     later poll resumes at the next chunk instead of consuming the rest of the file (and every
-    valid message after the huge line).
+    valid message after the huge line). Progress is bound to the stream generation/file identity
+    and cleared on every reset so a replacement transcript can never inherit a stale scan cursor.
     """
     if limit is None:
         limit = MAX_LINE_SCAN_BYTES
-    key = (str(stream_key or ""), int(pos))
+    key = (str(stream_key or ""), str(file_id or ""), int(pos))
     if len(_OVERSIZED_SKIP) > 256:
         _OVERSIZED_SKIP.clear()
     cursor = int(_OVERSIZED_SKIP.get(key, pos) or pos)
@@ -1284,7 +1305,7 @@ def _skip_oversized_line(path, pos, size, stream_key="", limit=None):
     return None
 
 
-def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None):
+def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MAX_PAGE_EVENTS, size=None, file_id=""):
     if size is None:
         size = os.path.getsize(path)
     size = int(size)
@@ -1315,7 +1336,9 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
                 torn_tail = True
                 break  # torn trailing record: leave it unread for the next poll
             skip_start = pos
-            skip_end = _skip_oversized_line(path, pos, size, stream_key=stream_key)
+            skip_end = _skip_oversized_line(
+                path, pos, size, stream_key=stream_key, file_id=file_id
+            )
             if skip_end is None:
                 torn_tail = True  # resumable skip in progress; cursor stays before the huge line
                 break
@@ -1339,11 +1362,78 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
             if not run_complete and pos < size and (pos - after) < hard_cap:
                 continue  # finish the streamed assistant message before ending this page
             break
-    deferred_start = _should_defer_trailing_run(raw_entries)
-    if deferred_start is not None:
-        raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
+
+    hit_cap = (pos - after) >= hard_cap
+    tool_names = _TOOL_NAMES.setdefault(stream_key, {})
+    progressive = []
+    state_processed = False
+    state = _ASSIST_RUNS.get(stream_key)
+    if state is not None and str(state.get("file_id") or "") != str(file_id or ""):
+        _ASSIST_RUNS.pop(stream_key, None)
+        state = None
+    if state is not None:
+        state_processed = True
+        if raw_entries:
+            info0 = _assistant_record_info(raw_entries[0][1])
+            if (info0 and info0[1] == state.get("message_id")
+                    and raw_entries[0][0] == state.get("next_offset")):
+                state["tool_names"] = tool_names
+                j = 0
+                complete = False
+                while j < len(raw_entries):
+                    info_j = _assistant_record_info(raw_entries[j][1])
+                    if not info_j or info_j[1] != state.get("message_id"):
+                        break
+                    _assistant_builder_add_record(state, info_j[0])
+                    j += 1
+                    msg_j = info_j[0].get("message") if isinstance(info_j[0].get("message"), dict) else {}
+                    if msg_j.get("stop_reason"):
+                        complete = True
+                        break
+                consumed_end = raw_entries[j - 1][0] + len(raw_entries[j - 1][1]) + 1
+                start_off = state.get("start_offset", raw_entries[0][0])
+                events = _capped_events(
+                    _assistant_builder_events(state, tool_names), start_off, consumed_end
+                )
+                progressive = [(ev, start_off, consumed_end) for ev in events]
+                raw_entries = raw_entries[j:]
+                if complete or raw_entries:
+                    _ASSIST_RUNS.pop(stream_key, None)
+                else:
+                    state["next_offset"] = consumed_end
+                    _ASSIST_RUNS[stream_key] = state
+            else:
+                _ASSIST_RUNS.pop(stream_key, None)
+    deferred_start = None
+    if not progressive and not state_processed:
+        deferred_start = _should_defer_trailing_run(raw_entries)
+        if deferred_start is not None:
+            if hit_cap:
+                run_entries = [(s, raw) for s, raw in raw_entries if s >= deferred_start]
+                if run_entries:
+                    info0 = _assistant_record_info(run_entries[0][1])
+                    builder = _new_assistant_builder(info0[0])
+                    builder["tool_names"] = tool_names
+                    builder["file_id"] = str(file_id or "")
+                    builder["start_offset"] = deferred_start
+                    for _s, raw in run_entries:
+                        info_r = _assistant_record_info(raw)
+                        if info_r and info_r[1] == builder["message_id"]:
+                            _assistant_builder_add_record(builder, info_r[0])
+                    builder["next_offset"] = pos
+                    events = _capped_events(
+                        _assistant_builder_events(builder, tool_names), deferred_start, pos
+                    )
+                    progressive = [(ev, deferred_start, pos) for ev in events]
+                    _ASSIST_RUNS[stream_key] = builder
+                    raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
+                    deferred_start = None
+                else:
+                    raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
+            else:
+                raw_entries = [(s, raw) for s, raw in raw_entries if s < deferred_start]
     normalized = _normalize_lines(raw_entries, stream_key) if raw_entries else []
-    entries = normalized + gap_tuples
+    entries = normalized + gap_tuples + progressive
     entries.sort(key=lambda row: (row[1], row[2]))
     if not entries:
         end_at = deferred_start if deferred_start is not None else pos
@@ -1357,7 +1447,6 @@ def _read_after(path, stream_key, after, max_bytes=MAX_PAGE_BYTES, max_events=MA
     has_newer = more_entries or ((deferred_start is None) and (end_offset < size) and not torn_tail)
     return {"events": [e for e, _s, _e in trimmed], "startOffset": after,
             "endOffset": min(end_offset, size), "hasNewer": has_newer, "reset": False}
-
 
 def _line_start_at_or_before(path, pos):
     """Bounded start of the line containing byte `pos`, or None when the line exceeds the scan cap."""
@@ -1496,7 +1585,15 @@ def _cursor_anchor(path, offset, size=None):
 
 
 _STREAM_SEEN = {}  # streamKey -> {fileId, size, mtime_ns} for same-size in-place rewrite detection
-_OVERSIZED_SKIP = {}  # (streamKey, lineStart) -> resumable scan cursor while skipping a huge line
+_OVERSIZED_SKIP = {}  # (streamKey, fileId, lineStart) -> resumable scan cursor while skipping a huge line
+_ASSIST_RUNS = {}  # streamKey -> incremental builder for an assistant run larger than one page cap
+
+
+def _clear_stream_helpers(stream_key):
+    """Invalidate resumable skip/run state for a stream on any generation/rewrite reset."""
+    _ASSIST_RUNS.pop(stream_key, None)
+    for key in [k for k in _OVERSIZED_SKIP if k and k[0] == stream_key]:
+        _OVERSIZED_SKIP.pop(key, None)
 
 
 def _parse_cursor(value, name):
@@ -1567,6 +1664,8 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
     }
 
     def finish(page, reset, reason=""):
+        if reset:
+            _clear_stream_helpers(stream_key)
         base.update(page)
         base["reset"] = bool(reset)
         if reset:
@@ -1600,7 +1699,7 @@ def handle_request(name, root_pid, options=None, config_home=None, descendants=N
                 result["hasNewer"] = result.get("endOffset", 0) < size
                 return result
             if after is not None:
-                page = _read_after(path, stream_key, after, size=size)
+                page = _read_after(path, stream_key, after, size=size, file_id=file_id)
                 if page is not None:
                     result = finish(page, False)
                     result["hasOlder"] = after > 0
@@ -1618,3 +1717,4 @@ def reset_caches():
     _TOOL_NAMES.clear()
     _STREAM_SEEN.clear()
     _OVERSIZED_SKIP.clear()
+    _ASSIST_RUNS.clear()
