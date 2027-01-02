@@ -75,6 +75,22 @@ function isElement(el) {
   return true;
 }
 
+// Optional leaf-handoff notice (HAR-62/HAR-64). Present only while a leaf owns the terminal:
+// {active:true, label?, releaseKey}. The shape mirrors the emitter's validator, so a malformed
+// handoff drops the whole frame exactly like any other corrupt map.
+function isHandoff(h) {
+  if (!h || typeof h !== 'object' || Array.isArray(h)) return false;
+  if (h.active !== true) return false;
+  if (h.label !== undefined && typeof h.label !== 'string') return false;
+  return typeof h.releaseKey === 'string' && h.releaseKey.length > 0;
+}
+
+function copyHandoff(h) {
+  const out = { active: true, releaseKey: h.releaseKey };
+  if (h.label !== undefined) out.label = h.label;
+  return out;
+}
+
 function isFrame(o) {
   if (!o || typeof o !== 'object' || Array.isArray(o)) return false;
   if (o.v !== 1) return false;
@@ -84,6 +100,9 @@ function isFrame(o) {
   // Optional app-block origin (terminal rows above the app's row 0). Absent is
   // legal - the emitter leaves it out until the inline probe answers.
   if (o.oy !== undefined && (!isInt(o.oy) || o.oy < 0)) return false;
+  // Optional leaf-handoff notice; absent is the normal (non-handoff) map and
+  // also how the emitter clears it (there is no active:false form).
+  if (o.handoff !== undefined && !isHandoff(o.handoff)) return false;
   if (!Array.isArray(o.els)) return false;
   return o.els.every(isElement);
 }
@@ -189,6 +208,11 @@ function clipFrame(frame) {
   // here. `oy` is known and load-bearing for inline apps, and is copied.
   const out = { v: frame.v, gen: frame.gen, cols, rows, els: [...byId.values()] };
   if (frame.oy !== undefined) out.oy = frame.oy;
+  // Carry the handoff notice through the clip: the viewer needs it to draw the
+  // release affordance for as long as the leaf owns the terminal. `clipFrame`
+  // builds a new object, so assigning the field is what keeps a re-clipped map
+  // (attach resend, heartbeat) indistinguishable from the emitter's own frame.
+  if (frame.handoff !== undefined) out.handoff = copyHandoff(frame.handoff);
   return out;
 }
 

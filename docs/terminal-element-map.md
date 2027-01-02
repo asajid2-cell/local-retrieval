@@ -40,6 +40,13 @@ The payload is a JSON object:
   Absent means the origin is not yet known. A consumer must place an inline map
   at `oy + y`, and must place **nothing** for a normal-screen frame without
   `oy`: assuming `0` puts every box `oy` rows too high.
+- `handoff` (optional) is present only while a gateway leaf owns the terminal
+  instead of the TUI that produced `els`: `{"active":true,"label?":"...","releaseKey":"Ctrl-\\"}`.
+  `label`, when present, names the leaf (for example `#5 probe`) and `releaseKey`
+  is the key the viewer shows to return to this session. Clearing is done by
+  omitting the field entirely (there is no `active:false` form), and a map may
+  carry only the handoff notice with an empty `els`. Presenting the notice
+  follows the same clip rules as `oy`; a malformed handoff drops the frame.
 - `els` is the full list every frame - never a delta. Duplicate ids resolve
   last-wins.
 - `r` is `[x, y, width, height]` in app-space cells, 0-based. An element may be

@@ -5148,6 +5148,20 @@ function publishElementMap(name, st, frame, fromReplay) {
 // 342-byte carry swallow the head of the next stream (I-2) and re-sent a stale map (I-10).
 function resetElementMapBoundary(st) {
   if (!st || !st.emap) return;
+  // A handoff notice belongs to the stream that just ended. The cached map is
+  // dropped here (a stale map is never re-published), so tell each attached
+  // viewer the notice is gone instead of leaving the release banner up until
+  // the next stream happens to publish a map. A plain map (no handoff) needs
+  // nothing said: no viewer ever drew anything from it.
+  const prev = st.emap.map;
+  if (prev && prev.handoff) {
+    const cleared = { v: prev.v, gen: prev.gen + 1, cols: prev.cols, rows: prev.rows, els: [] };
+    const msg = elementMap.encodeViewerFrame(cleared);
+    for (const c of st.clients.values()) {
+      if (!c || !c.ws || c.ws.readyState !== 1) continue;
+      try { c.ws.send(msg); } catch {}
+    }
+  }
   st.emap.strip = elementMap.createStripState();
   st.emap.map = null;
   st.emap.gen = null;
