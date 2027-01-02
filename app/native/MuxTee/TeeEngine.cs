@@ -619,10 +619,13 @@ internal sealed class TeeEngine : IDisposable
                 }
                 else
                 {
+                    var localPrior = translator.TakeLocalPrior();
                     _ = translator.TakeLocalDropped();
+                    if (localPrior.Committed || localPrior.Dropped) localSince = 0;
                     if (translator.HasLocalPending)
                     {
-                        if (localSince == 0) localSince = now;
+                        if (!localPrior.StillPending) localSince = now;
+                        else if (localSince == 0) localSince = now;
                         localIdle = now;
                     }
                     else
@@ -660,7 +663,7 @@ internal sealed class TeeEngine : IDisposable
         {
             var chunk = chunks[i];
             if (chunk.Length > 0) WriteAll(_innerWrite, chunk);
-            if (i + 1 < chunks.Count && chunk.Length <= 2 && chunk.Length > 0 && chunk[0] == 0x1b)
+            if (i + 1 < chunks.Count && chunk.Length > 0 && chunk[^1] == 0x1b)
                 System.Threading.Thread.Sleep(SplitWritePaceMs);
         }
     }

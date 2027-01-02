@@ -73,6 +73,7 @@ internal sealed class Win32InputTranslator
         var c = fromRemote ? _remote : _local;
         var output = new List<byte[]>();
         int start = 0;
+        bool currentInPending = false;
         c.Dropped = false;
         c.PriorCommitted = false;
         c.PriorDropped = false;
@@ -90,6 +91,7 @@ internal sealed class Win32InputTranslator
                 c.Pending.Add((byte)'[');
                 c.State = State.Csi;
                 start = 1;
+                currentInPending = true;
             }
             else
             {
@@ -97,6 +99,7 @@ internal sealed class Win32InputTranslator
                 c.Pending.Clear();
                 c.State = State.Ground;
                 if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
+                currentInPending = false;
             }
         }
 
@@ -112,6 +115,7 @@ internal sealed class Win32InputTranslator
                     c.TrackingPrior = false;
                     c.Pending.Clear();
                     c.Pending.Add(b);
+                    currentInPending = true;
                 }
                 else
                 {
@@ -125,19 +129,23 @@ internal sealed class Win32InputTranslator
             {
                 if (b == Esc)
                 {
-                    // ESC ESC must not swallow the second ESC as Alt payload: keep the first as a
-                    // completed Escape and let the second open a fresh sequence, so ESC ESC [.._ can
-                    // never smuggle a win32-input-mode sequence through to the inner ConPTY.
-                    c.Run.AddRange(c.Pending);
+                    // ESC ESC must not swallow the second ESC as Alt payload: emit the first as its own
+                    // completed write and let the second open a fresh sequence, so ESC ESC [.._ can
+                    // never smuggle a win32-input-mode sequence through to the inner ConPTY and the
+                    // standalone Escape stays paced separately from the following output.
+                    FlushRun(output, c);
+                    output.Add(c.Pending.ToArray());
                     c.Pending.Clear();
                     if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
                     c.Pending.Add(b);
+                    currentInPending = true;
                     c.TrackingPrior = false;
                 }
                 else if (b == (byte)'[')
                 {
                     c.Pending.Add(b);
                     c.State = State.Csi;
+                    currentInPending = true;
                 }
                 else
                 {
@@ -148,6 +156,7 @@ internal sealed class Win32InputTranslator
                     c.Run.Add(b);
                     c.State = State.Ground;
                     if (c.TrackingPrior) { c.PriorCommitted = true; c.TrackingPrior = false; }
+                    currentInPending = false;
                 }
                 continue;
             }
@@ -155,24 +164,20 @@ internal sealed class Win32InputTranslator
             if (c.State == State.CsiDiscard)
             {
                 // Over-long sequence was dropped; consume its body so nothing can reach the inner
-                // ConPTY. A final byte, CAN/SUB, or ESC ends it; ESC is reprocessed as a fresh start.
-                // Every chunk consumed here is discarded, so its receipt must never be acked ok.
+                // ConPTY. ESC and a malformed high byte exit discard and are reprocessed as fresh input,
+                // so those bytes were NOT dropped and the current frame must not be failed for them.
+                if (b == Esc || b >= 0x80)
+                {
+                    if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
+                    c.State = State.Ground;
+                    i--;
+                    continue;
+                }
+                // Other bytes are consumed and discarded from the current frame.
                 c.Dropped = true;
                 if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
-                if (b == Esc)
-                {
+                if (b == 0x18 || b == 0x1a || (b >= 0x40 && b <= 0x7e))
                     c.State = State.Ground;
-                    i--;
-                }
-                else if (b == 0x18 || b == 0x1a || (b >= 0x40 && b <= 0x7e))
-                {
-                    c.State = State.Ground;
-                }
-                else if (b >= 0x80)
-                {
-                    c.State = State.Ground;
-                    i--;
-                }
                 continue;
             }
 
@@ -186,10 +191,13 @@ internal sealed class Win32InputTranslator
                 {
                     // CAN/SUB/ESC cancel the sequence. Never forward the bare prefix: if the canceller
                     // is not forwarded with it, a later '_' could complete a win32 sequence; drop it.
-                    if (c.Pending.Count > 0) c.Dropped = true;
+                    // CAN/SUB itself is consumed/dropped; ESC is reprocessed as a fresh introducer.
+                    if (b == 0x18 || b == 0x1a) c.Dropped = true;
+                    else if (currentInPending) c.Dropped = true;
                     if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                     c.Pending.Clear();
                     c.State = State.Ground;
+                    currentInPending = false;
                     if (b == Esc) i--;
                     continue;
                 }
@@ -199,9 +207,11 @@ internal sealed class Win32InputTranslator
                     if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                     c.Pending.Clear();
                     c.State = State.CsiDiscard;
+                    currentInPending = false;
                     continue;
                 }
                 c.Pending.Add(b);
+                currentInPending = true;
                 continue;
             }
 
@@ -215,9 +225,11 @@ internal sealed class Win32InputTranslator
                     if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
                     c.Pending.Clear();
                     c.State = State.CsiDiscard;
+                    currentInPending = false;
                     continue;
                 }
                 c.Pending.Add(b);
+                currentInPending = true;
                 continue;
             }
 
@@ -247,15 +259,18 @@ internal sealed class Win32InputTranslator
                 }
                 c.Pending.Clear();
                 c.State = State.Ground;
+                currentInPending = false;
                 continue;
             }
 
             // Byte outside CSI grammar (e.g. >= 0x80): drop the malformed prefix rather than forwarding
-            // a bare ESC[ that would keep the inner parser armed, then reprocess this byte.
-            if (c.Pending.Count > 0) c.Dropped = true;
+            // a bare ESC[ that would keep the inner parser armed, then reprocess this byte. Only the
+            // bytes the current frame contributed to that prefix are failures for the current receipt.
+            if (currentInPending) c.Dropped = true;
             if (c.TrackingPrior) { c.PriorDropped = true; c.TrackingPrior = false; }
             c.Pending.Clear();
             c.State = State.Ground;
+            currentInPending = false;
             i--;
         }
 
@@ -297,6 +312,16 @@ internal sealed class Win32InputTranslator
         _local.PriorCommitted = false;
         _local.PriorDropped = false;
         return d;
+    }
+
+    // Mirror of TakeRemotePrior for local keystroke fragments so T3 can reset the local hold start
+    // when one fragment settles and the current chunk opens a fresh pending sequence.
+    public (bool Committed, bool Dropped, bool StillPending) TakeLocalPrior()
+    {
+        var r = (_local.PriorCommitted, _local.PriorDropped, _local.TrackingPrior);
+        _local.PriorCommitted = false;
+        _local.PriorDropped = false;
+        return r;
     }
 
     public List<byte[]> FlushRemotePending(out bool dropped)

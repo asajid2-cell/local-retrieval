@@ -481,6 +481,18 @@ while True:
             Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridH + "\"", StringComparison.Ordinal)
                     && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
                 "the cancelled new-sequence receipt was not failed: " + Snippet(ReadLog()));
+
+            // A valid frame that cancels a prior incomplete CSI must itself be acked ok=true (only the
+            // prior prefix was dropped), not falsely failed for the cancellation.
+            System.Threading.Thread.Sleep(40);
+            var ridI = link.SendInput(Encoding.UTF8.GetBytes("\x1b["));
+            var ridJ = link.SendInput(Encoding.UTF8.GetBytes("\x1b[A"));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridI + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":false", StringComparison.Ordinal), 3000),
+                "the prior incomplete CSI receipt was not failed: " + Snippet(ReadLog()));
+            Assert.IsTrue(link.WaitForFrame(f => f.Contains("\"rid\":\"" + ridJ + "\"", StringComparison.Ordinal)
+                    && f.Contains("\"ok\":true", StringComparison.Ordinal), 3000),
+                "the valid cancelling ESC[A receipt was falsely failed: " + Snippet(ReadLog()));
         }
         finally
         {

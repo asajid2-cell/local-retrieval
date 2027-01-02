@@ -97,6 +97,44 @@ public class Win32InputTranslatorTests
         Assert.AreEqual("a", Encoding.UTF8.GetString(chunks[1]));
         Assert.AreEqual("\x1b" + "a", Concat(chunks));
         Assert.AreEqual("\x1b" + "a", Concat(FeedAll("\x1b\x1b", "[65;30;97;1;0;1_")));
+        // The completed first ESC must be its own write, not merged into the preceding run.
+        var mixed = FeedAll("a\x1b\x1b[65;30;97;1;0;1_");
+        Assert.AreEqual(3, mixed.Count, string.Join(",", mixed.Select(c => Convert.ToHexString(c))));
+        Assert.AreEqual("a", Encoding.UTF8.GetString(mixed[0]));
+        Assert.AreEqual("\x1b", Encoding.UTF8.GetString(mixed[1]));
+        Assert.AreEqual("a", Encoding.UTF8.GetString(mixed[2]));
+    }
+
+    [TestMethod]
+    public void CurrentFrameAfterPriorPending_IsNotFailedWhenPriorPrefixDropped()
+    {
+        // Prior incomplete CSI dropped by ESC; the current frame's ESC[A is entirely valid and must
+        // not be reported dropped even though it cancelled the prior pending prefix.
+        var t = new Win32InputTranslator();
+        t.Feed(Encoding.UTF8.GetBytes("\x1b["), fromRemote: true);
+        var out2 = t.Feed(Encoding.UTF8.GetBytes("\x1b[A"), fromRemote: true);
+        var prior = t.TakeRemotePrior();
+        Assert.IsTrue(prior.Dropped, "the prior incomplete CSI must be reported dropped");
+        Assert.IsFalse(t.TakeRemoteDropped(), "the current frame ESC[A was valid and not dropped");
+        Assert.AreEqual("\x1b[A", Concat(out2));
+
+        // Prior discard exited by a UTF-8 byte: prior dropped, current byte delivered.
+        var d = new Win32InputTranslator();
+        d.Feed(Encoding.UTF8.GetBytes("\x1b[" + new string('1', 300)), fromRemote: true);
+        Assert.IsTrue(d.TakeRemoteDropped());
+        var out3 = d.Feed(Encoding.UTF8.GetBytes("é"), fromRemote: true);
+        var prior3 = d.TakeRemotePrior();
+        Assert.IsTrue(prior3.Dropped, "the prior discarded prefix must be reported dropped");
+        Assert.IsFalse(d.TakeRemoteDropped(), "the current UTF-8 byte was delivered, not dropped");
+        Assert.AreEqual("é", Concat(out3));
+
+        var d2 = new Win32InputTranslator();
+        d2.Feed(Encoding.UTF8.GetBytes("\x1b[" + new string('1', 300)), fromRemote: true);
+        Assert.IsTrue(d2.TakeRemoteDropped());
+        var out4 = d2.Feed(Encoding.UTF8.GetBytes("\x1b[A"), fromRemote: true);
+        Assert.IsTrue(d2.TakeRemotePrior().Dropped, "the prior discard must be reported dropped");
+        Assert.IsFalse(d2.TakeRemoteDropped(), "ESC[A that exits prior discard was not itself dropped");
+        Assert.AreEqual("\x1b[A", Concat(out4));
     }
 
     [TestMethod]
@@ -168,6 +206,18 @@ public class Win32InputTranslatorTests
         Assert.IsFalse(prior.Dropped);
         Assert.IsFalse(prior.StillPending);
         Assert.IsTrue(p.HasRemotePending, "the new incomplete CSI must remain pending for its own frame");
+
+        // Local prior mirror: a chunk that completes the first win32 key and opens a new pending
+        // sequence reports Committed (not StillPending), so T3 resets the local hold start.
+        var l = new Win32InputTranslator();
+        l.Feed(Encoding.UTF8.GetBytes("\x1b[65;30;"), fromRemote: false);
+        var lout = l.Feed(Encoding.UTF8.GetBytes("97;1;0;1_\x1b[65;30;"), fromRemote: false);
+        var lprior = l.TakeLocalPrior();
+        Assert.AreEqual("a", Concat(lout));
+        Assert.IsTrue(lprior.Committed);
+        Assert.IsFalse(lprior.Dropped);
+        Assert.IsFalse(lprior.StillPending);
+        Assert.IsTrue(l.HasLocalPending);
     }
 
     [TestMethod]
